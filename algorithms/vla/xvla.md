@@ -1,103 +1,175 @@
-# X-VLA：换一台机器人，32 个软提示能改变什么？
+# X-VLA：跨本体适配中的软提示与动作投影
+
 [[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/vla/index|VLA 卷]] · [[algorithms/vla/dm05|下一章：DM0.5]]
 
-把同一张图、同一句“夹起杯子”和同一条关节向量交给两个域，令 `domain_id` 分别为 0、1。即使把 `len_soft_prompts` 设为 0，模型仍有途径给出不同动作。原因在于同一个域编号还选择了动作输入矩阵和输出矩阵。反过来，如果两个数据集都经过默认处理器写成域 0，即使设置了 30 个可选域，模型用到的仍是同一行提示。
+X-VLA（[原论文](https://arxiv.org/abs/2510.10274)）通过可学习的连续向量（软提示）将机器人本体信息引入共享的策略 Transformer，每条样本的域编号同时决定所用的软提示和动作输入、输出投影。在动作生成上，GR00T 预测速度场，X-VLA 则根据图像、语言指令和本体状态，从带噪动作块中直接估计干净动作块。LeRobot 0.7.2 的训练入口为 `XVLAPolicy.forward`（[modeling_xvla.py#L435](../../../lerobot/src/lerobot/policies/xvla/modeling_xvla.py#L435)）。
 
-[X-VLA 论文](https://arxiv.org/abs/2510.10274)讨论用可学习的连续提示适配不同机体。LeRobot 的实现把这个问题拆成三个具体决定：域编号从哪来，视觉和动作在何处汇合，哪些输出分量有物理含义。以下沿 [`XVLAPolicy.forward`](../../../lerobot/src/lerobot/policies/xvla/modeling_xvla.py#L435) 走一次训练，再用相同条件生成一块动作。
+## 1. 输入输出与数据契约
 
-## 域编号先于软提示
+记批大小为 $B$，补齐后的相机视角数为 $V$，图像高、宽为 $H,W$，指令分词并补齐后的长度为 $L$。策略根据当前帧的观测预测从该帧开始的连续 $T$ 步动作。每步动作在模型内部占 $D$ 维，动作空间 `action_mode` 决定各维的物理含义以及推理时返回的分量。下表采用 `XVLAConfig` 的默认值（[configuration_xvla.py#L90](../../../lerobot/src/lerobot/policies/xvla/configuration_xvla.py#L90)）。
 
-[标准处理器](../../../lerobot/src/lerobot/policies/xvla/processor_xvla.py#L63)分词、把图像转成浮点数并按 ImageNet 统计量归一化，再调用 `XVLAAddDomainIdProcessorStep`。它从观测推断批大小，直接写入 `[domain_id] * B`，默认值为 0。模型的 [`_get_domain_id`](../../../lerobot/src/lerobot/policies/xvla/modeling_xvla.py#L387) 则先查配置指定的 `domain_feature_key`，其次读 `domain_id`，缺省仍取全零。高维候选值按样本展平后只取第一项。
-
-因此，多域训练要沿处理器**输出**核对编号。例如希望同批两个样本分别用 3、7 号域，可以让独立的 `domain_feature_key` 在最终批次中保留 `[3,7]`。只在原始补充数据里写 `domain_id=[3,7]`，会被[默认写入步骤](../../../lerobot/src/lerobot/policies/xvla/processor_xvla.py#L374)覆盖。默认 30 个域的有效索引为 0 到 29，域表按整数查找，任务文本本身不负责选域。
-
-模型保留三类域参数：
-
-| 参数 | 默认形状或作用 | 切换域时发生什么 |
+| 输入或输出 | 张量形状 | 默认配置与含义 |
 |---|---|---|
-| `soft_prompt_hub` | `[30,32×1024]` | 每个样本读出 32 个 1024 维向量 |
-| `action_encoder` / `action_decoder` | 每域一套输入、输出仿射映射 | 分别决定状态、时间、动作如何进入共享层，以及共享表示如何变回动作 |
-| `vlm_proj` / `aux_visual_proj` | 默认各自共享 | 开启 `use_hetero_proj` 后，这两处也按域选矩阵 |
+| 相机图像与有效掩码 | `[B,V,3,H,W]`、`[B,V]` | `n_obs_steps=1`；每个视角对应一个布尔值，`True` 表示有图像 |
+| 语言指令 | `[B,L]` | `tokenizer_max_length=64`，从右侧补齐至 64 个 token |
+| 本体状态 | `[B,32]` | `use_proprio=True`，按 `max_state_dim=32` 补零或截断 |
+| 域编号 | `[B]` | `num_domains=30`，有效整数索引为 0 至 29，默认取 0 |
+| 目标动作块 | `[B,T,D]` | `chunk_size=32`，时间偏移为 0 至 31；默认 `ee6d` 的动作维度为 20 |
+| 执行动作 | 默认每步 `[B,20]` | `n_action_steps=32`，每次入队步数至多为 $T$ |
 
-[`DomainAwareLinear`](../../../lerobot/src/lerobot/policies/xvla/soft_transformer.py#L215) 把整块权重拉平存在嵌入表里，查表后恢复成 `[B,I,O]`，对 `[B,T,I]` 做批量矩阵乘法，偏置在时间轴广播。按[本地配置默认值](../../../lerobot/src/lerobot/policies/xvla/configuration_xvla.py#L90)，`ee6d` 的输入宽度是动作 20、状态 32、时间 32，合计 84。每个域的动作编码器有 $84\times1024+1024=87\,040$ 个参数，解码器有 $1024\times20+20=20\,500$ 个，软提示有 $32\times1024=32\,768$ 个。仅更新提示和连同两端投影一起更新，对新机体的适配能力与参数量都不同。[参数构造](../../../lerobot/src/lerobot/policies/xvla/soft_transformer.py#L321)
+标准处理器先对任务指令分词，将图像转为浮点数并按 ImageNet 统计量归一化，再写入域编号。通用归一化步骤对图像、状态和动作均默认采用 `IDENTITY`，因此图像保留此前的 ImageNet 归一化结果，状态与动作保留输入时的数值尺度（[processor_xvla.py#L63](../../../lerobot/src/lerobot/policies/xvla/processor_xvla.py#L63)）。
 
-## 主相机和腕部相机走两条路
+任务文本描述操作目标，域编号负责选择与机器人本体对应的参数。策略在 `_get_domain_id` 中优先读取 `domain_feature_key` 指定的字段，若未指定或批次中缺少该字段，则读取 `domain_id`；两者均缺失时取全零向量。对于二维及以上的候选张量，策略按样本展平，仅取每条样本的第一项作为整数索引（[modeling_xvla.py#L387](../../../lerobot/src/lerobot/policies/xvla/modeling_xvla.py#L387)）。
 
-`_prepare_images` 按配置顺序筛出批次中实际存在的相机。若带时间轴，只取最后一帧。启用等比例缩放和填边时先统一尺寸，再堆成 `[B,V,3,H,W]`，缺少的视角在**末尾**补零，另有 `[B,V]` 布尔掩码。若主相机缺失、腕部相机仍在，腕部相机会移到位置 0。这会改变融合路径，尽管最终的 $V$ 保持不变。[图像准备](../../../lerobot/src/lerobot/policies/xvla/modeling_xvla.py#L355)
+> [!WARNING] 多域训练中的编号覆盖
+> `XVLAAddDomainIdProcessorStep` 从观测推断批大小，按 `[domain_id] * B` 写入同一编号。原始补充数据中的 `domain_id=[3,7]` 会被默认值 `[0,0]` 覆盖，即使配置了 30 个域，两个样本仍共用第 0 行提示。要分别选用域 3 和域 7，可将 `domain_feature_key` 指向独立字段，并核对处理器输出中该字段仍为 `[3,7]`（[processor_xvla.py#L374](../../../lerobot/src/lerobot/policies/xvla/processor_xvla.py#L374)）。
 
-设每幅图产生 $P$ 个宽度为 $F$ 的视觉向量，分词后长度为 $L$。Florence-2 的语言解码器在[模型初始化](../../../lerobot/src/lerobot/policies/xvla/modeling_xvla.py#L91)时被移除。[`forward_vlm`](../../../lerobot/src/lerobot/policies/xvla/modeling_xvla.py#L160) 做以下变换：
+## 2. 模型结构与信息流
 
-1. 展平批次和视角轴，只对掩码为真的图片运行视觉塔，再把结果填回 `[B,V,P,F]` 的零张量。整批有效图像总数为 0 时抛错。
-2. 第 0 路图像与指令词嵌入拼成 `[B,P+L,F]`，通过 Florence-2 语言编码器。这里现场构造全 1 注意力掩码，因此分词补齐位置也参与编码。
-3. 其余视角直接重排为 `[B,(V-1)P,F]`，等到策略 Transformer 才同指令交互。缺失视角在视觉塔前被跳过，恢复后的零位置仍占序列长度；后续投影偏置和位置嵌入可使这些位置产生非零特征。
+### 2.1 按域选择的动作投影与软提示
 
-动作端将同一个本体状态和正弦时间向量复制到未来每一步。若有 $T$ 个动作，策略 Transformer 的输入顺序如下：
+动作编码器将每一步的带噪动作与当前本体状态、正弦时间嵌入拼接。时间嵌入表示整块动作的噪声强度，因此与本体状态一样，由块内 $T$ 步共享。默认 `ee6d` 模式下，每步输入包含 20 维动作、32 维状态和 32 维时间嵌入，共 84 维。编码器将其投影到共享的 1024 维隐藏空间，解码器再将各步的隐藏表示映射回动作空间（[soft_transformer.py#L321](../../../lerobot/src/lerobot/policies/xvla/soft_transformer.py#L321)）。
+
+| 参数 | 域编号的作用 | 默认配置下每个域的独立参数量 |
+|---|---|---:|
+| `action_encoder` | 选择动作、状态与时间的联合输入投影 | $84\times1024+1024=87\,040$ |
+| `action_decoder` | 选择从隐藏表示到动作的输出投影 | $1024\times20+20=20\,500$ |
+| `soft_prompt_hub` | 从形状为 `[30,32×1024]` 的表中取一行，拆成 $S=32$ 个 1024 维向量 | $32\times1024=32\,768$ |
+| `vlm_proj`、`aux_visual_proj` | 两个投影各自在域间共享；启用 `use_hetero_proj` 后分别按域选择矩阵 | 0 |
+
+设一次仿射投影的输入和输出维度分别为 $I,O$。按域投影层 `DomainAwareLinear` 将每个域的权重矩阵展平后存入嵌入表，按样本查表并恢复为 `[B,I,O]`。输入 `[B,T,I]` 与各自的权重矩阵相乘，再沿时间轴广播偏置，得到 `[B,T,O]`。同一批次内的样本由此可以使用不同的投影（[soft_transformer.py#L215](../../../lerobot/src/lerobot/policies/xvla/soft_transformer.py#L215)）。
+
+例如，固定图像、指令“夹起杯子”、关节状态和初始噪声，仅将 `domain_id` 从 0 改为 1。即使设置 `len_soft_prompts=0`，两次预测仍可能因动作投影不同而产生差异。若只微调软提示，模型通过注意力调整动作对观测的响应；同时微调两端投影，还能改变本体状态与动作在共享隐藏空间中的表示及其解码方式。
+
+### 2.2 主视角与辅助视角的图文融合
+
+图像预处理函数 `_prepare_images` 按配置顺序选取批次中实际存在的相机。若图像带有时间轴，则只取最后一帧；若启用等比缩放与填边，则先统一图像尺寸，再沿视角轴堆叠。缺少的视角统一在末尾补零，并将对应的掩码置为 `False`（[modeling_xvla.py#L355](../../../lerobot/src/lerobot/policies/xvla/modeling_xvla.py#L355)）。
+
+设视觉塔为每幅图像生成 $P$ 个视觉 token，每个 token 的特征维度为 $F$。X-VLA 在初始化时移除 Florence-2 的语言解码器，保留视觉塔与语言编码器。在 `forward_vlm` 中，第 0 路图像经语言编码器与指令融合，其余视角保留独立的视觉特征，直到进入策略 Transformer 才与指令交互（[modeling_xvla.py#L91](../../../lerobot/src/lerobot/policies/xvla/modeling_xvla.py#L91)，[modeling_xvla.py#L160](../../../lerobot/src/lerobot/policies/xvla/modeling_xvla.py#L160)）。
+
+| 阶段 | 输出形状 | 计算过程 |
+|---|---|---|
+| 多视角视觉编码 | `[B,V,P,F]` | 合并批次轴与视角轴，仅编码掩码为真的图像，再将特征填回全零张量的对应位置 |
+| 主视角与指令联合编码 | `[B,P+L,F]` | 将第 0 路视觉 token 拼在指令嵌入之前，送入语言编码器 |
+| 辅助视角重排 | `[B,(V-1)P,F]` | 将其余视角的特征沿序列轴依次拼接 |
+
+> [!NOTE] 视角缺失与文本补齐
+> 主相机缺失而腕部相机仍可用时，腕部图像会移至第 0 路，改由语言编码器与指令融合，尽管 $V$ 保持不变。整批有效图像数为 0 时，视觉编码会报错。图像掩码仅用于筛选进入视觉塔的图像，补零的视角仍占用序列长度，投影偏置与位置嵌入还可使相应特征变为非零。语言编码器使用全 1 注意力掩码，因而文本补齐 token 也参与图文编码。
+
+### 2.3 双向注意力与序列长度
+
+策略 Transformer 按动作、主视角与指令、辅助视角的顺序拼接投影结果，叠加绝对位置嵌入后，才在序列末尾追加 $S$ 个软提示。各提示向量取自同一行嵌入的不同切片，不再叠加这组位置嵌入。由于自注意力双向可见，动作 token 从第一层起就能读取末尾的软提示（[soft_transformer.py#L375](../../../lerobot/src/lerobot/policies/xvla/soft_transformer.py#L375)，[soft_transformer.py#L126](../../../lerobot/src/lerobot/policies/xvla/soft_transformer.py#L126)）。
 
 ```text
-[ T 个动作位置 | P+L 个主图与文字位置 | (V−1)P 个辅助图位置 ] + 位置嵌入
-                         ↓ 在末尾追加
-[ 上述全部位置 | S 个域软提示 ] → 24 层双向自注意力 → 只解码最前 T 项
+[ T 个动作 token | P+L 个图文 token | (V−1)P 个辅助视觉 token ] + 绝对位置嵌入
+                                ↓ 追加 S 个软提示
+                 [B, T+VP+L+S, 1024]
+                                ↓ 24 层双向自注意力（16 头，每头 64 维）
+                 取前 T 个 token，归一化后按域解码 → [B,T,D]
 ```
 
-先检查 $T+VP+L\leq\texttt{max_len_seq}$，再加软提示，所以真正参与注意力的长度多出 $S$。双向注意力使排在末尾的提示能在第一层就影响动作。提示没有加前面那张绝对位置表；每个向量由查表结果中的不同切片给出。见[序列构造](../../../lerobot/src/lerobot/policies/xvla/soft_transformer.py#L375)与[注意力计算](../../../lerobot/src/lerobot/policies/xvla/soft_transformer.py#L126)。
+位置表的长度约束为 $T+VP+L\leq\texttt{max_len_seq}$，自注意力实际处理的序列长度则为 $T+VP+L+S$。例如，取 $T=32,V=3,L=64,S=32$，若每个视角产生 $P=100$ 个视觉 token，则位置表需覆盖 $32+3\times100+64=396$ 项，加入软提示后共有 428 个 token 参与注意力计算。
 
-**算例。** 设 $T=32,V=3,L=64,S=32$，假设视觉塔每视角返回 $P=100$ 个位置。位置表覆盖 396 项，注意力处理 428 项，默认 16 头、每头 64 维。如果每视角改为 140 项，位置表需覆盖 516 项，超过默认 512。此时把软提示从 32 减到 8 仍会触发长度错误。应检查实际图像编码长度、保留的视角数和分词长度。
+> [!WARNING] 位置表超限
+> 若每个视角改为 140 个视觉 token，位置表需覆盖 $32+3\times140+64=516$ 项，超过默认上限 512。长度检查发生在追加软提示之前，因此将提示数从 32 减至 8 仍会报错。应核对每幅图像的实际编码长度、补齐后保留的视角数及指令分词长度。
 
-## 为什么训练看到了噪声，损失却和干净动作比较
+## 3. 训练目标与损失细节
 
-设经过处理器的动作目标为 $A$，噪声为 $\epsilon$。批量大小为 $B$ 时，每批只抽一个均匀偏移 $u$，样本 $b$ 的时间为
+### 3.1 噪声插值与干净动作估计
+
+记单条样本经预处理后的目标动作块为 $A$，与其同形状的标准高斯噪声为 $\epsilon$。每批只抽取一个服从均匀分布的随机偏移 $u$，再按样本索引 $b=0,\ldots,B-1$ 等距分配噪声强度。同一动作块的各步共享时间 $t=t_b$，带噪输入 $X_t$ 由两个端点线性插值得到（[modeling_xvla.py#L209](../../../lerobot/src/lerobot/policies/xvla/modeling_xvla.py#L209)）：
 
 $$
 t_b=(u+b/B)\bmod(1-10^{-5}),\qquad X_t=t\epsilon+(1-t)A.
 $$
 
-例如 $B=4,u=0.1$ 时，四个时间约为 0.10、0.35、0.60、0.85。这样同批动作分布在不同噪声强度上。模型拿到 `action_space.preprocess` 处理过的状态与 $X_t$，直接输出干净动作估计 $\widehat A$，交给 `compute_loss(pred_action, action)`。这和 [[algorithms/vla/groot|GR00T 的速度目标]] 在输出含义和噪声端点上都有差别。[训练插值](../../../lerobot/src/lerobot/policies/xvla/modeling_xvla.py#L209)
+例如，取 $B=4,u=0.1$，四个样本的时间依次约为 0.10、0.35、0.60、0.85，因而同一批次能覆盖不同的噪声强度。X-VLA 在 $t=1$ 时以纯噪声为输入，训练目标为 $t=0$ 处的干净动作。作为对照，[[algorithms/vla/groot|GR00T 的速度目标]]采用相反的时间方向，纯噪声位于 $t=0$，网络预测从噪声指向动作的速度。
 
-包装器把标签补齐或截断为 `[B,chunk_size,dim_action]`，将动作空间返回的所有损失直接相加。时间上短缺的部分由零填充，这条路径没有把 `pad.time.action` 传给损失函数。若 32 步里只有 24 步是真实标签，后 8 步仍会影响均值。通道的有效性由各动作空间自己定义。[目标整理和求和](../../../lerobot/src/lerobot/policies/xvla/modeling_xvla.py#L410) · [时间补齐](../../../lerobot/src/lerobot/policies/xvla/modeling_xvla.py#L627)
+动作空间的预处理函数 `action_space.preprocess` 分别处理本体状态和 $X_t$，策略 Transformer 据此输出干净动作估计 $\widehat A$。损失函数 `compute_loss(pred_action, action)` 将预测与原目标 $A$ 比较，按动作空间规定的通道分组计算各项误差。策略层直接将返回的所有损失项相加，得到用于反向传播的标量。
 
-### 同样是 20 维，梯度可以完全不同
+> [!WARNING] 时间补齐也参与损失归约
+> 策略层把标签补齐或截断为 `[B,chunk_size,dim_action]`，时间维不足时在末尾补零。训练入口没有向损失函数传入 `pad.time.action`，因此即使 32 步中只有 24 步是真实标签，后 8 步也会影响均值。各动作空间对有效通道的筛选只作用于最后一维（[modeling_xvla.py#L410](../../../lerobot/src/lerobot/policies/xvla/modeling_xvla.py#L410)，[modeling_xvla.py#L627](../../../lerobot/src/lerobot/policies/xvla/modeling_xvla.py#L627)）。
 
-默认 [`ee6d`](../../../lerobot/src/lerobot/policies/xvla/action_hub.py#L113) 每臂占 10 维：位置 3、旋转 6、夹爪 1。索引从 0 开始，两臂夹爪位于 9、19。输入端把状态和带噪动作的这两个通道清零，标签保留。夹爪在训练时用 logits，推理结束后做 sigmoid。记每臂的位置和旋转均方误差为 $E^p_j,E^r_j$，夹爪二元交叉熵为 $C_j$，则
+### 3.2 双臂末端位姿与夹爪损失
+
+默认动作空间 `ee6d` 为每条机械臂分配 10 维，依次表示 3 维位置、6 维旋转和 1 维夹爪命令。从 0 开始编号，两个夹爪对应索引 9 和 19。输入预处理将本体状态和带噪动作中的这两个通道清零，同时保留监督标签。训练时直接用夹爪 logits 计算二元交叉熵，推理结束后再用 sigmoid 转为概率（[action_hub.py#L113](../../../lerobot/src/lerobot/policies/xvla/action_hub.py#L113)）。
+
+对第 $j$ 条机械臂，记位置和旋转的均方误差（MSE）分别为 $E^p_j,E^r_j$，夹爪的二元交叉熵为 $C_j$。每组误差先在批次、时间及组内分量上取均值。位置与旋转损失分别将两臂的均方误差相加后乘以各自的权重，夹爪损失则取两臂交叉熵的平均值：
 
 $$
 \mathcal L=500(E^p_1+E^p_2)+10(E^r_1+E^r_2)+\tfrac12(C_1+C_2).
 $$
 
-若两臂每个位置分量误差均为 0.01，旋转分量误差均为 0.1，两夹爪 logits 均为 0，则损失为 $0.1+0.2+\ln 2\approx0.9931$。位置单位若从米改为毫米而保持同一倍率，位置平方项将放大一百万倍。夹爪采用二元交叉熵时还应检查归一化后的标签是否在 $[0,1]$ 内。不同控制器的旋转和夹爪约定见 [[algorithms/training/actions|动作表示]]。
+例如，两臂各位置分量的误差均为 0.01，各旋转分量的误差均为 0.1，则位置项为 $500\times2\times0.01^2=0.1$，旋转项为 $10\times2\times0.1^2=0.2$。若两个夹爪的 logits 均为 0，对应的预测概率均为 0.5，夹爪项为 $\ln 2$，总损失为 $0.1+0.2+\ln 2\approx0.9931$。
 
-| `action_mode` | 模型宽度 → 返回宽度 | 训练与推理的关键差异 |
+> [!NOTE] 单位与标签范围
+> 位置单位由米改为毫米时，同一物理偏差的数值放大 1000 倍。若保持损失权重不变，位置平方误差项将放大一百万倍。夹爪采用二元交叉熵时，还应核对归一化后的标签是否落在 $[0,1]$ 内。不同控制器的旋转表示与夹爪约定见 [[algorithms/training/actions|动作表示]]。
+
+### 3.3 不同动作空间的通道选择与权重
+
+模型内部的动作维度相同，参与监督的通道及其权重仍可不同。例如，`franka_joint7` 和 `so101_bimanual` 都使用 20 维输出层，但分别只返回前 7 维和前 12 维。后者还将同一个关节的误差计入多组损失，因此各分量对总损失的贡献取决于它所参与的分组。
+
+| `action_mode` | 模型动作维度 → 返回维度 | 输入处理、监督与输出 |
 |---|---|---|
-| [`joint`](../../../lerobot/src/lerobot/policies/xvla/action_hub.py#L175) | 14 → 14 | 夹爪 6、13 输入置零，平均二元交叉熵乘 0.1；其余关节一起算 MSE |
-| [`agibot_ee6d`](../../../lerobot/src/lerobot/policies/xvla/action_hub.py#L220) | 20 → 20 | 位置与旋转沿用上述分组，夹爪 MSE 乘 10，保留输入夹爪，输出连续值 |
-| [`franka_joint7`](../../../lerobot/src/lerobot/policies/xvla/action_hub.py#L270) | 20 → 7 | 只监督、返回最前 7 项 |
-| [`auto`](../../../lerobot/src/lerobot/policies/xvla/action_hub.py#L345) | `max_action_dim` → 实际宽度 | 从动作特征取真实宽度，仅对前缀算 MSE；要保证模型宽度足够容纳真实通道 |
-| [`so101_bimanual`](../../../lerobot/src/lerobot/policies/xvla/action_hub.py#L488) | 20 → 12 | 全 12 维、左 6 维、右 6 维、两夹爪各算一项 MSE，夹爪输出再做 sigmoid |
+| `joint` | 14 → 14 | 输入夹爪通道 6、13 置零，两夹爪的平均二元交叉熵乘 0.1，其余关节共同计算 MSE；输出夹爪经 sigmoid 变换（[action_hub.py#L175](../../../lerobot/src/lerobot/policies/xvla/action_hub.py#L175)） |
+| `agibot_ee6d` | 20 → 20 | 位置和旋转沿用 `ee6d` 的分组与权重，保留夹爪输入，夹爪 MSE 乘 10，输出连续值（[action_hub.py#L220](../../../lerobot/src/lerobot/policies/xvla/action_hub.py#L220)） |
+| `franka_joint7` | 20 → 7 | 仅对前 7 维计算 MSE，推理时返回这 7 维（[action_hub.py#L270](../../../lerobot/src/lerobot/policies/xvla/action_hub.py#L270)） |
+| `auto` | `max_action_dim` → 实际动作维度 | 从动作特征读取实际维度，仅对相应前缀计算 MSE；`max_action_dim` 默认 20，须能容纳全部真实通道（[action_hub.py#L345](../../../lerobot/src/lerobot/policies/xvla/action_hub.py#L345)） |
+| `so101_bimanual` | 20 → 12 | 对全部 12 维、左臂 6 维、右臂 6 维和两个夹爪分别计算 MSE；夹爪输入置零，输出经 sigmoid 变换（[action_hub.py#L488](../../../lerobot/src/lerobot/policies/xvla/action_hub.py#L488)） |
 
-最后一行尤其值得手算。设只有一个时刻、一个样本，一个普通关节误差为 1，其余为 0，总损失为 $1/12+1/6=0.25$。换成夹爪误差为 1，还会多出 $1/2$，总计 0.75。`left_arm_loss` 和 `right_arm_loss` 都参与反向传播。另一个容易碰到的边界是该模式的[状态补齐](../../../lerobot/src/lerobot/policies/xvla/action_hub.py#L468)：只接收 12 或 20 维并产出 20 维。策略已先按 `max_state_dim` 整理状态，编码器也按该值建层，因而这一组合应对齐到 20；保留默认 32 会在动作空间中报错。`ee6d` 同样要让状态向量容纳索引 19，直接关闭本体状态会使清零操作越界。
+以 `so101_bimanual` 的单样本、单时间步为例。若仅一个普通关节的误差为 1，其余误差为 0，则全体关节项和对应的单臂项合计为 $1/12+1/6=0.25$。若将单位误差移至夹爪，还需加上夹爪项 $1/2$，总损失为 0.75。两个单臂损失 `left_arm_loss` 和 `right_arm_loss` 均参与反向传播。
 
-## 推理复用哪一份噪声
+> [!WARNING] 状态维度与动作空间的匹配
+> `so101_bimanual` 只接受 12 维或 20 维状态，统一输出 20 维。策略层先按 `max_state_dim` 整理状态，动作编码器也按该值确定输入维度，因此应设 `max_state_dim=20`，保留默认值 32 会在动作空间预处理时报错。`ee6d` 清零夹爪输入时需要访问状态索引 19，关闭本体状态会导致索引越界（[action_hub.py#L468](../../../lerobot/src/lerobot/policies/xvla/action_hub.py#L468)）。
 
-[`generate_actions`](../../../lerobot/src/lerobot/policies/xvla/modeling_xvla.py#L252) 先算一次图文特征，抽一次 `[B,T,D]` 噪声，令估计值初始为零。默认迭代 10 次，传入小于 1 的步数会被提升到 1。下列伪代码保留了更新式中最重要的依赖：
+## 4. 推理与闭环执行
+
+生成一个动作块时，`generate_actions` 只计算一次图文与辅助视角特征，并在各轮迭代中复用同一份初始噪声。模型从全零动作估计出发，每轮将最新的干净动作估计与初始噪声重新插值，逐步减小噪声所占的比例。迭代次数 $N$ 由 `num_denoising_steps` 指定，默认为 10，小于 1 时按 1 次执行（[modeling_xvla.py#L252](../../../lerobot/src/lerobot/policies/xvla/modeling_xvla.py#L252)）。
 
 ```text
-ε ← 固定的初始噪声
-估计 ← 0
-对 i 从 N 递减到 1：
-    t ← i / N
-    X ← t × ε + (1 − t) × 估计
-    状态输入, 动作输入 ← 本动作空间的预处理(状态, X)
-    估计 ← Transformer(域, 图文特征, 状态输入, 动作输入, t)
-返回 本动作空间的后处理(估计)
+generate_actions(图像, 指令, 状态, 域编号, N):
+    条件特征 ← 编码主视角与指令，提取辅助视角特征
+    ε ← 给定的初始噪声，或采样一次标准高斯噪声 [B,T,D]
+    估计 ← 全零张量 [B,T,D]
+    N ← max(1, N)
+    对 i 从 N 递减到 1：
+        t ← i / N
+        X ← t × ε + (1 − t) × 估计
+        状态输入, 动作输入 ← 动作空间预处理(状态, X)
+        估计 ← Transformer(域编号, 条件特征, 状态输入, 动作输入, t)
+    返回 动作空间后处理(估计)
 ```
 
-令 $N=2$，单个连续通道初始噪声为 0.8。第一轮输入 0.8，若预测 0.2，则第二轮输入为 $0.5\times0.8+0.5\times0.2=0.5$。最终使用第二轮预测值。整个循环反复混合同一个噪声端点和最新的干净动作估计；直接改成累加网络输出会把位置估计当速度。`predict_action_chunk` 返回整块，`select_action` 在队列空时取前 `n_action_steps` 步，`reset` 清队列。[队列入口](../../../lerobot/src/lerobot/policies/xvla/modeling_xvla.py#L445)
+取 $N=2$，设某个连续动作分量的初始噪声为 0.8。第一轮 $t=1$，输入为 0.8；若模型预测为 0.2，则第二轮输入为 $0.5\times0.8+0.5\times0.2=0.5$。这个值是第二轮的带噪输入，最终动作取自第二轮的预测。若直接累加每轮的网络输出，就会把预测的目标位置误作速度。
 
-## 迁移一个检查点时，先查哪几项
+整块接口 `predict_action_chunk` 一次返回全部 $T$ 步动作。单步接口 `select_action` 仅在队列为空时重新预测，将前 `n_action_steps` 步入队，每个控制周期取出一步。默认执行完 32 步才依据新观测重规划；缩短入队长度可提高反馈频率，每次仍预测完整动作块。新回合开始前应调用 `reset()` 清空队列（[modeling_xvla.py#L445](../../../lerobot/src/lerobot/policies/xvla/modeling_xvla.py#L445)）。
 
-**看实际处理器。** 本地 `XVLAConfig` 默认块长 32、分词长度 64、状态宽度 32，通用归一化映射为 `IDENTITY`。作为对照，[公开基础模型配置](https://huggingface.co/lerobot/xvla-base/blob/cdb7964e4fe842935d671bfab5a5ebe00a96648c/config.json)列出块长 30、状态上限 20、动作 `MEAN_STD` 和分词上限 1024；其[保存的预处理器](https://huggingface.co/lerobot/xvla-base/blob/cdb7964e4fe842935d671bfab5a5ebe00a96648c/policy_preprocessor.json)却按 50 分词。若按配置重新构造并填到 1024，光文本就会超过 512 的位置表。复现时应把权重和处理器固定到同一修订，跟踪最终 `input_ids.shape`。
+## 5. 实现细节、局限与配置对照
 
-**看参数名。** [冻结开关](../../../lerobot/src/lerobot/policies/xvla/modeling_xvla.py#L127)默认允许训练视觉、语言、策略层和提示。关闭 `train_policy_transformer` 会冻结其中除提示外的策略参数；`freeze_vision_encoder` 控制视觉塔，`freeze_language_encoder` 同时控制语言编码器和共享词嵌入，视觉语言投影还需单独核对。[专用 AdamW](../../../lerobot/src/lerobot/optim/optimizers.py#L188)按名称中是否含 `vlm`、`soft_prompt` 分组。基础学习率 $10^{-4}$ 下，`vlm` 组初始化为 $10^{-5}$，连 `transformer.vlm_proj` 也匹配；提示按倍率设置，其他参数用基础值。更多训练取舍见 [[algorithms/training/adaptation|参数适配]]。
+### 5.1 检查点配置与预处理器
 
-**看权重布局和环境。** [`xvla` 额外依赖](../../../lerobot/pyproject.toml#L249)引入 Transformers；本地使用原生 Florence-2，需同时有视觉和文字配置。[旧版配置翻译](../../../lerobot/src/lerobot/policies/xvla/configuration_xvla.py#L170)与[旧权重迁移](../../../lerobot/src/lerobot/policies/xvla/modeling_xvla.py#L536)会处理旧键名、转置图像投影、补共享词嵌入，最终调用 `strict=True` 加载。切换动作宽度或域表大小时，相应权重也须匹配。
+公开基础模型的配置与 LeRobot 0.7.2 本地默认值在动作块长度、状态维度上限及归一化方式上均有差异。复现时应将权重与预处理器固定到同一修订，并以处理后的 `input_ids.shape` 确认实际文本长度。下表列出同一修订中记录的配置与分词设置（[公开基础模型配置](https://huggingface.co/lerobot/xvla-base/blob/cdb7964e4fe842935d671bfab5a5ebe00a96648c/config.json)，[保存的预处理器](https://huggingface.co/lerobot/xvla-base/blob/cdb7964e4fe842935d671bfab5a5ebe00a96648c/policy_preprocessor.json)）。
 
-在 LIBERO，[环境工厂](../../../lerobot/src/lerobot/envs/factory.py#L66)还会选择专门的适配步骤：[8 维观测](../../../lerobot/src/lerobot/policies/xvla/processor_xvla.py#L104)中的位置和轴角转为控制器坐标系下的 3+6 维状态，主相机以外的图像翻转两个空间轴；[单步动作](../../../lerobot/src/lerobot/policies/xvla/processor_xvla.py#L422)只读第一臂前 10 项，旋转转回轴角，夹爪大于 0.5 时取 +1，否则取 −1，合成 7 维。若新机器人只有 7 个关节指令，`auto` 或匹配的关节模式通常更直接；把 7 个数补到 20 并选择 `ee6d` 会把部分关节读作旋转分量。域提示无法替代这一步坐标定义。
+| 项目 | 本地默认配置 | 公开基础模型 |
+|---|---|---|
+| 动作块长度 | 32 | 30 |
+| 状态维度上限 | 32 | 20 |
+| 动作归一化 | `IDENTITY` | `MEAN_STD` |
+| 文本长度 | 默认补齐至 64 个 token | 配置上限为 1024，保存的预处理器按 50 个 token 分词；若重建时补齐至 1024，仅文本就超过位置表上限 512 |
+
+本地通过 `xvla` 额外依赖引入 Transformers，原生 Florence-2 需要同时提供视觉和文本配置。加载旧版检查点时，配置转换与权重迁移会处理旧键名、转置图像投影矩阵，并补全共享词嵌入的缺失键。最终加载使用 `strict=True`，因此改变动作维度或域表大小时，相应权重形状也须匹配（[pyproject.toml#L249](../../../lerobot/pyproject.toml#L249)，[configuration_xvla.py#L170](../../../lerobot/src/lerobot/policies/xvla/configuration_xvla.py#L170)，[modeling_xvla.py#L536](../../../lerobot/src/lerobot/policies/xvla/modeling_xvla.py#L536)）。
+
+### 5.2 参数冻结与学习率分组
+
+视觉塔、语言编码器、策略层和软提示默认均可训练。`freeze_vision_encoder` 控制视觉塔，`freeze_language_encoder` 同时控制语言编码器与共享词嵌入。关闭 `train_policy_transformer` 会冻结软提示以外的策略参数，提示由 `train_soft_prompts` 控制。若只微调提示，还需核对视觉语言投影是否已冻结（[modeling_xvla.py#L127](../../../lerobot/src/lerobot/policies/xvla/modeling_xvla.py#L127)）。
+
+专用 AdamW 优化器按可训练参数的名称分组。基础学习率为 $10^{-4}$ 时，名称含 `vlm` 的参数以 $10^{-5}$ 初始化，因此策略层中的 `transformer.vlm_proj` 也使用较低的学习率。名称含 `soft_prompt` 的参数按提示学习率倍率设置，其余参数使用基础学习率。不同微调范围的取舍见 [[algorithms/training/adaptation|参数适配]]（[optimizers.py#L188](../../../lerobot/src/lerobot/optim/optimizers.py#L188)）。
+
+### 5.3 LIBERO 的坐标转换与控制接口
+
+在 LIBERO 中，环境工厂为 X-VLA 选择专用适配步骤。标准 8 维观测包含 3 维末端位置、3 维轴角与 2 维夹爪关节读数。预处理保留末端位置，将轴角转换为控制器坐标系下的 6 维旋转表示，组成 $3+6$ 维本体状态；除主相机外，其余图像沿高、宽两个空间轴翻转（[factory.py#L66](../../../lerobot/src/lerobot/envs/factory.py#L66)，[processor_xvla.py#L104](../../../lerobot/src/lerobot/policies/xvla/processor_xvla.py#L104)）。
+
+单步动作转换只读取 `ee6d` 中第一臂的前 10 项，保留 3 维位置，将 6 维旋转转回 3 维轴角，并将夹爪输出按阈值离散化：大于 0.5 时取 $+1$，否则取 $-1$。三者合成的 7 维命令控制末端位姿和夹爪（[processor_xvla.py#L422](../../../lerobot/src/lerobot/policies/xvla/processor_xvla.py#L422)）。
+
+> [!WARNING] 末端命令与关节命令的区别
+> 若新机器人接收 7 个关节指令，直接补零至 20 维并选择 `ee6d`，会将部分关节指令解释为旋转分量。域编号能够选择已学习的投影和软提示，动作各维的坐标含义仍由动作空间定义。此时可选用 `auto` 或与控制器匹配的关节模式。
