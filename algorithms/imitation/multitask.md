@@ -1,30 +1,31 @@
-# 多任务 DiT：换了指令，哪一步动作会跟着变？
+# 多任务 DiT：语言条件调制与动作块生成
+
 [[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/imitation/index|模仿学习卷]] · [[algorithms/imitation/dagger|下一章：DAgger]]
 
-桌上同时摆着红杯和蓝杯。第 0 帧指令是“拿红杯”，第 5 帧改为“拿蓝杯”。如果一直调用 `select_action`，使用默认参数且中途没有重置，**第 24 帧才会用当时的指令重新生成动作**。若指令只在第 5 帧短暂出现，下一次生成甚至看不到它。
+多任务 DiT（Multi-Task DiT）用一套策略学习多项任务，以语言指令区分相同观测下的操作目标。模型沿用 [TRI 原论文](https://arxiv.org/abs/2507.05331)的扩散 Transformer，通过自适应层归一化（AdaLN）将指令、图像和机器人状态作为条件引入每一层。LeRobot 0.7.2 的策略入口为 `MultiTaskDiTPolicy`，在扩散目标之外还支持流匹配（[modeling_multi_task_dit.py#L84](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L84)）。
 
-这件事把 Multi-Task DiT 的三条路径串了起来：任务字符串怎样还原到每个样本，观测与语言怎样调制一整段动作，以及每次什么时候重新运行生成器。要判断策略是否学会听指令，先找到新指令首次进入网络的时刻。
+## 1. 输入输出与数据契约
 
-## 从第 0 帧追到第 24 帧
+### 1.1 观测窗口与动作对齐
 
-设 $O$ 为观测长度，$H$ 为生成长度，$R$ 为执行长度。[本地默认配置](../../../lerobot/src/lerobot/policies/multi_task_dit/configuration_multi_task_dit.py#L33)是 $O=2,H=32,R=24$。[训练窗口](../../../lerobot/src/lerobot/policies/multi_task_dit/configuration_multi_task_dit.py#L254)相对当前帧 $t$ 取观测 $[-1,0]$，动作 $[-1,0,\ldots,30]$。推理时完整样本形状为 $[B,32,D]$，其中 $D$ 为动作维数。[执行切片](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L135)从 $O-1=1$ 开始，取 `[:,1:25]`，对应 $t$ 到 $t+23$。在 30 Hz 下，计划更新间隔约为 0.8 秒。
+记当前帧为 $t$，批大小为 $B$，机器人状态维度为 $S$，动作维度为 $D$。训练时，观测序列与目标动作块从同一帧开始，当前帧对应观测序列的末项。因此，若观测窗口包含历史帧，生成的动作块开头也包含与这些历史帧对齐的动作（[configuration_multi_task_dit.py#L33](../../../lerobot/src/lerobot/policies/multi_task_dit/configuration_multi_task_dit.py#L33)，[configuration_multi_task_dit.py#L254](../../../lerobot/src/lerobot/policies/multi_task_dit/configuration_multi_task_dit.py#L254)）。
 
-| 控制帧 | 观测缓存 | 动作与语言的关系 |
-|---|---|---|
-| 0 | 复制首帧得到 `[0,0]` | 用“拿红杯”采样，执行首条，余 23 条 |
-| 5 | `[4,5]` | 仍弹出第 0 帧计划中的命令；语言不进历史队列 |
-| 23 | `[22,23]` | 弹出原计划的最后一步 |
-| 24 | `[23,24]` | 用当前任务字符串和两帧观测重新生成整段 |
+| 参数 | 含义 | 默认值 | 张量形状 | 相对当前帧的默认偏移 |
+|---|---|---:|---|---|
+| `n_obs_steps` | 观测长度 $O$ | 2 | 状态 $[B,O,S]$ | $[-1,0]$ |
+| `horizon` | 生成长度 $H$ | 32 | 目标或生成动作块 $[B,H,D]$ | $[-1,0,\ldots,30]$ |
+| `n_action_steps` | 执行长度 $R$ | 24 | 入队动作 $[B,R,D]$ | $[0,1,\ldots,23]$ |
 
-[reset](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L149)创建状态、动作及可选图像队列。[select_action](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L183)先组装图像、更新历史，再检查是否需要预测。只有队列为空才调用 `predict_action_chunk`，后者进入评估模式，把批次中的状态和图像替换成堆叠的队列，保留当前批次的语言字段。刚重置就直接调用这个预测入口，会尝试堆叠空队列。若任务切换时主动重置以丢弃旧命令，[首次填充](../../../lerobot/src/lerobot/policies/utils.py#L39)也会重复当前帧，短时速度线索随之丢失。
+从 0 开始编号，当前帧对应动作块的第 $O-1$ 项，策略从这一项起截取连续 $R$ 步。默认 $O=2,H=32,R=24$，完整动作块的形状为 $[B,32,D]$，第 0 项对应 $t-1$。因此 `predict_action_chunk` 从 $O-1=1$ 开始，返回切片 `[:,1:25]`，覆盖 $t$ 到 $t+23$（[modeling_multi_task_dit.py#L135](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L135)）。
 
-训练数据另有一个容易和执行切片混淆的数字。`drop_n_last_frames` 未显式指定时，[构造配置会计算](../../../lerobot/src/lerobot/policies/multi_task_dit/configuration_multi_task_dit.py#L117) $H-R-O+1=7$。这正好等于执行段之后剩下的生成位置数。它控制采样器丢弃的回合末尾起点，最后一个保留起点仍可能需要填充。对比 [[algorithms/imitation/diffusion|一维 U-Net 扩散策略]] 时，后者的同名字段是固定值 7，调整窗口后两者可能分开。
+> [!NOTE] 回合末尾的训练起点
+> 若未指定 `drop_n_last_frames`，配置会按执行段之后剩余的动作步数计算该值，默认为 $H-R-O+1=7$。采样器据此丢弃回合末尾的 7 个训练起点，最后一个保留起点对应的动作块仍可能需要补齐。[[algorithms/imitation/diffusion|一维 U-Net 扩散策略]]的同名参数默认固定为 7，调整窗口长度后两者可能不同（[configuration_multi_task_dit.py#L117](../../../lerobot/src/lerobot/policies/multi_task_dit/configuration_multi_task_dit.py#L117)）。
 
-## 四条样本为何只有两行语言输入
+### 1.2 任务文本去重与样本索引
 
-训练入口 [forward](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L201) 接收已经处理过的批次，先把多路图像堆叠，再调用 `ObservationEncoder.encode`，最后由目标对象计算损失。追语言要再往上游看一层。
+同一批次中的多条轨迹可以共享一条指令。添加批维度后，`DedupTaskTokenizerProcessorStep` 从补充数据中读取任务字符串，按首次出现的顺序去重，并为每条轨迹保存文本行号。分词后，处理器将批次移至目标设备，对图像做均值-标准差归一化，对状态和动作做最小值-最大值归一化（[processor_multi_task_dit.py#L125](../../../lerobot/src/lerobot/policies/multi_task_dit/processor_multi_task_dit.py#L125)，[tokenizer_processor.py#L124](../../../lerobot/src/lerobot/processor/tokenizer_processor.py#L124)）。
 
-[预处理链](../../../lerobot/src/lerobot/policies/multi_task_dit/processor_multi_task_dit.py#L125)在补批轴之后、迁移设备与归一化之前处理文本。`DedupTaskTokenizerProcessorStep` 从[补充数据中取任务字符串](../../../lerobot/src/lerobot/processor/tokenizer_processor.py#L124)，按第一次出现的顺序去重，缓存每个字符串的词元编号与注意力掩码。假设批次按顺序是：
+设批次中有 $U$ 条不同的指令，默认每条指令截断或向右补齐至 77 个 token。以 $B=4$、$U=2$ 为例，`observation.language.tokens` 与 `attention_mask` 的形状均为 $[2,77]$，`observation.language.row_index` 的形状为 $[4]$。各样本与文本行的对应关系如下（[configuration_multi_task_dit.py#L89](../../../lerobot/src/lerobot/policies/multi_task_dit/configuration_multi_task_dit.py#L89)）：
 
 ```text
 任务       = [拿红杯, 拿蓝杯, 拿红杯, 拿红杯]
@@ -32,45 +33,48 @@
 row_index  = [0, 1, 0, 0]
 ```
 
-批量 $B=4$，独立字符串数 $U=2$。按[默认最大长度 77](../../../lerobot/src/lerobot/policies/multi_task_dit/configuration_multi_task_dit.py#L89)，`observation.language.tokens` 和 `attention_mask` 各为 $[2,77]$，`observation.language.row_index` 为 $[4]$。[文本编码器](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L248)冻结 CLIP 文本模型，取 `pooler_output`，再通过可训练的线性层投影到 $d=512$ 维。随后[按行号还原](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L396)为 $[4,512]$，沿观测时间轴复制为 $[4,2,512]$。
+处理器按字符串缓存 token 编号与注意力掩码，每批仍由文本编码器处理 $U$ 行输入。上例中，三条“拿红杯”的轨迹共用第 0 行文本特征，各自的动作误差分别计入损失，梯度在共享的文本投影层汇总。因此，打乱轨迹顺序时应同步重排 `row_index`，直接用四条轨迹的索引重排两行 token 会造成索引越界或指令错配。
 
-因此缓存的是分词结果，文本模型每批仍处理 $U$ 行；同一指令的三条轨迹各自贡献动作损失，梯度会汇入共享的文本投影。打乱样本顺序时要同步打乱 `row_index`，直接用四行的样本索引重排两行词元会错配。在线换指令时，送入两帧历史的也是同一个**当前**文本向量。
+> [!WARNING] 跨批次缓存的序列长度
+> 处理器只对缓存中缺失的字符串分词，随后直接堆叠各条指令的缓存结果。若将默认的 `max_length` 改为 `longest`，不同批次首次出现的指令可能补齐到不同长度，日后在同一批次中便无法堆叠。固定补齐长度可使各批次的缓存行等长（[processor_multi_task_dit.py#L65](../../../lerobot/src/lerobot/policies/multi_task_dit/processor_multi_task_dit.py#L65)）。
 
-还有两个可定位的输入问题：
+## 2. 模型结构与信息流
 
-- [缓存实现](../../../lerobot/src/lerobot/policies/multi_task_dit/processor_multi_task_dit.py#L65)只对缺失字符串分词，再把缓存中的各行直接堆叠。若把固定长度改为 `longest`，先后两个批次新出现的字符串可能被填充到不同长度，日后同批出现时就无法堆叠。固定长度让跨批缓存保持相同宽度。
-- 条件宽度在建模时已计入文本；绕开处理器且省略词元时，`encode` 会跳过文本拼接，随后调制层输入宽度不足。即使只训练单一任务，也应给每条样本提供一致的任务描述。状态同理，`encode` 一开始就读取 `batch[OBS_STATE]`。相关字段的归属见 [[architecture/language|语言输入与处理器]]。
+### 2.1 多模态观测编码
 
-## 相机和文本都去哪里了
+文本与图像默认由 [CLIP ViT-B/16](https://huggingface.co/openai/clip-vit-base-patch16/blob/main/config.json) 分别编码。冻结的文本模型输出 512 维 `pooler_output`，可训练的线性层将其映射至动作网络的隐藏维度 $d_{\mathrm h}=512$。按 `row_index` 还原样本顺序后，指令向量沿时间轴广播，两帧观测共享当前指令（[modeling_multi_task_dit.py#L248](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L248)，[modeling_multi_task_dit.py#L396](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L396)）。
 
-取两台相机 $N=2$，机器人状态维数 $S=7$，动作维数 $D=7$。默认共享视觉编码器，先把 $[B,O,N,3,h,w]$ 展成 $[BON,3,h,w]$。有配置时先缩放，再做训练随机裁剪或评估中心裁剪。每台相机独立建模时改按机位拆成 $N$ 组 $BO$ 张图像，最后仍按机位顺序拼接。见[图像预处理](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L317)和[两种编码路径](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L367)。
+设 $N$ 台相机的图像尺寸均为 $H_I\times W_I$。默认共享视觉编码器时，输入从 $[B,O,N,3,H_I,W_I]$ 展平为 $[BON,3,H_I,W_I]$；独立编码时，每个编码器处理 $BO$ 张图像。图像按需缩放后，训练时随机裁剪，评估时居中裁剪。各路特征按机位顺序拼接（[modeling_multi_task_dit.py#L317](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L317)，[modeling_multi_task_dit.py#L367](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L367)）。
 
-默认 [CLIP ViT-B/16 配置](https://huggingface.co/openai/clip-vit-base-patch16/blob/main/config.json) 的视觉隐藏宽度 $V=768$，文本隐藏宽度 512。[视觉分支](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L230)取 `last_hidden_state[:,0]`，每幅图只留下一个 CLS 向量。动作 Transformer 的序列长度始终是 $H$。空间图块和语言词元都已在各自编码器内汇总。
+视觉编码器取 `last_hidden_state[:,0]`，每幅图仅保留一个 $V=768$ 维的 `[CLS]` 向量。图像块与文本 token 均已在各自的编码器内汇总，因此增加相机或延长指令时，动作 Transformer 的序列长度仍为 $H$。延续上例，取 $N=2$、$S=7$、$D=7$，各阶段的张量形状如下（[modeling_multi_task_dit.py#L230](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L230)）：
 
-| 中间量 | 本例形状 | 拼接规则 |
+| 中间张量 | 本例形状 | 生成方式 |
 |---|---|---|
-| 图像 CLS | $[16,768]$ | 4 条轨迹 × 2 帧 × 2 台相机 |
+| 指令投影 | $[2,512]$ | 每条不同的指令对应一行 |
+| 每帧文本特征 | $[4,512] \to [4,2,512]$ | 按行号还原至 4 条轨迹，再沿时间轴广播 |
+| 图像 `[CLS]` | $[16,768]$ | 4 条轨迹 × 2 帧 × 2 台相机 |
 | 每帧视觉特征 | $[4,2,1536]$ | 两台相机沿特征维拼接 |
 | 每帧联合条件 | $[4,2,2055]$ | $7+1536+512$，顺序为状态、视觉、文本 |
-| 观测条件 $c$ | $[4,4110]$ | 展平观测时间和特征轴 |
-| 加入生成时间后的条件 $f$ | $[4,4366]$ | 256 维时间嵌入放在 $c$ 前面 |
-| 动作隐藏序列 | $[4,32,512]$ | 每个动作由 7 维线性投影到 512 维 |
+| 观测条件 $c$ | $[4,4110]$ | 合并观测时间轴与特征轴 |
+| 调制条件 $f$ | $[4,4366]$ | 在 $c$ 前拼接 256 维生成时间嵌入 |
+| 动作隐藏序列 | $[4,32,512]$ | 每步动作由 7 维线性投影至 512 维 |
 
-由[条件维数计算](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L345)，$c$ 的宽度是 $O(S+NV+d)$。即使共享视觉主干，增加机位仍会扩大每层的条件投影。按默认 6 层、每层输出 $6d$ 个调制系数计算，多一台相机会给这些线性层合计增加 $6\times(2\times768)\times(6\times512)=28\,311\,552$ 个权重。若要比较共享与独立视觉主干，应固定机位数量。
+观测条件 $c$ 的维度为 $O(S+NV+d_{\mathrm h})$。即使共享视觉主干，增加一台相机也会使每层调制输入增加 $OV$ 维。默认 6 层各输出 $6d_{\mathrm h}$ 个调制系数，合计新增 $6\times(2\times768)\times(6\times512)=28\,311\,552$ 个权重。比较共享与独立视觉主干时应固定机位数（[modeling_multi_task_dit.py#L345](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L345)）。
 
-[参数分组](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L113)跳过冻结参数，把视觉编码器的学习率乘以 `vision_encoder_lr_multiplier`。按[默认值](../../../lerobot/src/lerobot/policies/multi_task_dit/configuration_multi_task_dit.py#L71)，视觉主干为 $2\times10^{-6}$，文本投影和动作网络使用 $2\times10^{-5}$。这使视觉表征能随机器人画面调整，冻结的文本模型则保留原来的编码。
+> [!WARNING] 缺少任务描述或机器人状态
+> 调制层的输入维度在构造时已计入文本特征。若绕过处理器且省略文本 token，`encode` 会跳过文本拼接，导致调制层的输入维度不足。即使只训练单一任务，也应为每条样本提供一致的任务描述。状态字段则在 `encode` 入口就由 `batch[OBS_STATE]` 直接读取，缺失时会触发键错误（见 [[architecture/language|语言输入与处理器]]）。
 
-## DiT 怎样把同一句话作用到每个动作位置
+### 2.2 生成时间与自适应层归一化
 
-模型有两种“时间”。动作在序列中的位置 $j$ 表示机器人第几步执行；生成时间 $\tau$ 表示整段动作目前处于哪一级噪声或哪一段流上。前者进入位置编码，后者经[正弦嵌入与 MLP](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L600)生成 256 维向量，与观测拼成 $f$。一次采样内 $c$ 固定，$\tau$ 随迭代变化。
+位置编码用动作序号 $j$ 表示轨迹中各步的先后次序。生成时间 $\tau$ 描述整个动作块所处的噪声等级或流匹配进度，经正弦嵌入与多层感知机（MLP）映射为 256 维向量，再与 $c$ 拼接为 $f$。生成一个动作块时，观测条件 $c$ 保持固定，调制条件 $f$ 则随 $\tau$ 逐次更新（[modeling_multi_task_dit.py#L600](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L600)）。
 
-每个 [TransformerBlock](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L561)独立将 $f$ 经 SiLU 和线性层映射为 $6d$ 个量，分给自注意力和前馈网络各一组偏移、缩放和门控。令
+每个 Transformer 块的调制层独立地对 $f$ 施加 SiLU 激活和线性变换，输出六个形状为 $[B,d_{\mathrm h}]$ 的向量。自注意力分支与前馈分支各使用一组偏移、缩放和门控向量，分别以下标 $a$ 和 $m$ 区分。对输入隐藏序列 $X$，记带偏移 $b$ 和缩放增量 $s$ 的层归一化为（[modeling_multi_task_dit.py#L561](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L561)）：
 
 $$
 M(X;b,s)=(1+s)\odot\operatorname{LN}(X)+b,
 $$
 
-则一次块更新是
+其中 $\odot$ 表示逐元素乘法。偏移与缩放作用于归一化后的分支输入，门控向量 $g_a,g_m$ 则控制各分支输出对残差更新的贡献。六个向量都沿 $H$ 个动作步广播，因此同一条指令可以同时影响整段轨迹。两个分支依次更新隐藏序列：
 
 $$
 \begin{aligned}
@@ -79,30 +83,46 @@ X''&=X'+g_m\odot\operatorname{MLP}(M(X';b_m,s_m)).
 \end{aligned}
 $$
 
-每个系数是 $[B,d]$，沿 $H$ 个位置广播。文本通过这些系数影响整个动作段。动作位置之间做双向自注意力；例如第 1 步可以参考当前候选轨迹中第 20 步的姿态。训练时网络读的是带噪轨迹，执行时整段也同时可见。
+各动作步共享调制系数，但每一步都可以通过双向自注意力读取其他步的动作特征。例如，第 1 步的接近方向可以参考第 20 步的候选抓取姿态。训练时，网络读取整段带噪轨迹；推理时，每次迭代也同时更新全部 $H$ 步，因而可以在生成过程中协调接近与抓取两个阶段。
 
-[AdaLN-Zero 初始化](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L640)把各层调制线性层的权重和偏置归零。初始时 $g_a=g_m=0$，每块是恒等映射；输入和输出投影仍在工作，所以整网初始预测一般有值。此时单独换文字或生成时间，固定带噪输入，输出相同。第一轮反传可以沿残差分支的输出更新门控行；分支内部参数的梯度先被零门控挡住。若要判断语言条件是否生效，应该在训练后的权重上比较。
+> [!NOTE] AdaLN-Zero 初始化与首次反向传播
+> 初始化时，各调制线性层的权重和偏置均为零。此时 $g_a=g_m=0$，每个 Transformer 块都是恒等映射，但输入与输出投影仍在起作用，全网的初始预测通常非零。固定带噪输入时，单独改变指令或生成时间会得到相同输出。首次反向传播可依据分支输出更新门控参数，而零门控使分支内部参数的梯度为零。因此应使用训练后的权重评估指令的作用（[modeling_multi_task_dit.py#L640](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L640)）。
 
-### 位置编码的两个开关可以同时打开
+### 2.3 动作序列的位置编码
 
-默认 RoPE 在每头的查询和键上按位置旋转。[旋转代码](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L438)把每头的前后两半配对，因此每头维数必须为偶数；默认 $512/8=64$。对同一频率，旋转后的内积满足 $(R_iq)^\top(R_jk)=q^\top R_{j-i}k$，相对间距由此进入注意力。
+默认的 RoPE 将每个注意力头的前后两半分量配对，按动作序号旋转查询与键。因此每头维度须为偶数，默认 8 个头，每头 $512/8=64$ 维。记 $R_i$ 为序号 $i$ 对应的旋转矩阵，则在同一频率下，查询与键的内积满足 $(R_iq)^\top(R_jk)=q^\top R_{j-i}k$，注意力分数由此包含两步之间的相对间距（[modeling_multi_task_dit.py#L438](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L438)）。
 
-[使用文档](../../../lerobot/docs/source/multi_task_dit.mdx#L151)把绝对位置编码描述为会关闭 RoPE。本地[构造器](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L612)独立判断 `use_positional_encoding` 和 `use_rope`。两者为真时先将可学习位置向量加到动作投影，再在注意力里旋转查询和键。若做“只用绝对位置”的消融，应显式把 `use_rope` 设为 `False`。两者都关闭时，各位置共享同一条件且没有位置标识，在评估模式下重排输入动作会相应重排输出，模型失去显式表达先后次序的途径。
+> [!WARNING] 绝对位置编码与 RoPE 的开关相互独立
+> 使用文档称启用绝对位置编码会关闭 RoPE，LeRobot 0.7.2 的构造器实际分别读取 `use_positional_encoding` 和 `use_rope`。两者同时开启时，模型先将可学习的绝对位置向量加到动作投影上，再在注意力层中旋转查询与键（[multi_task_dit.mdx#L151](../../../lerobot/docs/source/multi_task_dit.mdx#L151)，[modeling_multi_task_dit.py#L612](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L612)）。
+>
+> 若要单独评估绝对位置编码，应在开启 `use_positional_encoding` 的同时显式设置 `use_rope=False`。若两者均关闭，各动作步共享同一条件且缺少显式的顺序信息。此时在评估模式下重排输入动作，输出会按相同方式重排。
 
-## 同一个预测器，两套训练目标
+## 3. 训练目标与损失细节
 
-[策略初始化](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L84)根据 `objective` 选择目标对象。两条分支的输入和输出都是 $[B,H,D]$，但网络输出代表的物理量不同。设 $A$ 是归一化示教，$\epsilon$ 是同形标准高斯噪声。令 $m_{bj}$ 表示该时间位置是否计入损失，两条分支都使用
+### 3.1 预测目标与有效元素归约
+
+策略在初始化时按 `objective` 选择训练目标。训练入口 `forward` 先将预处理后的多路图像沿机位轴堆叠，再通过 `ObservationEncoder.encode` 构造观测条件 $c$，最后由所选目标计算损失。两种目标使用相同的预测器结构，带噪动作块与网络输出的形状均为 $[B,H,D]$，但输出所表示的物理量不同（[modeling_multi_task_dit.py#L201](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L201)）。
+
+| `objective` | 生成时间 | 监督目标 $Y$ | 默认推理方法 |
+|---|---|---|---|
+| `diffusion`（默认） | 离散噪声等级 $k$，共 100 级 | 默认预测噪声 `epsilon`，也可预测干净动作 `sample` | DDPM，`num_inference_steps=None` 时沿用 100 步 |
+| `flow_matching` | 连续时间 $\tau$，默认按反转后的 Beta 分布采样 | 沿插值路径的速度 | Euler，`num_integration_steps=100` |
+
+记 $A$ 为归一化后的示教动作块，$\epsilon$ 为同形的标准高斯噪声，$X_\tau$ 为生成时间 $\tau$ 对应的带噪动作块。以 $f_\theta$ 表示预测器，下标 $b,j,d$ 分别索引样本、动作步和动作分量。若 $m_{bj}$ 表示该步是否计入损失，两种目标均按下式计算逐元素均方误差：
 
 $$
 \mathcal L=\frac{\sum_{b,j,d}m_{bj}\big(f_\theta(X_\tau,\tau,c)_{bjd}-Y_{bjd}\big)^2}
 {\max(1,D\sum_{b,j}m_{bj})}.
 $$
 
-只有打开 `do_mask_loss_for_padding` 且批次含 `pad.time.action` 时才令 $m$ 为有效位置掩码。否则对全部元素取均值。见[扩散分支](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L717)和[流匹配分支](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L785)。例如一个标量序列的平方误差为 $[1,4,9]$，末位是填充，带有效掩码时损失是 $5/2$；缺键时即使开关已开，结果仍是 $14/3$。
+默认 `do_mask_loss_for_padding=False`，所有 $m_{bj}$ 均为 1，损失按全部元素取均值。只有开启该选项且批次含有 `pad.time.action` 时，才以 `~pad.time.action` 作为有效步掩码。此时分母为全批有效步数乘以动作维度 $D$，下限为 1（[modeling_multi_task_dit.py#L717](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L717)，[modeling_multi_task_dit.py#L785](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L785)）。
 
-### 扩散：从离散的大噪声等级往回走
+> [!WARNING] 缺少时间掩码时的损失
+> 设一条标量动作序列的逐步平方误差为 $[1,4,9]$，末步为补齐项。启用掩码且提供有效的时间字段时，仅前两步参与归约，损失为 $(1+4)/2=5/2$。若批次缺少 `pad.time.action`，即使已开启掩码选项，损失仍为 $(1+4+9)/3=14/3$。
 
-[DiffusionObjective](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L698)为每条轨迹均匀抽整数 $k$，默认范围是 0 到 99。记 $\bar\alpha_k$ 为调度器的累计保留系数：
+### 3.2 扩散目标
+
+扩散目标 `DiffusionObjective` 默认从 0 到 99 的整数中为每条轨迹独立、均匀地抽取一个噪声等级 $k$。同一动作块的所有步共享该等级，预测器只需做一次前向计算。记 $\bar\alpha_k$ 为调度器的累计保留系数，则带噪输入及 `prediction_type` 对应的监督目标为（[modeling_multi_task_dit.py#L698](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L698)）：
 
 $$
 X_k=\sqrt{\bar\alpha_k}A+\sqrt{1-\bar\alpha_k}\epsilon,\quad
@@ -112,32 +132,47 @@ A & \text{sample}.
 \end{cases}
 $$
 
-训练只预测一次。推理从噪声开始，沿[调度器给出的反向时间表](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L727)反复用 `prev_sample` 替换整段动作。默认 DDPM，`num_inference_steps=None` 时沿用 100 步。传入同一个初始 `noise` 后，DDPM 在反向过程中仍会取随机量；要隔离语言变化，可用固定初始噪声的 DDIM，在相同评估条件下成对比较。
+### 3.3 流匹配目标
 
-### 流匹配：沿连续时间从噪声走向动作
-
-改用 `objective=flow_matching`，令 $\sigma=\text{sigma\_min}$。[本地插值](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L775)和对时间求导的结果为
+当 `objective=flow_matching` 时，生成时间 $\tau$ 从噪声端的 0 增至数据端的 1。记 $\sigma=\text{sigma\_min}$ 为终点保留的噪声系数，训练时为每条轨迹采样一个连续时间，并沿动作步和动作维度广播。对插值路径求导即可得到速度目标（[modeling_multi_task_dit.py#L775](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L775)）：
 
 $$
 X_\tau=\tau A+[1-(1-\sigma)\tau]\epsilon,\qquad
 Y=\frac{dX_\tau}{d\tau}=A-(1-\sigma)\epsilon.
 $$
 
-起点 $X_0=\epsilon$，终点 $X_1=A+\sigma\epsilon$。默认 $\sigma=0$ 时终点为示教。若 $\sigma>0$，训练路径末端保留噪声；本地积分器直接返回终点，也没有使用扩散调度器的 `clip_sample`。动作尺度应结合 [[algorithms/training/normalization|归一化与逆变换]] 检查。
+路径起点为 $X_0=\epsilon$，终点为 $X_1=A+\sigma\epsilon$，默认 $\sigma=0$ 时终点恰为示教动作。对给定的一对示教与噪声，沿直线的速度恒定。训练时，多条轨迹可以经过相近的带噪状态，均方误差下的最优预测是给定当前位置、时间和观测的条件平均速度。沿这一速度场生成的轨迹通常会弯曲，因而推理仍需要数值积分。
 
-取一个标量 $A=0.7,\epsilon=-0.5,\sigma=0.1,\tau=0.4$。带噪输入为 $0.28+0.64(-0.5)=-0.04$，速度目标为 $0.7-0.9(-0.5)=1.15$。沿这一对端点的直线再走 $0.6$，得到 $-0.04+0.6\times1.15=0.65$，正是 $A+\sigma\epsilon$。单对端点的速度恒定，模型学的却是给定当前位置、时间和观测下的条件平均速度，多条示教对应的平均场一般会弯曲，因此仍需要数值积分。
+**标量示例**：取 $A=0.7,\epsilon=-0.5,\sigma=0.1,\tau=0.4$。带噪输入为 $0.28+0.64(-0.5)=-0.04$，速度目标为 $0.7-0.9(-0.5)=1.15$。沿这条直线继续积分 $0.6$ 个时间单位，得到 $-0.04+0.6\times1.15=0.65$，恰好等于 $A+\sigma\epsilon$。
 
-[时间采样](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L763)也有方向性。默认抽 $u\sim\operatorname{Beta}(1.5,1)$ 后取 $\tau=0.999(1-u)$，所以
+训练时，生成时间的采样分布决定了插值路径上各段接受监督的频率。默认先抽取 $u\sim\operatorname{Beta}(1.5,1)$，再取 $\tau=0.999(1-u)$。由于 $u$ 的分布偏向较大的取值，反转后训练样本更集中于噪声起点一侧，生成时间的期望为（[modeling_multi_task_dit.py#L763](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L763)）：
 
 $$
 \mathbb E[\tau]=0.999\left(1-\frac{1.5}{1.5+1}\right)=0.3996.
 $$
 
-反转使训练更常落在靠近噪声起点的一侧。`uniform` 分支直接抽均匀时间。采样时两者都用从 0 到 1 的等距网格，训练时的 Beta 分布只改变监督位置的密度。
+### 3.4 编码器与动作网络的学习率
 
-## 比较求解器要数网络调用
+多任务训练保留预训练文本模型的语义表征，通过可训练的投影层调整文本特征与动作网络的对应关系。视觉编码器则以较小的学习率适应机器人相机的画面。优化器分组时跳过冻结参数，并将视觉编码器的学习率设为基础学习率与 `vision_encoder_lr_multiplier` 的乘积（[modeling_multi_task_dit.py#L113](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L113)，[configuration_multi_task_dit.py#L71](../../../lerobot/src/lerobot/policies/multi_task_dit/configuration_multi_task_dit.py#L71)）。
 
-[流匹配采样](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L796)使用 `num_integration_steps`，默认 100。设步长 $h=1/n$，速度场记作 $v$。Euler 每步调用一次网络，$x\leftarrow x+h\,v(x,\tau,c)$。[四阶 Runge–Kutta](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L841)每步在起点、两个中间估计和终点各调用一次：
+| 参数组 | 默认更新方式 | 学习率 |
+|---|---|---:|
+| CLIP 文本模型 | 冻结 | — |
+| 文本投影层与动作网络 | 使用基础学习率 `optimizer_lr` | $2\times10^{-5}$ |
+| 视觉编码器 | 默认乘数为 0.1 | $2\times10^{-6}$ |
+
+## 4. 推理与闭环执行
+
+### 4.1 反向扩散与速度场积分
+
+两种生成方法都从形状为 $[B,H,D]$ 的噪声开始，在固定的观测条件 $c$ 下迭代更新整段动作。扩散分支按调度器给出的反向时间表逐级去噪，每次先由预测器估计噪声或干净动作，再由调度器计算 `prev_sample`，用它替换当前动作块（[modeling_multi_task_dit.py#L727](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L727)）。
+
+> [!NOTE] 指令对照实验中的随机性
+> 默认 DDPM 在反向扩散过程中还会引入随机噪声。即使为两条指令传入相同的初始 `noise`，采样过程中的随机差异仍可能改变轨迹。若要分离指令变化的影响，可使用 DDIM 或流匹配，在相同的评估模式、观测历史和初始噪声下成对比较。
+
+流匹配训练可将 `timestep_sampling_strategy` 从默认的 `beta` 改为 `uniform`，直接均匀抽取时间。两种训练方式只改变监督点的分布，推理均在 0 到 1 的等距网格上积分。记 `num_integration_steps` 为 $n$，默认 $n=100$，则步长 $h=1/n$（[modeling_multi_task_dit.py#L796](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L796)）。
+
+记当前动作块为 $x$，预测速度场为 $v$。Euler 法在每步起点调用一次网络，按 $x\leftarrow x+h\,v(x,\tau,c)$ 更新。四阶 Runge–Kutta 法（RK4）分别在起点、两个中间状态估计以及终点估计处求值，每步共调用四次网络，再对四个速度加权平均（[modeling_multi_task_dit.py#L841](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L841)）：
 
 $$
 \begin{aligned}
@@ -147,16 +182,58 @@ x_{\rm next}&=x+\tfrac h6(k_1+2k_2+2k_3+k_4).
 \end{aligned}
 $$
 
-给定相同的 4 次调用预算，取示例场 $v(x,\tau)=\tau^2$、初值 $-0.5$。Euler 四步得到 $-0.5+(0+0.25^2+0.5^2+0.75^2)/4=-0.28125$；RK4 一步得到 $-0.5+(0+2\times0.25+2\times0.25+1)/6=-1/6$，恰好等于解析解。这个多项式例子展示了取样位置的作用。实际策略还受速度拟合误差影响，可将 Euler 40 步与 RK4 10 步配对，比较端点偏差、动作接缝和单段延迟。
+**固定预测器调用次数的示例**：设 $v(x,\tau)=\tau^2$，初值为 $-0.5$，从 0 积分至 1。同样调用预测器 4 次，Euler 法可积分 4 步，RK4 可积分 1 步。该例中速度只随时间变化，RK4 的两个中间估计虽然对应不同的状态，却都在 $\tau=0.5$ 处求值，因而速度均为 $0.25$。
 
-## 消融：是任务没分清，还是生成时机不对
+| 求解器 | 求值时刻 | 积分终点 |
+|---|---|---|
+| Euler，4 步 | $0,0.25,0.5,0.75$ | $-0.5+(0+0.25^2+0.5^2+0.75^2)/4=-0.28125$ |
+| RK4，1 步 | $0,0.5,0.5,1$ | $-0.5+(0+2\times0.25+2\times0.25+1)/6=-1/6$，恰好等于解析解 |
 
-[TRI 的研究结果](https://www.tri.global/research/careful-examination-large-behavior-models-multitask-dexterous-manipulation)区分了两种比较：预训练后针对下游任务微调，和直接拿多任务预训练权重执行。前者在其实验中持续带来收益；后者相对从头训练的单任务策略，优势并不稳定。若想判断“听错话”是否由任务混合引起，可保留单任务基线，分别报告直接执行和微调后的结果，再做三组更细的对照。
+> [!NOTE] 流匹配的终点与动作尺度
+> 若 $\sigma>0$，训练路径的终点仍含噪声。LeRobot 的流匹配积分器直接返回积分终点，扩散调度器的 `clip_sample` 对该分支不起作用。若生成动作的幅值偏离示教范围，应结合终点噪声系数和 [[algorithms/training/normalization|归一化与逆变换]] 检查动作尺度。
 
-1. **语言能否控制方向？** 在红杯和蓝杯同时可见的相同起始场景，分别从空队列开始，固定历史、评估模式和初始噪声，用 DDIM 或流匹配比较两条指令。记录首次靠近的杯子、最终拿起的杯子和首次方向分离的帧。再把两个目标的位置对调，分辨模型依靠颜色还是固定桌面位置。
-2. **旧动作是否挡住新指令？** 固定模型和生成参数，在回合中的同一时刻切换任务，改变 $R$，记录切换到首次重采样、重采样到转向的两个间隔。第一个间隔随队列余量变化，第二个间隔才涉及生成结果和运动响应。
-3. **目标还是求解器？** 比较扩散与流匹配时要分别训练，固定数据、权重初始化方案、归一化、执行切片和预测器调用预算。比较 Beta 与均匀采样时也应重训。Euler 和 RK4 之间则可以直接复用同一份速度场权重。不同目标的训练损失单位不同，最终用相同的分任务成功率、错误目标率和延迟比较。
+### 4.2 动作队列与指令切换
 
-当同一观测对应多个由语言指定的任务时，这条路径让任务直接参与每层动作生成。若失败集中在很小、位置接近的目标，可先核对裁剪后的画面，再考察每幅图只保留一个 CLS 向量的代价；[[algorithms/imitation/act|ACT 的空间特征序列]]提供了另一种保留位置信息的方式。
+单步接口 `select_action` 每个控制周期都更新状态与图像历史，仅当动作队列为空时才调用 `predict_action_chunk`。预测时，策略进入评估模式，用堆叠的历史观测替换批次中的状态和图像，并保留当前批次的语言字段。因此，指令首次参与动作生成的时刻由队列耗尽的时刻决定（[modeling_multi_task_dit.py#L183](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L183)）。
 
-研究来源见 [A Careful Examination of Large Behavior Models for Multitask Dexterous Manipulation](https://arxiv.org/abs/2507.05331)。[TRI 项目页](https://www.tri.global/research/careful-examination-large-behavior-models-multitask-dexterous-manipulation)描述的系统以 AdaLN 调制扩散 Transformer，预测 16 步、1.6 秒的动作段。[本地说明](../../../lerobot/docs/source/multi_task_dit.mdx#L198)把扩散实现追溯至该研究，将流匹配列为另加的目标，并链接 [Boston Dynamics 与 TRI 的技术文章](https://bostondynamics.com/blog/large-behavior-models-atlas-find-new-footing/)。复现这里的 32 步窗口和两套求解器，应以本地配置与目标类为准。
+```text
+select_action(当前批次):
+    组装多路图像，更新最近 O 帧状态与图像历史
+    若动作队列为空:
+        用观测历史和当前指令构造条件 c
+        从噪声出发，经反向扩散或速度场积分生成 [B, H, D] 动作块
+        从第 O-1 项起截取 R 步，按时间顺序入队
+    弹出并返回队首动作 [B, D]
+```
+
+以 30 Hz 控制频率为例，默认每 $R=24$ 帧重新规划一次，间隔约为 0.8 秒。设第 0 帧的指令为“拿红杯”，第 5 帧切换为“拿蓝杯”，此后保持新指令并连续调用 `select_action`。若中途未重置，状态与图像历史逐帧更新，而新指令到第 24 帧才首次参与生成。
+
+| 控制帧 | 观测历史 | 采样与执行 |
+|---|---|---|
+| 0 | `[0,0]` | 复制首帧填满历史，以“拿红杯”生成动作块，执行首步后余 23 步 |
+| 5 | `[4,5]` | 指令变为“拿蓝杯”，仍执行第 0 帧生成的命令 |
+| 23 | `[22,23]` | 执行原队列的最后一步 |
+| 24 | `[23,24]` | 用两帧观测和当前指令“拿蓝杯”重新生成动作块 |
+
+> [!WARNING] 短暂指令与重置后的观测历史
+> 语言字段不进入历史队列。若“拿蓝杯”仅在第 5 帧出现，第 24 帧重规划时就无法读取这条指令。切换任务时调用 `reset()` 可以丢弃旧命令，但也会重新创建状态、动作及可选的图像队列（[modeling_multi_task_dit.py#L149](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L149)）。
+>
+> 重置后应先通过 `select_action` 填充观测历史；立即调用 `predict_action_chunk` 会尝试堆叠空队列。首次填充会重复当前帧，因此新动作块虽可立即使用新指令，却失去了由相邻两帧变化提供的短时速度线索（[utils.py#L39](../../../lerobot/src/lerobot/policies/utils.py#L39)）。
+
+## 5. 实现细节、局限与实验对照
+
+TRI 在 *A Careful Examination of Large Behavior Models for Multitask Dexterous Manipulation* 中采用 AdaLN 调制扩散 Transformer。据 [TRI 项目页](https://www.tri.global/research/careful-examination-large-behavior-models-multitask-dexterous-manipulation)所述，该系统一次预测 16 步，覆盖 1.6 秒。LeRobot 0.7.2 默认生成 32 步，其中仅 24 步进入执行队列。
+
+> [!NOTE] 论文与 LeRobot 的训练目标
+> LeRobot 的扩散实现源自上述研究，流匹配是另行加入的训练目标，本地文档引用了 [Boston Dynamics 与 TRI 的技术文章](https://bostondynamics.com/blog/large-behavior-models-atlas-find-new-footing/)介绍其原理。复现 32 步动作块的生成过程时，应按本地配置与目标类分别确定扩散调度器的去噪步数和流匹配求解器的积分步数（[multi_task_dit.mdx#L198](../../../lerobot/docs/source/multi_task_dit.mdx#L198)）。
+
+在 [TRI 的实验](https://www.tri.global/research/careful-examination-large-behavior-models-multitask-dexterous-manipulation)中，多任务预训练后针对下游任务微调能持续带来收益；直接使用多任务预训练权重执行时，相对于从头训练的单任务策略，优势并不稳定。因此，评估任务混合的影响时，应保留单任务基线，分别报告直接执行和微调后的结果，再通过以下对照区分指令、执行时机与生成方法的影响。
+
+| 对照因素 | 控制条件与操作 | 观测指标与解释 |
+|---|---|---|
+| 语言与目标位置 | 让红杯和蓝杯同时可见。两次均从空队列开始，固定观测历史、评估模式和初始噪声，用 DDIM 或流匹配分别执行两条指令，再对调两杯的位置 | 记录首次靠近和最终拿起的杯子，以及两条轨迹首次出现方向差异的帧。对调位置后可区分颜色与固定桌面位置的作用 |
+| 指令切换与执行长度 | 固定模型与生成参数，在回合中同一时刻切换指令，改变 $R$ | 分别记录切换至首次重采样、重采样至转向的间隔。前者随队列余量变化，后者反映生成结果与运动响应 |
+| 训练目标与时间采样 | 固定数据、权重初始化方案、归一化、执行切片和预测器调用次数，分别训练扩散与流匹配策略。比较 Beta 与均匀时间采样时也要分别训练 | 各目标的训练损失量纲不同，统一比较分任务成功率、错误目标率和延迟 |
+| 积分方法 | 复用同一份速度场权重，比较 Euler 40 步与 RK4 10 步，两者均调用预测器 40 次 | 比较端点偏差、相邻动作块衔接处的跳变与单块生成延迟。实际轨迹误差还包含速度场拟合误差 |
+
+若错误集中在尺寸小、间距近的目标上，应先检查裁剪后的图像能否同时保留两件物体及其区分特征。若目标仍清晰可见，可进一步考察每幅图仅保留一个 `[CLS]` 向量对定位精度的影响。作为对照，[[algorithms/imitation/act|ACT 的空间特征序列]]保留了特征图上不同区域的位置信息，供动作解码器分别读取。
