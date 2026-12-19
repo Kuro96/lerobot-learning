@@ -1,31 +1,40 @@
-# 潜空间里的短程规划：TD-MPC 怎样估计计划之外的收益
+# TD-MPC：潜空间短程规划与时序差分学习
+
 [[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/rl/index|强化学习卷]] · [[algorithms/rl/sac|下一章：SAC]]
 
-抓取任务里，靠近物体的前五步都可能得零分。若只把五步预测奖励相加，“悬停”和“对准夹爪”很难分出优劣。TD-MPC 用短程模型判断动作会把机器人带到哪一种状态，再用价值函数估计从那里继续行动的收益。规划长度于是可以短于任务完成所需的时间。
+TD-MPC（[Hansen 等，ICML 2022](https://proceedings.mlr.press/v162/hansen22a.html)）将时序差分学习与模型预测控制（MPC）结合，在潜空间中预测短期奖励，用末端价值估计后续回报。LeRobot 0.7.2 的策略入口 `TDMPCPolicy`（注册名 `tdmpc`）采用 [FOWM](https://arxiv.org/abs/2310.16029) 的估值方法（[modeling_tdmpc.py#L17](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L17)）。训练 Q 时，用**真实下一观测上的 V** 构造目标；规划时，用**预测末状态上的 Q** 估计候选轨迹的后续回报。
 
-[Hansen 等，ICML 2022](https://proceedings.mlr.press/v162/hansen22a.html) 提出了这种组合。LeRobot 的策略名仍为 `tdmpc`，[文件开头](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L17) 同时指向 [Finetuning Offline World Models in the Real World（FOWM）](https://arxiv.org/abs/2310.16029)。识别这条实现的关键是观察两个位置：训练 Q 时用**真实下一观测上的 V**，规划时用**预测末状态上的 Q**。两种估值承担不同的外推风险。
+## 1. 输入输出与数据契约
 
-## 训练窗口比规划动作多一帧
+设规划长度为 $H$（`horizon`，默认 5）。在第 $t$ 步，机器人根据观测 $o_t$ 执行动作 $a_t$，获得奖励 $r_t$ 并接收下一观测 $o_{t+1}$。为了给每次转移提供起点和终点，训练窗口需要 $H+1$ 帧观测，帧偏移为 $0,\dots,H$；动作与 `next.reward` 记录在同一行，帧偏移均为 $0,\dots,H-1$（[configuration_tdmpc.py#L197](../../../lerobot/src/lerobot/policies/tdmpc/configuration_tdmpc.py#L197)）。
 
-记规划长度为 $H$，批量为 $B$，动作宽度为 $A$，潜空间宽度为 $Z$，Q 头数为 $E$。[配置的时间索引](../../../lerobot/src/lerobot/policies/tdmpc/configuration_tdmpc.py#L197) 给观测请求 $0,\dots,H$，给动作和 `next.reward` 请求 $0,\dots,H-1$。[数据集工厂](../../../lerobot/src/lerobot/datasets/factory.py#L73) 除以帧率得到时间偏移。以 $H=5$、10 Hz 为例，窗口末观测在起点之后 0.5 秒，最后一个动作和它的结果奖励在第 0.4 秒对应的数据行。`n_obs_steps=1` 指推理时只看一个当前观测。
+数据集按帧率将帧偏移换算为时间偏移。以 $H=5$、采样频率 10 Hz 为例，最后一个动作及其结果奖励位于距起点 0.4 秒的数据行，末帧观测则位于 0.5 秒处。推理时只需当前一帧观测（`n_obs_steps=1`），后续状态由动力学模型逐步预测（[factory.py#L73](../../../lerobot/src/lerobot/datasets/factory.py#L73)）。
 
-[`forward`](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L325) 把多维张量的前两轴交换，随后只编码起点来展开预测轨迹。下面取 $B=8,A=3,Z=50,E=5$，表中形状均为交换之后的形状：
+记批大小为 $B$，动作维度为 $A$，潜空间维度为 $Z$，Q 头数为 $E$，本体状态和环境状态的维度分别为 $S,P$。取 $B=8,A=3,Z=50,E=5$，其中后两项为默认值。训练时，`forward` 将多维张量的批次轴与时间轴互换，得到下表中的形状（[modeling_tdmpc.py#L325](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L325)）：
 
-| 张量 | 形状 | 读法 |
+| 字段 | 时间轴在前的形状 | 含义 |
 |---|---|---|
-| `observation.state`、可选 `observation.environment_state` | `[6,8,S]`、`[6,8,P]` | 每条窗口有 6 个状态，$S,P$ 分别是两类状态宽度 |
-| 可选 `observation.image` | `[6,8,C,W,W]` | 每一帧独立过视觉主干 |
-| `action`、`next.reward` | `[5,8,3]`、`[5,8]` | 每步一个向量和一个标量；Q 目标的复制表达式要求奖励有两个轴 |
-| `z_preds`、`reward_preds` | `[6,8,50]`、`[5,8]` | 初始编码加五次动力学预测；奖励按动作对齐 |
-| `q_preds_ensemble`、`v_preds` | `[5,5,8]`、`[5,8]` | Q 的前两轴恰好同为 5，依次代表独立的头和时间 |
+| `observation.state` | `[6, 8, S]` | 起始本体状态及 5 步后继本体状态 |
+| `observation.environment_state`（可选） | `[6, 8, P]` | 与本体状态逐帧对齐的环境状态，如目标物体坐标 |
+| `observation.image`（可选） | `[6, 8, C, W, W]` | 单路正方形图像，通道数为 $C$，边长为 $W$ |
+| `action` | `[5, 8, 3]` | 每次转移对应一个动作向量 |
+| `next.reward` | `[5, 8]` | 每次转移对应一个标量奖励；向各 Q 头复制目标时要求奖励张量恰有两个轴 |
+| `index` | `[8]` | 每个样本一个索引 |
+| `pad.time.observation.state` | `[6, 8]` | 本体状态的时间补齐掩码，`True` 表示补齐 |
+| `pad.time.action`、`pad.time.next.reward` | 各 `[5, 8]` | 分别标识补齐的动作和奖励 |
 
-数据还须带逐样本 `index` 及 `pad.time.observation.state`、`pad.time.action`、`pad.time.next.reward`。实现从 `batch["index"].shape[0]` 取批量，先用图像、无图时用环境状态取窗口长度（[第 347–359 行](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L347)）。因此，即使编码器能处理关节状态，只有 `observation.state` 的训练批仍会在读 `observation.environment_state` 时失败。一个清楚的无图例子是同时提供自身状态和目标物体坐标。
+> [!WARNING] 无图像训练时的环境状态
+> 训练批次的大小取自 `batch["index"].shape[0]`，窗口长度则从后继图像的时间轴读取，无图像时改读 `observation.environment_state`。因此，即使编码器能单独处理关节状态，只含 `observation.state` 的训练批次仍会触发键错误。无图像时可同时提供本体状态和目标物体坐标（[modeling_tdmpc.py#L347](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L347)）。
 
-## 模型只须预测与控制有关的量
+图像和状态默认保留原尺度，动作必须按各维极值做 `MIN_MAX` 归一化，映射到 $[-1,1]$。若某轴的命令范围为 $[-0.02,0.02]$ 米，规划值 0.5 经后处理还原为 0.01 米。该轴的取值范围越大，相同的搜索噪声对应的实际位移就越大（[configuration_tdmpc.py#L157](../../../lerobot/src/lerobot/policies/tdmpc/configuration_tdmpc.py#L157)，[processor_tdmpc.py#L57](../../../lerobot/src/lerobot/policies/tdmpc/processor_tdmpc.py#L57)，[normalize_processor.py#L367](../../../lerobot/src/lerobot/processor/normalize_processor.py#L367)）。
 
-[`TDMPCTOLD`](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L522) 将观测编码为 $z_0=h_\theta(o_0)$。图像经四层步幅为 2 的卷积、展平和线性投影；两类状态各过自己的 MLP。每条支路以 LayerNorm 和 Sigmoid 结束，[对各模态向量逐坐标取平均](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L750)。因此三模态仍输出 50 维。若某种模态缺失或分布改变，平均得到的同一坐标也随之变化。
+## 2. 模型结构与信息流
 
-把每一步的**数据动作** $a_t$ 拼到预测潜变量 $z_t$ 上：
+任务导向的潜空间动力学模型 `TDMPCTOLD` 将窗口起点的观测编码为 $z_0=h_\theta(o_0)$。图像逐帧经过四层步幅为 2 的卷积，再展平并线性投影；本体状态和环境状态分别由独立的多层感知机（MLP）编码。各分支均以 LayerNorm 和 Sigmoid 结束，输出相同维度的向量（[modeling_tdmpc.py#L522](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L522)）。
+
+多模态融合对各分支的输出逐坐标取算术平均。默认情况下，即使同时输入图像、本体状态和环境状态，融合后的潜变量仍为 50 维。此时每个分支的权重为三分之一，若只保留两个分支，每个分支的权重就变为二分之一。因此，模态的增减或某一路输入分布的变化都会改变融合结果（[modeling_tdmpc.py#L750](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L750)）。
+
+训练时，模型从 $z_0$ 出发，依次将数据集中记录的动作 $a_t$ 与当前潜变量 $z_t$ 拼接，用两个独立网络预测下一潜变量和即时奖励。第 $j$ 个动作价值头还以同一对状态和动作为输入，估计执行该动作后的回报；状态价值头则只根据当前潜变量估计回报。记在线模型的参数为 $\theta$，则单步计算为：
 
 $$
 z_{t+1}=f_\theta(z_t,a_t),\qquad
@@ -33,13 +42,24 @@ z_{t+1}=f_\theta(z_t,a_t),\qquad
 q_{jt}=Q_{\theta,j}(z_t,a_t),\quad v_t=V_\theta(z_t).
 $$
 
-动力学与奖励是两个独立网络，共用输入 `[B,Z+A]`；潜变量经 Sigmoid，奖励输出无界标量。策略 $\pi_\theta$ 从 $z_t$ 预测动作，末尾用 Tanh。Q 头和 V 头分别接收 $Z+A$ 和 $Z$ 维输入。模型初始时[把奖励和所有 Q 的末层置零](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L604)，没有像素重建项。这里的动力学学到的是服务于奖励、价值和下一潜变量的表征。
+| 分支 | 单步输入形状 | 示例窗口的输出形状 | 输出含义 |
+|---|---|---|---|
+| 动力学 $f_\theta$ | `[B, Z+A]` | `z_preds`：`[6, 8, 50]` | 起点编码与 5 次经 Sigmoid 的潜状态预测 |
+| 奖励 $R_\theta$ | `[B, Z+A]` | `reward_preds`：`[5, 8]` | 与动作逐步对齐的无界标量 |
+| 动作价值 $Q_{\theta,j}$ | `[B, Z+A]` | `q_preds_ensemble`：`[5, 5, 8]` | 三个轴依次为 Q 头、时间、批次；此例恰有 $E=H=5$ |
+| 状态价值 $V_\theta$ | `[B, Z]` | `v_preds`：`[5, 8]` | 每个动作执行前的状态价值 |
+| 策略 $\pi_\theta$ | `[B, Z]` | `[5, 8, 3]` | 从 $z_t$ 预测动作，末层用 Tanh 限制输出范围 |
 
-注意 $z_2=f_\theta(f_\theta(h_\theta(o_0),a_0),a_1)$。第二步输入继续用模型上一步的预测；真实 $o_1,o_2$ 用来构造监督目标。这样，多步误差能经未截断的动力学链回传到较早的状态。若每步都重新编码真实观测再预测下一步，训练就看不到连续规划时的误差积累。
+多步预测的关键在于保留相邻时间步之间的依赖。例如，第二步的预测为 $z_2=f_\theta(f_\theta(h_\theta(o_0),a_0),a_1)$，真实观测 $o_1,o_2$ 用于构造监督目标。由于相邻两步之间没有截断梯度，第二步的误差能沿动力学模型回传到第一步。若每步都用真实观测的编码替换预测状态，训练就无法反映连续规划时的误差累积。
 
-## 五项损失各自约束什么
+> [!NOTE] 表征学习与初始化
+> 动力学、奖励和各 Q 头的输入维度为 $Z+A$，策略与 V 头的输入维度为 $Z$。初始化时，奖励头与所有 Q 头的末层权重和偏置均置零。训练通过下一潜变量的一致性、奖励与价值预测来约束表征，损失中没有像素重建项（[modeling_tdmpc.py#L604](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L604)）。
 
-用横线表示[初始化时深拷贝且关闭梯度的目标模型](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L80)，$\operatorname{sg}$ 表示停止梯度。先忽略窗口补齐。前三个目标在 [同一个无梯度区间](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L366) 构造：
+## 3. 训练目标与损失细节
+
+### 3.1 潜状态与价值函数的监督目标
+
+训练开始时，目标模型由在线模型深拷贝得到。其参数不参与梯度计算，后续通过指数移动平均（EMA）更新。用上横线表示目标模型，$\operatorname{sg}$ 表示停止梯度，$\gamma$ 表示回报折扣因子（`discount`，默认 0.9）。先考虑没有补齐的时间步，以下三个目标均在同一无梯度区间内构造（[modeling_tdmpc.py#L80](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L80)，[modeling_tdmpc.py#L366](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L366)）：
 
 $$
 \begin{aligned}
@@ -49,9 +69,13 @@ y^V_t&=\min_{j\in J}\bar Q_j(\operatorname{sg}(z_t),a_t).
 \end{aligned}
 $$
 
-其中 $y^Q$ 用在线编码器和在线 V，整个目标停止梯度。它避免在训练目标里询问一个数据集中没出现过的下一动作，沿用了 [Implicit Q-Learning](https://arxiv.org/abs/2110.06169) 的思路。$y^V$ 则在预测得到的潜状态上给已记录动作估值。若 $E>2$，[`Qs(return_min=True)`](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L682) 随机抽两个头取较小值，允许重复；否则取现有头的最小值。
+同一帧真实后继观测有两种用途。目标编码器给出动力学预测应接近的潜状态，在线编码器和在线 V 则提供 Q 的时序差分目标 $y^Q$ 中的后续回报。原始 TD-MPC 用策略生成下一动作，再以 $Q(z,\pi(z))$ 估值。这里沿用 [Implicit Q-Learning](https://arxiv.org/abs/2110.06169) 的思路，直接估计状态价值，避免在构造训练目标时对数据集中未出现的下一动作做价值外推。
 
-**一致性、奖励与 Q。** 对一条轨迹的一个时间点，前三个误差为
+V 的监督目标 $y^V$ 来自目标 Q 头，它们在预测的潜状态上评估数据中记录的动作。记参与取最小值的头索引为 $J$。当 $E>2$ 时，`Qs(return_min=True)` 有放回地随机抽取两个头，取二者估值的较小值，因此两次可能抽到同一个头；当 $E\le 2$ 时，直接取所有头的最小值（[modeling_tdmpc.py#L682](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L682)）。
+
+### 3.2 一致性、奖励与价值回归
+
+对单条轨迹的一个时间步，潜状态一致性误差沿潜空间维度取均值，奖励误差直接对两个标量作差后平方，Q 误差则沿各头求和。因此，在各头平均误差不变时，增大 `q_ensemble_size` 会提高 Q 项在总损失中的相对权重，同时改变规划时用于估计分歧的头数（[modeling_tdmpc.py#L387](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L387)）：
 
 $$
 \ell_z=\frac{\|z_{t+1}-z^*_{t+1}\|^2}{Z},\qquad
@@ -59,9 +83,7 @@ $$
 \ell_Q=\sum_{j=1}^E(q_{jt}-y^Q_t)^2.
 $$
 
-潜变量按维度求均值，Q 按头求和。增加 `q_ensemble_size` 既改变后续规划的分歧估计，也改变训练损失中 Q 项的相对尺度。详见 [三项误差及其掩码](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L387)。
-
-**V 的非对称平方损失。** 令 $\delta_t=y^V_t-v_t$，用期望分位数回归（expectile regression）偏向较好动作：
+同一状态下，数据集中不同动作的回报可能相差很大。为了使 V 更接近高回报动作的价值，状态价值回归采用非对称平方损失，即期望分位数回归（expectile regression）。令 $\delta_t=y^V_t-v_t$，当预测低于目标时赋予权重 $\tau$，否则赋予权重 $1-\tau$（[modeling_tdmpc.py#L435](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L435)）：
 
 $$
 \ell_V=
@@ -71,9 +93,11 @@ $$
 \end{cases}
 $$
 
-默认 $\tau=0.9$。若同一状态下等概率观察到两个目标 0 和 1，且 $0<v<1$，则期望损失为 $[0.1v^2+0.9(1-v)^2]/2$。求导得 $v-0.9$，最优值 $v=0.9$，高于普通均值 0.5。V 因而能从同一批有好有坏的动作中提供偏向高回报的下一状态估计。[实现](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L435) 对低估和高估分别乘这两个系数。
+以默认的 `expectile_weight` 即 $\tau=0.9$ 为例，设同一状态下等概率出现 0 和 1 两个目标。对任意预测值 $0<v<1$，期望损失为 $[0.1v^2+0.9(1-v)^2]/2$，对 $v$ 求导得 $v-0.9$。最优预测为 $v=0.9$，高于算术平均值 0.5。这个偏向高回报动作的估计又通过 $y^Q$ 传递到前一步。
 
-**策略的优势加权回归。** 观察到的动作比 V 给出的基线好多少，决定模仿力度。令 $\tilde z_t=\operatorname{sg}(z_t)$：
+### 3.3 策略的优势加权回归
+
+策略的回归目标是数据中记录的动作。动作相对于状态价值基线的优势 $A_t$ 越大，该动作的预测误差在策略损失中占的权重就越高。令 $\tilde z_t=\operatorname{sg}(z_t)$，以目标 Q 头的较小估值减去在线 V 得到优势，再对缩放后的优势取指数，将权重上限设为 100（[modeling_tdmpc.py#L455](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L455)）：
 
 $$
 \begin{aligned}
@@ -83,25 +107,41 @@ w_t&=\min(100,\exp(\beta A_t)),\\
 \end{aligned}
 $$
 
-[策略分支](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L455) 重新调用一次选头函数，$J'$ 可能与计算 V 目标时的 $J$ 不同。默认 $\beta=3$，优势分别为 $0.5$ 和 $-0.5$ 时，权重约为 4.48 和 0.223，相同动作误差的贡献相差约 20 倍。固定单位方差高斯的负对数似然等于一半平方误差加常数；这里去掉常数并把尺度交给 `pi_coeff`。潜变量和权重都已截断梯度，策略回归只训练策略头。
+默认的优势缩放系数 `advantage_scaling` 为 $\beta=3$。当两个动作的优势分别为 $0.5$ 和 $-0.5$ 时，权重约为 4.48 和 0.223，同等大小的动作误差对损失的贡献相差约 20 倍。由于输入潜变量和回归权重均已停止梯度，这一项只更新策略头。
 
-### 窗口末尾究竟还学哪几项
+> [!NOTE] 优势估计与回归尺度
+> 计算优势时会重新抽取 Q 头，索引 $J'$ 可能与计算 V 目标时的 $J$ 不同。对于各维独立且方差固定为 1 的高斯分布，动作的负对数似然等于各维平方误差之和的一半再加常数。这里省略常数，将系数交由 `pi_coeff` 控制，动作维度上的误差仍按求和归约。
 
-定义 $m_0$、$m_{a,t}$、$m_{r,t}$、$m_{o,t+1}$ 为起始自身状态、动作、奖励、后继自身状态的有效指示量，即相应 `pad.time.*` 的反值。每项都乘 $m_0m_{a,t}$ 和 $\rho^t$。一致性再乘 $m_{o,t+1}$，奖励再乘 $m_{r,t}$，Q 再乘两者，V 和策略沿用公共掩码。
+### 3.4 时间掩码与损失归约
 
-例如某行仍有真实动作、真实奖励，但下一观测由[跨界补齐](../../../lerobot/src/lerobot/datasets/dataset_reader.py#L309) 产生，这一行保留奖励、V、策略，去掉一致性和 Q。`y^Q` 公式没有乘 `1-done`：若数据行标记结束而下一观测仍有效，代码仍计算折扣 V；若下一观测被掩掉，则整项 Q 误差归零，连终点奖励也不会单独成为该行的 Q 目标。
+将各 `pad.time.*` 掩码取反，得到起始本体状态、当前动作、当前奖励和后继本体状态的有效标志，依次记为 $m_0$、$m_{a,t}$、$m_{r,t}$、$m_{o,t+1}$。五项损失都乘以公共掩码 $m_0m_{a,t}$ 和时间衰减因子 $\rho^t$。其中 $\rho$ 由 `temporal_decay_coeff` 指定，控制远期预测误差在训练中的权重，与回报折扣因子 $\gamma$ 的作用不同。
 
-前四项按时间求和再按批求均值，策略项对时间和批次一起取均值，补齐位置置零后仍占分母。记结果为 $L_z,L_r,L_Q,L_V,L_\pi$，按[默认系数](../../../lerobot/src/lerobot/policies/tdmpc/configuration_tdmpc.py#L133)：
+| 损失 | 额外乘入的有效标志 | 时间与批次归约 | 系数及默认值 |
+|---|---|---|---|
+| 潜状态一致性 | $m_{o,t+1}$ | 时间求和，批次取均值 | `consistency_coeff=20` |
+| 奖励 | $m_{r,t}$ | 时间求和，批次取均值 | `reward_coeff=0.5` |
+| 动作价值 Q | $m_{r,t}m_{o,t+1}$ | 时间求和，批次取均值 | `value_coeff=0.1` |
+| 状态价值 V | 无 | 时间求和，批次取均值 | `value_coeff=0.1` |
+| 策略 | 无 | 时间与批次一起取均值 | `pi_coeff=0.5` |
+
+> [!WARNING] 回合结束与后继观测补齐
+> 若动作和奖励仍有效，但下一观测因跨越回合边界而补齐，该步只保留奖励、V 和策略损失。一致性和 Q 误差均归零，终点奖励也不会单独成为该步的 Q 目标。反之，若数据行已标记回合结束而下一观测仍有效，Q 目标仍含折扣后的 V，因为公式中没有 `1-done` 因子（[dataset_reader.py#L309](../../../lerobot/src/lerobot/datasets/dataset_reader.py#L309)）。
+
+补齐位置的误差置零后仍计入均值的分母。记五项归约结果为 $L_z,L_r,L_Q,L_V,L_\pi$，前四项的分母均为批大小 $B$，策略项的分母为 $HB$。将各项与默认系数相乘后相加，得到用于反向传播的标量损失（[configuration_tdmpc.py#L133](../../../lerobot/src/lerobot/policies/tdmpc/configuration_tdmpc.py#L133)，[modeling_tdmpc.py#L479](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L479)）：
 
 $$
 L=20L_z+0.5L_r+0.1(L_Q+L_V)+0.5L_\pi,\qquad \rho=0.5 .
 $$
 
-若所有步的原始误差都为 1，且均有效，$H=5$ 时前四项各得 $1.9375$，策略项得 $0.3875$。改变 $H$ 会改变策略相对权重。[返回值](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L479) 是 $L$，日志 `sum_loss` 却是 $H L$。通用训练器在[实际完成优化的同步步](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L289) 调用 `policy.update()`，按[目标模型动量](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L514) 做 $\bar\theta\leftarrow0.995\bar\theta+0.005\theta$。该 `forward` 只接受 `batch`，通用训练器[要求逐样本损失的分支](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L237) 会额外传 `reduction="none"`，与本接口不兼容。
+以 $H=5$ 为例，若所有时间步均有效，且每步的五项原始误差均为 1，前四项分别得到时间权重之和 $1+0.5+0.25+0.125+0.0625$，即 $1.9375$。策略项还需除以 5，得到 $0.3875$。因此，即使各项系数保持不变，延长规划视界也会降低策略项相对于其余四项的权重。
 
-## 规划时怎样比较两条候选轨迹
+## 4. 推理与闭环执行
 
-设候选为 $\Gamma=(a_0,\dots,a_{H-1})$。用在线动力学和奖励头向前走，计算所有 Q 头对同一状态动作的标准差 $s_Q(z,a)$。末端动作 $a_H$ 由带小量噪声的策略给出。按 [`estimate_value`](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L272)，分数为
+### 4.1 候选轨迹的回报与估值分歧
+
+短程规划可以用于奖励延迟出现的任务。例如，抓取过程中，悬停和逐步对准夹爪这两种动作序列在前五步的奖励可能都为零，但五步之后，夹爪与物体的相对位置已经不同。通过估计从各自末状态继续行动的回报，规划器可以在首次获得抓取奖励之前区分两条轨迹。
+
+给定候选动作序列 $\Gamma=(a_0,\dots,a_{H-1})$，在线动力学模型逐步预测潜状态，奖励头估计各步奖励。到达预测末状态 $z_H$ 后，策略再生成一个带少量噪声的动作 $a_H$，供在线 Q 头估值。记各头对同一状态和动作的估值标准差为 $s_Q(z,a)$。当分歧惩罚系数 $\lambda>0$ 时，`estimate_value` 计算的得分为（[modeling_tdmpc.py#L272](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L272)）：
 
 $$
 G(\Gamma)=\sum_{t=0}^{H-1}\gamma^t
@@ -109,29 +149,86 @@ G(\Gamma)=\sum_{t=0}^{H-1}\gamma^t
 +\gamma^H\left[\min_{j\in J}Q_{\theta,j}(z_H,a_H)-\lambda s_Q(z_H,a_H)\right].
 $$
 
-当 $\lambda\le0$，实现跳过两处正则项。$E>2$ 时末端最小值从随机两个头取，标准差仍用全部头。这里是在线 Q；训练时指导 Q 的 V 没有参与排序。分歧惩罚体现 [FOWM 对离线分布外动作的顾虑](https://arxiv.org/abs/2310.16029)。若所有头一起高估，分歧仍会很小，因此它只能衡量模型间的意见差异。
+规划时，V 不参与候选排序。末端估值沿用第 3.1 节的选取规则：当 $E>2$ 时，随机抽取两个在线 Q 头并取较小值，分歧仍由全部头计算。FOWM 引入分歧惩罚，以降低离线数据分布之外的动作因估值偏高而被选中的风险。若各头一致高估，标准差仍可能很小，因此分歧只能反映各头估值的差异。当 $\lambda\le0$ 时，逐步奖励和末端价值两处都跳过惩罚。
 
-手算一个两步例子。取 $\gamma=0.9,\lambda=1$。计划甲的奖励为 $(0.1,0.2)$，各步和末端分歧都为 0，末端所选 Q 的最小值为 0.5，得分 $0.1+0.9\times0.2+0.81\times0.5=0.685$。计划乙奖励为 $(0.1,0.4)$，末端估值同为 0.5，第二步分歧 0.3，其余为 0，得分 $0.595$。关闭分歧惩罚后乙得 $0.865$，排序反转。
+以两步规划为例，取 $\gamma=0.9,\lambda=1$，两条轨迹末端所选 Q 的最小值均为 0.5。计划甲的得分为 $0.1+0.9\times0.2+0.81\times0.5=0.685$。计划乙在第二步多获得 0.2 的奖励，同时多承担 0.3 的分歧惩罚，折扣后比甲少得 0.09。关闭惩罚后，两条轨迹的排序反转：
 
-### 交叉熵法（CEM）怎样搜索动作序列
+| 计划 | 两步奖励 | 第一步、第二步、末端的分歧 | 启用惩罚的得分 | 关闭惩罚的得分 |
+|---|---|---|---:|---:|
+| 甲 | $(0.1,0.2)$ | 0，0，0 | $0.685$ | $0.685$ |
+| 乙 | $(0.1,0.4)$ | 0，0.3，0 | $0.595$ | $0.865$ |
 
-规划器在归一化动作空间工作。[配置](../../../lerobot/src/lerobot/policies/tdmpc/configuration_tdmpc.py#L157) 强制动作使用 `MIN_MAX`。[处理器](../../../lerobot/src/lerobot/policies/tdmpc/processor_tdmpc.py#L57) 用每一维的统计量做[正向与反向映射](../../../lerobot/src/lerobot/processor/normalize_processor.py#L367)。例如某轴的命令范围为 $[-0.02,0.02]$ 米，规划给出的 0.5 经后处理才是 0.01 米。统计量改变时，同一搜索噪声也对应不同的实机位移。
+### 4.2 交叉熵法与候选轨迹搜索
 
-[`plan`](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L183) 把模型预测路径积分（MPPI）的回报加权与 CEM 的精英筛选结合起来。候选张量是 `[H,N,B,A]`，候选轴与并行环境轴分开。按[默认规划参数](../../../lerobot/src/lerobot/policies/tdmpc/configuration_tdmpc.py#L121)，先用 $\pi$ 加标准差 0.05 的噪声，在模型中展开 51 条轨迹，**整次规划只生成一次**。接下来执行 6 轮：
+规划器将模型预测路径积分（MPPI）的回报加权与交叉熵法（CEM）的精英筛选结合起来。设每个环境有 $N$ 条候选轨迹，候选张量的形状为 `[H, N, B, A]`。每个并行环境独立地沿候选轴筛选高分轨迹，保留每条轨迹的完整时间序列。下表列出 `plan` 使用的默认参数（[modeling_tdmpc.py#L183](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L183)，[configuration_tdmpc.py#L121](../../../lerobot/src/lerobot/policies/tdmpc/configuration_tdmpc.py#L121)）：
 
-1. 从逐时刻、逐坐标高斯分布抽 512 条新轨迹并裁到 $[-1,1]$。初始标准差为 2，初始均值为零；若有上一份均值，把其第 2 步至末步前移一格，最后一格留零。
-2. 拼入固定的 51 条策略轨迹，对 563 条候选分别打分。对每个环境沿候选轴取最高的 50 条；时间轴完整保留。对默认 $H=5$，仅评估候选的动力学就相当于每个环境 $6\times563\times5=16890$ 个单步预测，实际按候选并行。
-3. 对精英的分数做 $w_i\propto\exp[\kappa(G_i-G_{\max})]$ 并归一化。`elite_weighting_temperature` 是乘数 $\kappa$，越大越集中。若只有两条精英，分差 2、$\kappa=0.5$，较好者权重约 0.731。
-4. 逐时刻、逐坐标算 $\hat\mu=\sum_iw_i\Gamma_i$ 和 $\hat\sigma=\sqrt{\sum_iw_i(\Gamma_i-\hat\mu)^2}$。均值更新为 $0.1\mu+0.9\hat\mu$，标准差直接裁到 $[0.05,2]$，供下一轮采样。
+| 参数 | 默认值 | 作用 |
+|---|---:|---|
+| `cem_iterations` | 6 | 每次规划的迭代轮数 |
+| `n_gaussian_samples` | 512 | 每轮从当前高斯分布中新采样的轨迹数 |
+| `n_pi_samples` | 51 | 每次规划由策略 $\pi$ 生成、各轮复用的轨迹数 |
+| `n_elites` | 50 | 每个环境每轮保留的高分轨迹数 |
+| `max_std` | 2 | 高斯采样的初始标准差及上限 |
+| `min_std` | 0.05 | 高斯采样标准差的下限，也是策略候选与末端动作的噪声标准差 |
+| `uncertainty_regularizer_coeff` | 1 | 分歧惩罚系数 $\lambda$ |
+| `elite_weighting_temperature` | 0.5 | 精英得分差的乘数 $\kappa$ |
+| `gaussian_mean_momentum` | 0.1 | 更新采样均值时保留的旧均值权重 |
 
-最后[缓存更新后的均值，再按末轮权重随机选中一条完整精英轨迹](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L247)。因此，相同观测也可能产生不同计划。另一个边界是 [`pi`](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L654) 在 Tanh 后加噪声，策略候选打分时可能越界；`predict_action_chunk` 在最终返回时才统一裁剪。调整候选数时要保持 `n_elites` 不超过总候选数，否则 `topk` 无法取足。将 `n_pi_samples` 设为 0 会去掉策略生成的候选，但[末端打分](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L295) 仍会调用策略。
+```text
+plan(z₀):
+    用带噪声的策略和动力学模型生成 51 条长度为 H 的轨迹
+    将各时间步、各动作坐标的均值 μ 初始化为 0，标准差 σ 初始化为 2
+    若上一次规划的均值已缓存：
+        将其第 2 步至末步前移一格，作为 μ 的前 H−1 步，末步保留 0
+    重复 6 轮：
+        按 μ 和 σ 采样 512 条高斯轨迹，将动作裁剪到 [−1, 1]
+        与固定的 51 条策略轨迹合并，计算全部 563 条轨迹的得分 G
+        每个环境保留得分最高的 50 条轨迹，按得分计算归一化权重
+        逐时间步、逐动作坐标计算加权均值和标准差，更新 μ 和 σ
+    缓存更新后的 μ，供下次规划使用
+    按末轮权重为每个环境随机抽取一条完整的精英轨迹并返回
+```
 
-## 计划和执行之间还有队列
+设第 $i$ 条精英轨迹为 $\Gamma_i$，得分为 $G_i$，本轮最高分为 $G_{\max}$。在同一环境内，精英权重满足 $w_i\propto\exp[\kappa(G_i-G_{\max})]$，归一化后总和为 1。由于 $\kappa$ 直接乘以分差，取值越大，权重越集中于高分轨迹。若仅有两条精英轨迹，分差为 2 且 $\kappa=0.5$，较优者的权重约为 0.731。
 
-[`select_action`](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L136) 更新观测队列，只在动作队列耗尽时调用 `predict_action_chunk`。后者从内部队列读输入，返回时间在前的 `[H,B,A]`；`use_mpc=False` 时直接取无额外噪声的 $\pi(z)$，返回 `[1,B,A]`。裸调用此方法前若队列尚空，[堆叠观测](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L110) 就缺少输入。
+每轮先计算 $\hat\mu=\sum_iw_i\Gamma_i$ 和 $\hat\sigma=\sqrt{\sum_iw_i(\Gamma_i-\hat\mu)^2}$，再按 EMA 将均值更新为 $0.1\mu+0.9\hat\mu$，将标准差直接裁剪到 $[0.05,2]$。末轮均值用于下次规划的热启动，实际返回的轨迹按权重随机抽取，因此相同观测也可能产生不同计划（[modeling_tdmpc.py#L247](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L247)）。
 
-若规划给出 $(a,b,c,d,e)$，默认 `n_action_repeats=2` 时实际先执行 $a,a$。改成 `n_action_repeats=1,n_action_steps=2` 才会执行 $a,b$。[校验条件](../../../lerobot/src/lerobot/policies/tdmpc/configuration_tdmpc.py#L153) 要求多步执行开启 MPC、步数不超过 $H$ 且重复数为 1。两种模式下都要等队列清空才重新规划，而热启动均值始终只前移一格。新回合应调用 [reset](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L90) 清空动作与旧均值。
+### 4.3 动作队列与重规划间隔
 
-视觉输入还要核对键名。[配置检查](../../../lerobot/src/lerobot/policies/tdmpc/configuration_tdmpc.py#L183) 限定至多一幅正方形图像。训练和推理会建立 `observation.image` 别名，但编码器按配置中的原键查找。若原键为 `observation.images.front`，训练增强只改了[别名](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L319)，推理的[编码字典](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L117) 又只传别名，可能出现训练读原图、推理缺键。让配置和实际批都使用 `observation.image` 能避开这处差异。
+每个控制周期，单步接口 `select_action` 都会更新观测队列，仅在动作队列为空时调用 `predict_action_chunk`，随后弹出一个形状为 `[B, A]` 的动作。默认开启 MPC，整段计划按时间轴在前的顺序返回 `[H, B, A]`；设为 `use_mpc=False` 时，策略直接输出无额外噪声的 $\pi(z)$，返回形状为 `[1, B, A]`（[modeling_tdmpc.py#L136](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L136)）。
 
-选择这条路线需要带奖励的连续窗口，以及允许多轮候选评估的控制周期。若主问题是在线接管、混合动作和低延迟单步采样，可对照 [[algorithms/rl/sac|高斯策略与 SAC]]；若主问题是跨回合补齐和帧对齐，可先读 [[architecture/reading|数据读取]]。FOWM 论文涵盖在线微调，本地 [RL 工厂](../../../lerobot/src/lerobot/rl/algorithms/factory.py#L62) 分派的是 SAC；这里的 TD-MPC 训练入口是策略自身的 `forward` 与 `update`。
+假设本次规划给出 $(a,b,c,d,e)$。重复执行首个动作和依次执行计划中的前两个动作，都使下一次规划推迟到两个控制周期之后，但第二个周期的命令不同。若要连续执行多步计划，配置要求开启 MPC、执行步数不超过 $H$，且重复次数为 1（[configuration_tdmpc.py#L153](../../../lerobot/src/lerobot/policies/tdmpc/configuration_tdmpc.py#L153)）：
+
+| 执行方式 | `n_action_repeats` | `n_action_steps` | 重规划前的命令 |
+|---|---:|---:|---|
+| 重复首个动作（默认） | 2 | 1 | $a,a$ |
+| 依次执行计划的前两步 | 1 | 2 | $a,b$ |
+
+> [!NOTE] 观测队列与热启动
+> `predict_action_chunk` 从内部队列堆叠观测，若在队列尚空时直接调用，会因缺少输入而失败。两种执行方式都在动作队列耗尽后重规划，热启动时缓存的均值始终只前移一格。新回合开始时应调用 `reset()` 清空观测队列、动作队列和旧均值（[modeling_tdmpc.py#L110](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L110)，[modeling_tdmpc.py#L90](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L90)）。
+
+## 5. 实现细节、局限与实验对照
+
+### 5.1 训练入口与目标模型更新
+
+论文 [Finetuning Offline World Models in the Real World（FOWM）](https://arxiv.org/abs/2310.16029) 涵盖在线微调。LeRobot 0.7.2 的强化学习算法工厂分派的是 SAC，TD-MPC 则通过策略自身的 `forward` 计算损失。通用训练器仅在梯度同步且优化器实际完成参数更新时调用 `policy.update()` 更新目标模型（[factory.py#L62](../../../lerobot/src/lerobot/rl/algorithms/factory.py#L62)，[lerobot_train.py#L289](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L289)）。
+
+> [!NOTE] EMA 与损失日志
+> 目标模型的默认动量 `target_model_momentum` 为 0.995，每次更新执行 $\bar\theta\leftarrow0.995\bar\theta+0.005\theta$。训练时 `forward` 返回的损失为 $L$，日志中的 `sum_loss` 则为 $H L$。比较不同规划长度的实验时，应先将该日志值除以相应的 $H$（[modeling_tdmpc.py#L514](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L514)）。
+
+> [!WARNING] 逐样本损失接口
+> 通用训练器启用样本加权后，会额外传入 `reduction="none"`，要求策略返回每个样本的损失。当前 `TDMPCPolicy.forward` 只接受 `batch`，因此启用该分支会触发参数错误（[lerobot_train.py#L237](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L237)）。
+
+### 5.2 图像输入与候选动作的边界
+
+> [!WARNING] 图像键名与训练增强
+> 配置至多允许一路正方形图像。训练和推理均使用 `observation.image` 别名。若配置键为 `observation.images.front`，训练增强只作用于别名，编码器按原键读取原图；推理时只传别名，因而缺键。配置和批次应统一使用 `observation.image`（[configuration_tdmpc.py#L183](../../../lerobot/src/lerobot/policies/tdmpc/configuration_tdmpc.py#L183)，[modeling_tdmpc.py#L319](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L319)，[modeling_tdmpc.py#L117](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L117)）。
+
+> [!WARNING] 候选数量与动作裁剪
+> 高斯候选在评分前已裁剪到 $[-1,1]$。策略函数 `pi` 在 Tanh 之后叠加噪声，生成的候选在评分时可能越界，直到 `predict_action_chunk` 返回所选计划时才统一裁剪。调整采样数量时，`n_gaussian_samples` 必须为正；若 `n_elites` 超过候选总数，`topk` 将无法选足指定数量的轨迹（[modeling_tdmpc.py#L654](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L654)）。
+
+### 5.3 规划开销与策略对照
+
+默认 $H=5$ 时，每个环境单次规划的候选评分相当于 $6\times563\times5=16890$ 次单步动力学预测，各条候选并行求值。若要在候选总数相同的条件下考察策略候选的贡献，可设 `n_pi_samples=0`、`n_gaussian_samples=563`。此时末端估值仍会调用策略生成动作。若要直接执行策略，则设 `use_mpc=False`（[modeling_tdmpc.py#L295](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L295)）。
+
+采用 TD-MPC 需要带奖励的连续训练窗口，并为多轮候选评估预留足够的控制时间。若主要需求是在线接管、混合动作和低延迟单步采样，可对比阅读 [[algorithms/rl/sac|高斯策略与 SAC]]。若训练中出现回合末尾的有效步数异常，或动作与结果奖励错位，可按 [[architecture/reading|数据读取]] 中的帧索引与跨回合补齐规则检查时间窗口。

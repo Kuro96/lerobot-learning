@@ -1,38 +1,51 @@
-# 高斯策略与 SAC：连续移动和离散夹爪怎样一起学
+# 高斯策略与 SAC：最大熵连续控制与离散夹爪决策
+
 [[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/rl/index|强化学习卷]] · [[algorithms/rl/replay|下一章：经验回放]]
 
-在“移动到杯沿并夹紧”的任务里，末端平移适合用连续向量，夹爪则常用闭合、保持、张开三个类别。LeRobot 在同一个观测上做两次决策：高斯策略采样位移，离散价值网络选夹爪。两者共享部分表示，将动作拼在一起执行，学习时又拆开。理解这个拆分，才能解释为什么多加一列动作会改变网络宽度、温度目标和奖励的去向。
+SAC（Soft Actor-Critic）将策略熵引入离策略学习目标，使连续控制策略在追求高回报的同时保持探索（[Haarnoja 等，ICML 2018](https://proceedings.mlr.press/v80/haarnoja18b.html)）。[后续论文](https://arxiv.org/abs/1812.05905)从熵约束推导出自动调节熵权重的方法。在 LeRobot 0.7.2 中，`GaussianActorPolicy` 用高斯策略生成连续位移，并可按离散 Q 值选择夹爪动作；`SACAlgorithm` 分别按 SAC 和 [Double DQN](https://arxiv.org/abs/1509.06461) 的规则更新两类价值网络。
 
-[Haarnoja 等，ICML 2018](https://proceedings.mlr.press/v80/haarnoja18b.html) 将最大熵目标与离策略 actor-critic 结合；[后续论文](https://arxiv.org/abs/1812.05905) 从熵约束引出自动温度调节。LeRobot 的连续分支使用目标 Q 网络直接构造软价值，夹爪另走 [Double DQN](https://arxiv.org/abs/1509.06461) 式的选择与估值分离。下文用 $B$ 表示批量，$D$ 表示连续动作维度，$K$ 表示单个离散动作的类别数，$E$ 表示连续 critic 数。
+## 1. 输入输出与数据契约
 
-## 策略和算法分别持有什么
+记批大小为 $B$，连续动作维度为 $D$，单个离散动作的类别数为 $K$，连续动作价值网络（critic）的数量为 $E$。以末端移动到杯沿并夹紧的任务为例，三维位移与夹爪的闭合、保持、张开三种选择对应 $D=3,K=3$。控制器在同一时刻执行位移和夹爪命令，回放也将两者保存在同一条动作记录中。
 
-[`GaussianActorPolicy`](../../../lerobot/src/lerobot/policies/gaussian_actor/modeling_gaussian_actor.py#L60) 从 `output_features["action"].shape[0]` 读取 **$D$**。设 $D=3,K=3$，连续策略只输出 `[B,3]`；开启 `num_discrete_actions=3` 后，[`select_action`](../../../lerobot/src/lerobot/policies/gaussian_actor/modeling_gaussian_actor.py#L91) 对 `[B,3]` 的离散 Q 值取 `argmax` 得 `[B,1]`，最终输出 `[B,4]`。把录制数据的四列全部写为连续输出，再开启离散头，会得到五列。混合动作的最后一列是类别编号，不能按三个 one-hot 分量计算宽度。
+连续动作维度 $D$ 由 `output_features["action"].shape[0]` 指定。默认配置 `num_discrete_actions=None` 仅生成连续动作；设为 3 时，离散分支为每个样本输出三个 Q 值。策略沿类别轴取 `argmax`，将所得编号作为一列追加到位移向量末尾（[modeling_gaussian_actor.py#L60](../../../lerobot/src/lerobot/policies/gaussian_actor/modeling_gaussian_actor.py#L60)，[modeling_gaussian_actor.py#L91](../../../lerobot/src/lerobot/policies/gaussian_actor/modeling_gaussian_actor.py#L91)）。
 
-| 调用 | 输出与用途 |
-|---|---|
-| `policy.forward(batch)` | 接受扁平观测或含 `state` 的字典；返回连续 `action`、`log_prob`、`action_mean`，见 [forward](../../../lerobot/src/lerobot/policies/gaussian_actor/modeling_gaussian_actor.py#L113) |
-| `policy.select_action(batch)` | 单步推理，连续部分仍然采样，可拼接离散动作；[动作块接口](../../../lerobot/src/lerobot/policies/gaussian_actor/modeling_gaussian_actor.py#L84) 会抛出 `NotImplementedError` |
-| `SACAlgorithm.update(iterator)` | 多次取批，计算连续 Q、可选离散 Q、策略和温度的损失；真正的梯度更新在[算法层](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L179) |
+| 接口 | 输入 | 输出与用途 |
+|---|---|---|
+| `policy.forward(batch)` | 扁平观测字典，或含 `state` 的训练批次 | 连续动作 `action` `[B,D]`、对数概率密度 `log_prob` `[B]`、压缩前均值 `action_mean` `[B,D]`（[modeling_gaussian_actor.py#L113](../../../lerobot/src/lerobot/policies/gaussian_actor/modeling_gaussian_actor.py#L113)） |
+| `policy.select_action(batch)` | 当前观测 | 单步动作；本例中离散 Q 值的形状为 `[B,3]`，选出的类别编号 `[B,1]` 与连续动作 `[B,3]` 按连续分量在前的顺序拼接为 `[B,4]` |
+| `SACAlgorithm.update(iterator)` | 回放批次迭代器 | 分批计算损失，更新连续 Q、可选的离散 Q、策略和温度，返回损失与梯度范数等统计量（[sac_algorithm.py#L179](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L179)） |
 
-推理要选夹爪，所以在线离散 Q 归策略所有。连续 Q 集合、目标 Q、目标离散 Q 和 `log_alpha` 归算法所有。采集端收到的[参数快照](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L501) 只有策略网络和可选在线离散 Q。两端如何同步见 [[architecture/reinforcement|采集与学习协议]]。
+> [!WARNING] 混合动作的维度
+> 离散分支的输出维度 $K$ 表示可选类别数，回放末列存放选中的类别编号。三个类别只占一列，无需展开为三个 one-hot 分量。若将录制数据的四列全部配置为连续输出，再启用离散分支，策略会生成四个连续分量和一个类别编号，合计五列。
 
-## 从多相机输入推到每个网络的宽度
+训练所用的每条转移包含当前观测 $s$、实际执行的动作、即时奖励 $r$、后继观测 $s'$ 和终止标志 $d$，依次对应 `state`、`action`、`reward`、`next_state` 和 `done`。训练器预处理当前与后继两组观测，保留回放中的动作数值。连续 Q 读取动作的前 $D$ 列，离散 Q 则用末列编号索引相应的估值（[trainer.py#L77](../../../lerobot/src/lerobot/rl/trainer.py#L77)）。
 
-设输入有两幅 `[B,3,128,128]` 图像和一组 `[B,6]` 关节状态，`latent_dim=256`。编码器以 `observation.image` 前缀识别图像。[构造时](../../../lerobot/src/lerobot/policies/gaussian_actor/modeling_gaussian_actor.py#L179) 用第一幅图的形状计算特征图尺寸；[前向时](../../../lerobot/src/lerobot/policies/gaussian_actor/modeling_gaussian_actor.py#L288) 把各视角沿批次轴拼成 `[2B,3,128,128]`，一次经过视觉主干，再拆回各个视角。各视角需要一致的通道数、宽和高。
+## 2. 模型结构与信息流
 
-1. 未指定 `vision_encoder_name` 时，[默认卷积](../../../lerobot/src/lerobot/policies/gaussian_actor/modeling_gaussian_actor.py#L509) 的核依次为 7、5、3、3，步幅均为 2。单边尺寸依次为 $128\to61\to29\to14\to6$，默认每幅得到 `[B,32,6,6]`。指定名称时走[预训练视觉分支](../../../lerobot/src/lerobot/policies/gaussian_actor/modeling_gaussian_actor.py#L559)，后续仍要求四维特征图。
-2. 每台相机独有一组可学习的空间权重和投影层。[空间汇聚](../../../lerobot/src/lerobot/policies/gaussian_actor/modeling_gaussian_actor.py#L610) 计算 $u_{bcf}=\sum_{h,w} X_{bchw}W_{chwf}$。默认 $F=8$，展平后宽 $32\times8=256$，再经过 Dropout、线性层、LayerNorm 和 Tanh。它能给画面不同位置不同权重，因此裁剪窗口的位置也属于输入约定。
-3. [状态编码器](../../../lerobot/src/lerobot/policies/gaussian_actor/modeling_gaussian_actor.py#L218) 把关节状态映射成 256 维。若另有 `observation.environment_state`，再加一个独立的 256 维分支。实际宽度取 `latent_dim`。配置[特征检查](../../../lerobot/src/lerobot/policies/gaussian_actor/configuration_gaussian_actor.py#L200) 要求至少有图像或 `observation.state`，仅配置环境状态会在建模前被拒绝。
-4. 本例合并表示 $z$ 为 `[B,768]`。策略和离散 Q 的输入宽度都是 768；[连续 Q 集合](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L651) 拼入连续动作，输入宽 771，每头输出一个标量，堆叠为 `[E,B]`。默认两层隐藏层均为 256，[MLP](../../../lerobot/src/lerobot/policies/gaussian_actor/modeling_gaussian_actor.py#L358) 在启用激活的层使用 LayerNorm 和默认 SiLU。
+### 2.1 多相机观测与状态编码
 
-有两种不同的共享关系。`shared_encoder=True` 时，[策略和 critic 引用同一编码器](../../../lerobot/src/lerobot/policies/gaussian_actor/modeling_gaussian_actor.py#L131)，策略优化器[排除编码器参数](../../../lerobot/src/lerobot/policies/gaussian_actor/modeling_gaussian_actor.py#L70)。`detach` 在图像投影后执行；状态分支仍参与前向计算。连续和离散 critic 的[两个优化器](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L486) 都从各自完整模块取得参数，两者可分别更新同一个可训练的 critic 编码器。
+观测编码器按 `observation.image` 前缀识别相机输入，以第一路图像的形状推算视觉主干的输出尺寸。前向计算时，各路图像沿批次轴拼接，共同经过一次视觉主干，再按相机拆分特征图。因此，各路输入的通道数、高度和宽度须一致（[modeling_gaussian_actor.py#L179](../../../lerobot/src/lerobot/policies/gaussian_actor/modeling_gaussian_actor.py#L179)，[modeling_gaussian_actor.py#L288](../../../lerobot/src/lerobot/policies/gaussian_actor/modeling_gaussian_actor.py#L288)）。
 
-另一层共享发生在[目标网络构造](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L71)：即使策略编码器独立，在线和目标 critic 仍指向同一 `encoder_critic`。后文的指数滑动平均能延迟独立价值头；同一参数与自身混合仍是自身。`freeze_vision_encoder=True` 作用于图像主干，连未加载预训练权重的默认卷积也会被冻结，空间汇聚与投影仍可训练。[批内缓存](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L577) 在指定视觉模型且冻结时用策略主干预取两组图像特征；代码没有额外检查 `shared_encoder`。
+每台相机都有独立的空间权重和投影层。对特征图 $X$ 的每个通道，编码器用 $F$ 组可学习的权重分别对空间坐标求加权和，得到 $u_{bcf}=\sum_{h,w} X_{bchw}W_{chwf}$。结果的三个下标依次表示样本、通道和权重组。由于权重随坐标变化，即使图像尺寸相同，移动裁剪窗口也可能改变物体特征对汇聚结果的贡献（[modeling_gaussian_actor.py#L610](../../../lerobot/src/lerobot/policies/gaussian_actor/modeling_gaussian_actor.py#L610)）。
 
-## 高斯输出到底是哪一个量
+以两路 `[B,3,128,128]` 图像和一组 `[B,6]` 关节状态为例，取默认的 `latent_dim=256`。两路图像和关节状态各贡献一个 256 维向量，拼接为观测表示 $z$。策略和离散 Q 以观测为条件，连续 Q 还需要给定待评价的位移，因此三者的输入维度分别为 768、768 和 771。
 
-令 $h$ 为策略 MLP 的输出。两个线性层产生 $\mu$ 和 $\ell$。按 [Policy.forward](../../../lerobot/src/lerobot/policies/gaussian_actor/modeling_gaussian_actor.py#L474) 和 [PolicyConfig](../../../lerobot/src/lerobot/policies/gaussian_actor/configuration_gaussian_actor.py#L76)，默认先取指数，再裁剪：
+| 计算阶段 | 张量形状 | 运算与默认配置 |
+|---|---|---|
+| 共享视觉主干 | `[2B,3,128,128]` → 每路 `[B,32,6,6]` | `vision_encoder_name=None` 时，四层卷积的核大小依次为 7、5、3、3，步幅均为 2，单边尺寸为 $128\to61\to29\to14\to6$（[modeling_gaussian_actor.py#L509](../../../lerobot/src/lerobot/policies/gaussian_actor/modeling_gaussian_actor.py#L509)） |
+| 单路空间汇聚与投影 | `[B,32,6,6]` → `[B,32,8]` → `[B,256]` | 默认 $F=8$，展平后维度为 $32\times8=256$，再依次经过 Dropout、线性层、LayerNorm 和 Tanh |
+| 关节状态编码 | `[B,6]` → `[B,256]` | 经线性层、LayerNorm 和 Tanh 映射至 `latent_dim` 维（[modeling_gaussian_actor.py#L218](../../../lerobot/src/lerobot/policies/gaussian_actor/modeling_gaussian_actor.py#L218)） |
+| 观测拼接与策略输出 | `[B,768]` → 两个 `[B,3]` | 由 $z$ 分别预测高斯分布的均值和裁剪前的对数方差 |
+| 离散 Q | `[B,768]` → `[B,3]` | 每个夹爪类别对应一个标量估值 |
+| 连续 Q 集合 | `[B,771]` → `[E,B]` | 将 $z$ 与三维位移拼接，每个价值头对每个样本输出一个标量，沿头维度堆叠（[sac_algorithm.py#L651](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L651)） |
+
+> [!NOTE] 观测分支的配置条件
+> 指定 `vision_encoder_name` 后，预训练主干仍须输出四维特征图。独立的 `observation.environment_state` 分支可再增加 `latent_dim` 维，默认为 256。输入至少须含图像或 `observation.state`，仅提供环境状态会在建模前报错（[预训练视觉主干](../../../lerobot/src/lerobot/policies/gaussian_actor/modeling_gaussian_actor.py#L559)，[输入特征校验](../../../lerobot/src/lerobot/policies/gaussian_actor/configuration_gaussian_actor.py#L200)）。
+
+### 2.2 高斯策略的重参数化与动作密度
+
+策略与价值网络的多层感知机（MLP）默认各有两个 256 维隐藏层，在启用激活的层中先做 LayerNorm，再施加 SiLU 激活。记策略 MLP 的输出为 $h$，两个线性层分别将其映射为均值 $\mu$ 和对数方差 $\ell$。后者先取指数，再按默认上下限裁剪，得到各维方差 $v_i$（[MLP](../../../lerobot/src/lerobot/policies/gaussian_actor/modeling_gaussian_actor.py#L358)，[Policy.forward](../../../lerobot/src/lerobot/policies/gaussian_actor/modeling_gaussian_actor.py#L474)，[PolicyConfig](../../../lerobot/src/lerobot/policies/gaussian_actor/configuration_gaussian_actor.py#L76)）：
 
 $$
 v_i=\operatorname{clip}(\exp\ell_i,10^{-5},10),\qquad
@@ -40,9 +53,10 @@ u_i=\mu_i+\sqrt{v_i}\,\epsilon_i,\qquad
 a_i=\tanh u_i,\quad \epsilon_i\sim\mathcal N(0,1).
 $$
 
-平方根来自一个容易漏读的形参。变量名叫 `std`，但 [`TanhMultivariateNormalDiag`](../../../lerobot/src/lerobot/policies/gaussian_actor/modeling_gaussian_actor.py#L663) 把 `diag_embed(scale_diag)` 作为 `MultivariateNormal` 的第二个位置参数。按 [PyTorch 构造签名](https://docs.pytorch.org/docs/stable/distributions.html#torch.distributions.multivariate_normal.MultivariateNormal)，这是协方差矩阵，所以这里用 $v$ 表示方差。若该层输出经指数和裁剪后为 $0.25$，实际高斯标准差为 $0.5$。取 $\mu=0,\epsilon=1$，得到 $a=\tanh(0.5)\approx0.462$。
+> [!NOTE] 方差与标准差的数值关系
+> 变量 `std` 经 `diag_embed(scale_diag)` 构成 `MultivariateNormal` 的第二个位置参数，即协方差矩阵，故对角元 $v$ 表示方差（[TanhMultivariateNormalDiag](../../../lerobot/src/lerobot/policies/gaussian_actor/modeling_gaussian_actor.py#L663)，[PyTorch 构造签名](https://docs.pytorch.org/docs/stable/distributions.html#torch.distributions.multivariate_normal.MultivariateNormal)）。若裁剪后方差为 $0.25$，则标准差为 $0.5$；取 $\mu=0,\epsilon=1$，得 $a=\tanh(0.5)\approx0.462$。
 
-重参数化把随机性放在独立的 $\epsilon$ 中，使梯度可以从 Q 经动作回传。因为 $da_i/du_i=1-a_i^2$，动作密度要除以变换的雅可比行列式：
+重参数化将随机性集中在独立的标准高斯噪声 $\epsilon$ 中。固定一次噪声采样后，动作是策略参数 $\theta$ 的可微函数，Q 值的梯度便可经动作回传至策略。双曲正切将高斯样本 $u_i$ 压缩至 $(-1,1)$，且 $da_i/du_i=1-a_i^2$，故动作的概率密度等于原高斯密度除以变换的雅可比行列式，取对数得：
 
 $$
 \log\pi_\theta(a\mid s)=
@@ -50,18 +64,22 @@ $$
 -\sum_{i=1}^D\log(1-a_i^2).
 $$
 
-实现通过变换分布的 `rsample()` 和 `log_prob()` 得到 `[B,D]` 与 `[B]`。`action_mean` 返回的是压缩前的 $\mu$。`use_tanh_squash` [被保存为成员](../../../lerobot/src/lerobot/policies/gaussian_actor/modeling_gaussian_actor.py#L442)，但当前前向总是构造带 Tanh 的分布。`eval()` 也仍走这次采样；连续动作具有随机性，离散动作取最大值。
+当动作接近区间端点时，同样大小的高斯样本变化只引起很小的动作变化，因而密度修正项也随之增大。变换分布的 `rsample()` 返回形状为 `[B,D]` 的动作，`log_prob()` 对各维的对数密度求和，返回 `[B]`。后续熵计算使用这一联合对数密度，`action_mean` 则保留压缩前的高斯均值 $\mu$。
 
-## 从最大熵目标到三项连续损失
+## 3. 训练目标与损失细节
 
-希望每一步兼顾任务收益和探索，可以最大化
+### 3.1 最大熵目标与连续动作价值
+
+在给定状态下，当多个动作的预期回报接近时，保留多种选择有助于策略继续探索。SAC 将这一偏好写入优化目标，利用负对数概率密度在动作分布 $\pi_\theta$ 下的期望来表示策略的微分熵。记 $\gamma$ 为折扣因子，$\alpha$ 为调节熵权重的温度，$t$ 为环境时间步，则策略最大化以下期望：
 
 $$
 \mathbb E_{\pi}\sum_{t\ge0}\gamma^t
 \left[r_t-\alpha\log\pi_\theta(a_t\mid s_t)\right].
 $$
 
-把当前动作之后的期望收益写成 $V(s')=\mathbb E_{a'\sim\pi}[Q(s',a')-\alpha\log\pi(a'\mid s')]$，代回 $Q(s,a)=\mathbb E[r+\gamma(1-d)V(s')]$。代码用一次新采样近似这个期望，用多个目标头的最小值抑制过高估值。$d$ 是回放里的 `done`，$\eta$ 对应 `use_backup_entropy`，$S$ 是全部头或随机抽取的头：
+给定当前动作 $a$ 后，后续各步的奖励与熵贡献可归入后继状态的软价值 $V(s')=\mathbb E_{a'\sim\pi}[Q(s',a')-\alpha\log\pi(a'\mid s')]$。将其代入贝尔曼方程 $Q(s,a)=\mathbb E[r+\gamma(1-d)V(s')]$，即可用即时奖励和下一步的价值估计构造当前动作的学习目标。
+
+连续分支在 $s'$ 上按当前策略采样一次 $a'$ 来近似动作期望，并取多个目标价值头 $\bar Q_j$ 的最小值以抑制过高估值。记 $S$ 为参与取最小值的头的集合，$\eta$ 为 `use_backup_entropy` 对应的开关，启用时取 1，关闭时取 0。以回放中实际执行的连续动作 $a_b^{\rm replay}$ 训练各在线头，目标值与损失为：
 
 $$
 \begin{aligned}
@@ -71,9 +89,13 @@ L_Q &= \sum_{j=1}^{E}\frac1B\sum_{b=1}^{B}
 \end{aligned}
 $$
 
-`sg` 表示该项停止梯度。[critic 更新](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L282) 先计算全部目标 Q，再按 `num_subsample_critics` 选头，整批共用一次选择。所有在线头都学习，损失按样本求均值、按头求和。增加头数也会增加总损失的量级。若 $r=0,d=0,\gamma=0.99$，两个目标值为 $0.6,0.8$，$\alpha=0.1,\log\pi=-2$，则 $y=0.792$；关掉备份中的熵项时为 $0.594$。若 $d=1$，两者都只剩即时奖励。
+其中 $\operatorname{sg}$ 表示停止梯度。目标网络先计算全部 Q 值；若设置了 `num_subsample_critics`，再随机抽取指定数量的头，整批样本共用同一集合 $S$。所有在线头都拟合同一个目标，平方误差先按样本求均值，再按头求和。因此，在各头误差相近时，增加头数会相应增大总损失（[sac_algorithm.py#L282](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L282)）。
 
-策略使用回放里的**状态**重新采样 $a_\theta$，让高估值、足够分散的动作更有利。令 $\lambda=\log\alpha$，$\mathcal H_*$ 为目标熵，代码计算：
+**计算示例**：设 $r=0,d=0,\gamma=0.99$，两个目标 Q 值为 $0.6,0.8$，且 $\alpha=0.1,\log\pi=-2$。计入熵项后，后继状态的软价值估计为 $0.6-0.1\times(-2)=0.8$，折扣后得 $y=0.792$。关闭熵项后，目标值降为 $0.594$。若 $d=1$，两种设置下的目标值均为即时奖励。
+
+### 3.2 策略改进与自动温度调节
+
+价值网络学习估计回放动作的价值。策略更新时，保留回放中的状态，重新采样动作 $a_\theta$，以全部在线 Q 的最小值评价该动作，并通过熵项抑制分布过度集中。更新策略后，再从新分布采样 $\tilde a$ 来估计熵。令 $\lambda=\log\alpha$，$\mathcal H_*$ 为目标熵，两项损失分别为（[sac_algorithm.py#L393](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L393)，[sac_algorithm.py#L410](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L410)）：
 
 $$
 \begin{aligned}
@@ -82,11 +104,14 @@ L_\lambda &=-\mathbb E\left[e^\lambda\,\operatorname{sg}\big(\log\pi_\theta(\til
 \end{aligned}
 $$
 
-[策略损失](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L393) 用全部在线 Q 的最小值；更新策略后，[温度损失](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L410) 再抽一次 $\tilde a$。令估计熵为 $\hat{\mathcal H}=-\operatorname{mean}(\log\pi)$，则 $\partial L_\lambda/\partial\lambda=\alpha(\hat{\mathcal H}-\mathcal H_*)$。熵低于目标时，梯度下降会增大温度。[缺省目标](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L115) 是 $-(D+\mathbf1_{\text{有离散头}})/2$，本例为 $-2$。离散类别虽使目标多算一维，`log_prob` 仍只来自连续分布。
+记批内估计熵为 $\hat{\mathcal H}=-\operatorname{mean}(\log\pi)$。由于温度更新时固定了采样得到的对数密度，对 $\lambda$ 求导得 $\partial L_\lambda/\partial\lambda=\alpha(\hat{\mathcal H}-\mathcal H_*)$。当估计熵低于目标时，梯度为负，梯度下降使温度升高，下一次策略更新便赋予探索更大的权重；反之，温度下降。
 
-## 夹爪从哪里得到学习信号
+> [!NOTE] 混合动作的目标熵
+> 当 `target_entropy=None` 时，默认目标熵为 $-(D+\mathbf1_{\text{有离散头}})/2$。本例中，三维连续位移加上一列夹爪编号，目标熵为 $-2$。离散分支只使计入目标的维度增加 1，与类别数 $K$ 无关；用于估计熵的 `log_prob` 仍全部来自连续分布（[sac_algorithm.py#L115](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L115)）。
 
-设离散 Q 为 $G(s,k)$。回放动作末列先四舍五入再转整数，作为 `gather` 下标，合法范围为 $0,\ldots,K-1$。连续 Q 在输入前剥掉这列。下一个类别由在线 $G$ 选，再由目标 $\bar G$ 估值；若当前批保留夹爪惩罚 $p$，它只加到离散分支的即时奖励上：
+### 3.3 离散夹爪的动作选择与估值
+
+记观测 $s$ 下夹爪类别 $k$ 的价值为 $G(s,k)$。回放动作末列先舍入到最近的整数，再转为整型，作为 `gather` 的下标 $k_{\rm replay}$，范围为 $0,\ldots,K-1$。在后继观测上，先由在线网络 $G$ 选择估值最高的类别，再从目标网络 $\bar G$ 的输出中取出该类的估值。批次中若有夹爪惩罚 $p$，仅计入离散分支的即时奖励（[sac_algorithm.py#L335](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L335)）：
 
 $$
 k^*=\arg\max_kG(s',k),\qquad
@@ -94,30 +119,88 @@ y_g=r+p+\gamma(1-d)\bar G(s',k^*),\qquad
 L_g=\mathbb E\left[(G(s,k_{\rm replay})-y_g)^2\right].
 $$
 
-例如在线向量为 $(0.3,0.5,0.4)$，目标向量为 $(0.8,0.2,0.1)$，使用的是第 1 类的 $0.2$。若 $r=0,p=-0.02,d=0$，目标为 $-0.02+0.99\times0.2=0.178$。详见 [离散分支](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L335)。在线头通过 `policy.discrete_critic_network_kwargs` 构造，目标头读取 `algorithm.discrete_critic_network_kwargs` 后[立即复制权重](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L103)，自定义宽度时要同时对齐。
+**计算示例**：设在线网络输出 $(0.3,0.5,0.4)$，目标网络输出 $(0.8,0.2,0.1)$。按从 0 开始的编号，在线网络选择第 1 类，故应从目标向量中取出该类的 $0.2$，即使目标网络给第 0 类的估值更高。若 $r=0,p=-0.02,d=0$，离散分支的目标值为 $-0.02+0.99\times0.2=0.178$。
 
-这个分解适合动作含义清楚、夹爪决策能从当前观测判断的任务。若同一观测下“继续向前配保持”和“停下配闭合”都好，两个分支分别选动作可能组合出“继续向前配闭合”。$Q(s,a)$ 看不到夹爪类别，$G(s,k)$ 看不到这次采样的位移；共享观测只能提供共同上下文，无法直接给每个动作组合打分。需要按整串动作比较未来收益时，可对照 [[algorithms/rl/tdmpc|潜空间规划]]。
+> [!WARNING] 离散价值头的配置一致性
+> 在线头由 `policy.discrete_critic_network_kwargs` 配置，目标头由 `algorithm.discrete_critic_network_kwargs` 配置。目标头构造完成后立即从在线头复制权重。自定义隐藏维度时，两处配置须保持一致，否则复制权重时会发生张量形状不匹配（[sac_algorithm.py#L103](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L103)）。
 
-## 一次 update 实际做了几步
+### 3.4 批次采样与参数更新顺序
 
-按 [SACAlgorithm.update](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L199)，用 $U$ 表示 `utd_ratio`，$f$ 表示 `policy_update_freq`，两者取正整数。`step` 为本次进入函数时的优化步：
+价值网络按批次更新，策略与温度按 `SACAlgorithm.update` 的调用次数安排更新。正整数 $U$ 表示每次调用从回放迭代器取出的批次数，正整数 $f$ 表示策略更新的间隔。记进入函数时的优化步为 `step`，从第 0 步起，每隔 $f$ 步，策略与温度在该步的最后一批上连续更新 $f$ 次（[sac_algorithm.py#L199](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L199)）。
 
 ```text
-重复 U−1 次：
-    取新批，保留 complementary_info
-    更新连续 Q、可选离散 Q，再更新目标网络
-取最后一批，省略 complementary_info
-更新连续 Q、可选离散 Q
-若 step 能被 f 整除：
-    在最后一批上重复 f 次：更新策略，再更新温度
-更新目标网络，step 加一
+update(iterator):
+    重复 U − 1 次：
+        取一批转移，保留 complementary_info
+        更新连续 Q；若启用离散分支，再更新离散 Q
+        更新目标网络
+    取最后一批转移，省略 complementary_info
+    更新连续 Q；若启用离散分支，再更新离散 Q
+    若 step 能被 f 整除：
+        在最后一批上重复 f 次：
+            更新策略，再按新策略采样并更新温度
+    更新目标网络
+    step ← step + 1
+    返回最后一批的训练统计量
 ```
 
-这解释了两个容易被日志掩盖的现象。
+目标网络采用指数滑动平均（EMA）。记在线参数为 $\phi$、目标参数为 $\bar\phi$，每轮按 $\bar\phi\leftarrow(1-\tau)\bar\phi+\tau\phi$ 更新。若在线头暂时固定，经过 $U$ 次更新后，原目标参数的权重为 $(1-\tau)^U$。因此，增大每次调用的批次数也会加快目标头在一次调用内向在线头靠近的速度（[sac_algorithm.py#L422](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L422)）。
 
-- 当 $U=1$，唯一一批在 [第 221 行](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L221) 设置 `include_complementary_info=False`。[构造前向字典](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L450) 时丢掉了 `discrete_penalty`，上例实际目标为 $0.198$。当 $U=4$，只有前三次离散更新能读到它，记录的损失来自最后一批。还需核对 [[algorithms/rl/replay|两池拼接后惩罚的长度]]。
-- 当 $f=2$，第 0、2、4 步各做两次策略和温度更新，第 1、3 步跳过。在相同批次上连续更新和每步用新批更新，即使平均次数相同，也有不同的状态覆盖。`utd_ratio` 控制一次训练调用的批次数，实际每条新经验对应几次更新还取决于采集和训练吞吐。
+| 算法参数 | 默认值 | 作用 |
+|---|---|---|
+| `discount` | $\gamma=0.99$ | 后继价值的折扣因子 |
+| `use_backup_entropy` | `True` | 在连续 Q 的目标值中计入熵项 |
+| `num_critics`、`num_subsample_critics` | $E=2$、`None` | 默认取全部目标头的最小值 |
+| `critic_target_update_weight` | $\tau=0.005$ | 每轮 EMA 中在线参数的权重 |
+| `utd_ratio`、`policy_update_freq` | $U=f=1$ | 每次调用的批次数、策略与温度的更新间隔 |
+| `actor_lr`、`critic_lr`、`temperature_lr` | 均为 $3\times10^{-4}$ | 策略、价值网络和温度的学习率 |
+| `grad_clip_norm` | 40 | 梯度范数上限 |
+| `temperature_init`、`target_entropy` | 1.0、`None` | 温度初值与按动作维度计算的目标熵 |
 
-每轮目标更新都按 $\bar\phi\leftarrow(1-\tau)\bar\phi+\tau\phi$ [混合参数](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L422)。若在线头暂时固定，$U$ 次后原目标权重占比为 $(1-\tau)^U$。[默认配置](../../../lerobot/src/lerobot/rl/algorithms/sac/configuration_sac.py#L44) 为 $\tau=0.005,\gamma=0.99,E=2,U=f=1$，三类学习率均为 $3\times10^{-4}$，梯度范数上限 40。温度初值默认 1.0；[HIL 教程](../../../lerobot/docs/source/hilserl.mdx#L981) 建议从 $10^{-2}$ 尝试，两者对应不同探索强度。
+> [!NOTE] 默认温度与人工干预任务的初值
+> LeRobot 0.7.2 的算法配置将温度初值设为 1.0，HIL 教程建议从 $10^{-2}$ 开始尝试。两者相差两个数量级，在相同的奖励尺度下，较高的初始温度使策略在训练初期更偏向探索（[configuration_sac.py#L44](../../../lerobot/src/lerobot/rl/algorithms/sac/configuration_sac.py#L44)，[hilserl.mdx#L981](../../../lerobot/docs/source/hilserl.mdx#L981)）。
 
-最后检查动作量纲。采集端[反归一化连续动作](../../../lerobot/src/lerobot/rl/actor.py#L308) 后，可能又由人接管；训练器[只预处理两组观测](../../../lerobot/src/lerobot/rl/trainer.py#L77)。若后处理把 $a=0$ 映射成环境命令 $0.5$，回放会把 $0.5$ 交给在线 Q，而策略优化时 Q 看到的仍是 $0$。当两边本来就在同一范围时可直接对照；有非恒等映射时，应同时检查示范、接管与自主动作的单位。动作进入控制器的过程见 [[algorithms/rl/hil|人工干预与奖励]]。
+> [!WARNING] 末批更新省略夹爪惩罚
+> 末批设置 `include_complementary_info=False`，前向输入会省略 `discrete_penalty`。当 $U=1$ 时，唯一一批就是末批，上例的目标值由 $0.178$ 变为 $0.198$。当 $U=4$ 时，只有前三次离散更新能使用惩罚，记录的损失仍来自末批（[末批取样](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L221)，[前向输入构造](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L450)）。混合在线与离线数据时，还需核对 [[algorithms/rl/replay|两池拼接后惩罚的长度]]。
+
+## 4. 推理与闭环执行
+
+采集端需要根据当前观测立即选择夹爪动作，因此在线离散 Q 与连续策略都由 `GaussianActorPolicy` 持有。算法端维护连续 Q 集合、连续与离散目标网络以及对数温度 `log_alpha`。同步给采集端的参数快照只包含连续策略和启用的在线离散 Q（[sac_algorithm.py#L501](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L501)；同步过程见 [[architecture/reinforcement|采集与学习协议]]）。
+
+每个控制周期都由 `select_action` 根据最新观测生成一步动作。即使切换到 `eval()` 模式，连续分支仍从变换后的高斯分布采样，离散分支则选择 Q 值最大的类别。因此，重复输入完全相同的观测时，末端位移仍可能变化。动作块接口 `predict_action_chunk` 会抛出 `NotImplementedError`（[modeling_gaussian_actor.py#L84](../../../lerobot/src/lerobot/policies/gaussian_actor/modeling_gaussian_actor.py#L84)）。
+
+```text
+每个控制周期：
+    预处理当前观测 s
+    若策略与价值网络共享编码器且观测含图像，预先提取一次图像特征
+    从连续策略采样位移 a
+    若启用离散分支，将 argmax G(s, k) 对应的类别编号追加至动作末列
+    仅对连续分量做反归一化，保留离散类别编号
+    执行策略命令或人工接管命令
+    将实际执行的动作、前后观测、奖励和终止标志写入转移记录
+```
+
+> [!NOTE] 连续动作的压缩开关
+> 在 LeRobot 0.7.2 中，策略保存了 `use_tanh_squash` 的配置值，但前向计算始终构造带 Tanh 变换的分布。将该选项设为 `False` 后，采样动作仍经过双曲正切压缩，`action_mean` 仍对应压缩前的均值（[modeling_gaussian_actor.py#L442](../../../lerobot/src/lerobot/policies/gaussian_actor/modeling_gaussian_actor.py#L442)）。
+
+> [!WARNING] 回放动作与策略动作的量纲
+> 采集端对连续动作做反归一化后，人工接管还可能替换原命令。若后处理将 $a=0$ 映射为环境命令 $0.5$，且该命令实际执行并原样写入回放，在线 Q 在拟合回放时读到 $0.5$，在评价同一策略输出时却读到 $0$。两者采用相同量纲时可直接比较；若存在非恒等映射，应同时核对示范、接管和自主动作的单位（[actor.py#L308](../../../lerobot/src/lerobot/rl/actor.py#L308)；见 [[algorithms/rl/hil|人工干预与奖励]]）。
+
+## 5. 实现细节、局限与实验对照
+
+### 5.1 编码器共享与目标网络的更新范围
+
+默认配置 `shared_encoder=True` 使策略与价值网络引用同一观测编码器。策略前向在图像投影后执行 `detach`，状态分支仍参与计算。策略优化器排除共享编码器的参数，而连续与离散 Q 各自的优化器均包含完整模块的参数，因此两个优化器可以先后更新同一编码器中的可训练参数（[编码器构造](../../../lerobot/src/lerobot/policies/gaussian_actor/modeling_gaussian_actor.py#L131)，[策略参数筛选](../../../lerobot/src/lerobot/policies/gaussian_actor/modeling_gaussian_actor.py#L70)，[优化器配置](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L486)）。
+
+在线与目标价值网络之间还有一层独立的共享关系。即使策略使用独立编码器，在线和目标价值网络仍引用同一个 `encoder_critic`。对共享参数做 EMA 时，公式中的 $\phi$ 与 $\bar\phi$ 是同一个参数，混合后数值不变。因此，EMA 只使独立的目标价值头滞后于在线头，编码器的更新会立即反映在目标估值中（[sac_algorithm.py#L71](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L71)）。
+
+> [!NOTE] 视觉主干的冻结与批内缓存
+> 默认的 `freeze_vision_encoder=True` 会冻结图像主干，包括未加载预训练权重的默认卷积网络，空间汇聚与投影层仍可训练。训练时，只有指定了 `vision_encoder_name` 且冻结主干，才会由策略主干预先提取当前和后继观测的图像特征。该缓存条件没有额外检查 `shared_encoder`（[sac_algorithm.py#L577](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L577)）。
+
+### 5.2 更新频率与状态覆盖
+
+以默认配置 $\tau=0.005,\gamma=0.99,E=2,U=f=1$ 为基准，每步取一批新样本，更新一次策略和温度。仅将间隔改为 $f=2$ 时，第 0、2、4 步各更新两次策略和温度，第 1、3 步跳过。长期平均更新次数相同，但连续两次更新使用同一组状态。比较两种设置时，应同时记录参与策略更新的批次数。每条新增经验对应的实际更新次数还取决于采集与训练各自的吞吐量。
+
+### 5.3 连续与离散动作的耦合限制
+
+当夹爪动作可由当前观测独立判断时，分开估值便于为夹爪单独设置惩罚。若同一观测下“继续向前并保持夹爪状态”和“停下并闭合夹爪”都可行，两个分支却可能选出“继续向前并闭合夹爪”。这是因为 $Q(s,a)$ 的输入缺少夹爪类别，$G(s,k)$ 的输入缺少本次采样的位移。共享观测为两者提供了共同的上下文，仍不足以评价每个动作组合。若任务需要比较整段动作序列的未来收益，可参见 [[algorithms/rl/tdmpc|潜空间规划]]。

@@ -1,33 +1,46 @@
-# 用进度增量给行为克隆加权：RA-BC
+# RA-BC：基于进度增量的行为克隆加权
+
 [[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/reward/index|奖励卷]] · [[algorithms/training/index|下一卷：数据、优化与控制方法]]
 
-假定示范中有两段同样长的动作：第一段把布料从 20% 整理到 40%，第二段在 90% 附近犹豫，最后又滑回 85%。若直接按当前进度加权，第二段会得到更多训练份额。[SARM 论文提出的 RA-BC](https://arxiv.org/abs/2509.25358)关注动作段带来的进度变化。LeRobot 预先给数据集打分，训练时按全局帧号取差值，最后把一个标量乘到一整个动作块的损失上。
+RA-BC（Reward-Aligned Behavior Cloning，见 [SARM 论文](https://arxiv.org/abs/2509.25358)）利用离线进度评分，调整示范中各个动作块对行为克隆损失的贡献。按当前进度加权容易偏向接近完成的示范片段，RA-BC 则依据动作块起止观测之间的进度增量分配权重。在 LeRobot 0.7.2 中，训练器通过 `sample_weighting.type=rabc` 启用 `RABCWeights`，按全局帧号查询评分，为整个动作块计算一个标量权重。
 
-## 先确定两个端点
+## 1. 动作块的时间范围与端点查找
 
-记 $i$ 为全局帧号，$H$ 为策略 `chunk_size`，$e_i$ 为本回合在评分表里出现的最大全局帧号。令 $\phi$ 表示所选信号：
+以整理布料的两段等长示范为例，第一段的进度从 20% 升至 40%，第二段在 90% 附近停顿后回落至 85%。按起点进度加权会赋予第二段更高的权重。若取两端的进度差，两段的增量分别为 $0.40-0.20=0.20$ 和 $0.85-0.90=-0.05$，因而可以区分任务后期的回退与早期的推进。
+
+记动作块起点的全局帧号为 $i$，策略的预测长度 `chunk_size` 为 $H$。以 [[algorithms/vla/pi0|π₀]] 为例，目标动作相对起点的帧偏移为 $0,\ldots,H-1$，最后一步动作在第 $i+H-1$ 帧发出，执行后的观测对应第 $i+H$ 帧。因此，完整动作块的进度增量应从第 $i$ 帧算到第 $i+H$ 帧（[configuration_pi0.py#L178](../../../lerobot/src/lerobot/policies/pi0/configuration_pi0.py#L178)）。
+
+设 $\phi_i$ 为第 $i$ 帧在所选信号列中的评分，$e_i$ 为该帧所属回合在评分表中出现的最大全局帧号。为避免跨回合比较，若预期终点 $i+H$ 超出该回合的评分范围，就将窗口缩短至最后一条评分记录。由此得到实际终点帧号 $j(i)$ 和窗口内的进度增量 $r_i$：
 
 $$
 j(i)=\min(i+H,e_i),\qquad r_i=\phi_{j(i)}-\phi_i.
 $$
 
-以 [[algorithms/vla/pi0|π₀]] 为例，[动作目标偏移](../../../lerobot/src/lerobot/policies/pi0/configuration_pi0.py#L178)为 $0,\ldots,H-1$。执行最后一个动作后的观测在 $i+H$，所以差值取到该位置。`n_action_steps` 描述部署时一次执行多少步，权重工厂读取的是预测长度。若每秒 25 帧、$H=50$，同一权重反映约两秒内的净变化。跨帧率复用 $H$ 会改变观察跨度。
+端点查找只需读取 `index`、`episode_index` 和所选信号列。回合索引表 `episode_lookup` 包含评分表中的所有帧，每个回合的左闭右开区间以最小帧号为起点、最大帧号加一为终点。进度表 `progress_lookup` 仅保存非 NaN 的评分，因此落在回合边界内的帧也可能缺少分数（[rabc.py#L107](../../../lerobot/src/lerobot/rewards/sarm/rabc.py#L107)，[rabc.py#L244](../../../lerobot/src/lerobot/rewards/sarm/rabc.py#L244)）。
 
-[加载过程](../../../lerobot/src/lerobot/rewards/sarm/rabc.py#L107)只读 `index`、`episode_index` 和信号列。`progress_lookup` 只保存非 NaN 的值，`episode_lookup` 包含评分表出现的所有帧，按回合求最小索引与最大索引加一作为边界。[端点查找](../../../lerobot/src/lerobot/rewards/sarm/rabc.py#L244)有几种不同的结果：
+| 回合内的评分记录（$H=3$） | 起点 $i$ | 终点 $j(i)$ | 增量与权重规则 |
+|---|---:|---:|---|
+| 完整覆盖 `[100,110)` | 108 | 109 | 取 $\phi_{109}-\phi_{108}$，保留较短的尾段 |
+| 完整覆盖 `[100,110)` | 109 | 109 | 末帧与自身相减，$r_i=0$，按软权重计算 |
+| 仅有 100、104、108 三条记录 | 100 | 103 | 103 在回合边界内但缺少记录，增量缺失 |
+| 仅有 100、104、108 三条记录 | 108 | 108 | 评分表的末帧为 108，截断后 $r_i=0$ |
+| 任一端点的评分为 NaN | 任意 | 按边界截断 | 增量缺失，使用缺失权重 |
+| 整个回合均无评分记录 | 任意 | 无法确定 | 增量缺失，使用缺失权重 |
 
-| 情形 | 举例，$H=3$ | 结果 |
-|---|---|---|
-| 整回合覆盖 `[100,110)` | 从 108 开始 | 比较 108 与 109，保留较短尾段 |
-| 当前位置是最后一条有效记录且也是最后一行 | 从 109 开始 | 自身相减，$r=0$，走软权重 |
-| 只为 100、104、108 写了分数 | 从 100 开始 | 103 在记录边界内但缺值，差值缺失 |
-| 同一稀疏表 | 从 108 开始 | 截到 108；边界来自评分行 |
-| 任一端点为 NaN 或整个回合缺分数 | 从可定位的样本开始 | 使用缺失权重 |
+> [!NOTE] 评分的时间分辨率
+> 若终点落在评分表内部的空缺处，查表时不会改用最近邻帧。若 [[algorithms/reward/sarm|SARM]] 或 [[algorithms/reward/topreward|TOPReward]] 在评分阶段已通过插值补齐各帧，查表时会直接使用插值结果。例如，每 10 帧实际评分一次且 $H=2$ 时，许多窗口的两个端点位于同一插值区间，增量主要反映该区间的插值斜率。
 
-查表不会为内部空洞寻找最近邻。由 [[algorithms/reward/sarm|SARM]] 或 [[algorithms/reward/topreward|TOPReward]] 在打分阶段完成的插值，到了这里已是普通数值。分数只在每 10 帧实际计算一次时，$H=2$ 的许多差值测到的就是插值斜率。
+## 2. 从进度增量到原始权重
 
-## 从论文权重到本地归一化
+在默认配置下，进度回退的动作块权重为 0，进度增量超过阈值的动作块权重为 1。对于两者之间的样本，RA-BC 根据当前数据集视图中的增量分布计算软权重。因此，在增量普遍较小的示范中，少量推进也可能获得较高的权重。软权重与阈值规则对应 SARM 论文式 (8)–(9)（[rabc.py#L269](../../../lerobot/src/lerobot/rewards/sarm/rabc.py#L269)）。
 
-仓库将[软权重与阈值规则](../../../lerobot/src/lerobot/rewards/sarm/rabc.py#L269)对应到论文式 (8)–(9)。训练开始时，在当前数据集视图读取到的评分行上计算全部差值，去掉 NaN。设有效集合为 $D$，默认 $\epsilon=10^{-6}$，$\kappa=0.01$。采用总体标准差：
+| `sample_weighting` 下的参数 | 符号 | 默认值 | 作用 |
+|---|---|---:|---|
+| `kappa` | $\kappa$ | $0.01$ | 增量严格超过该阈值时，原始权重为 1 |
+| `epsilon` | $\epsilon$ | $10^{-6}$ | 限制标准差与全局缩放分母的下界，并稳定软权重的除法 |
+| `extra_params.fallback_weight` | $f$ | $1$ | 两端评分不足以计算增量时采用的原始权重 |
+
+记 $S$ 为当前数据集视图中的全部评分行，包括信号值为 NaN 的行。训练开始时，逐行计算 $r_i$，去掉缺失的增量，得到序列 $D$，其中相同数值按出现次数计入统计。对非空的 $D$，先将均值的下界设为 0，再用原始增量的总体标准差确定尺度，得到软权重 $\tilde w_i$：
 
 $$
 \mu=\max(0,\operatorname{mean} D),\qquad
@@ -36,7 +49,7 @@ $$
 \frac{r_i-(\mu-2\sigma)}{4\sigma+\epsilon},0,1\right).
 $$
 
-软权重把 $\mu-2\sigma$ 映到 0，把 $\mu+2\sigma$ 映到接近 1。对非负阈值，原始权重为
+软权重以 $\mu-2\sigma$ 为线性区间的起点，将该处的增量映射到 0。增量达到 $\mu+2\sigma$ 时，映射值为 $4\sigma/(4\sigma+\epsilon)$，在 $\sigma$ 远大于 $\epsilon$ 时接近 1。截断操作将结果限制在 $[0,1]$ 内。对非负阈值 $\kappa$，只有 $0\le r_i\le\kappa$ 的样本采用这一映射，原始权重为：
 
 $$
 w_i=
@@ -48,55 +61,109 @@ f & \text{缺少差值},\\
 \end{cases}
 $$
 
-这里 $f=$ `fallback_weight`，默认 1。$r=\kappa$ 仍在软区间，刚越过时可能出现跳变。$r=0$ 的权重取决于 $\mu/\sigma$；均值为零时大致是 0.5，均值超过两倍标准差时为零。负增量不会产生反向模仿梯度。若设置负的 $\kappa$，代码的 `deltas > kappa` 会把部分负增量也判为满权，以上分段假设随之失效。
+将 $r_i=0$ 代入软权重公式，截断前的结果为 $(2\sigma-\mu)/(4\sigma+\epsilon)$。当 $\sigma$ 远大于 $\epsilon$ 时，零增量样本的权重主要取决于比值 $\mu/\sigma$：若 $\mu=0$，权重约为 0.5；若 $\mu\ge 2\sigma$，权重为 0。对于负增量样本，权重置零意味着该样本的梯度贡献为零，不会沿模仿梯度的反方向更新策略。
 
-接下来才是[实现中的常数缩放](../../../lerobot/src/lerobot/rewards/sarm/rabc.py#L164)。用 $S$ 表示视图中的评分表行集合，包括值为 NaN 的行。
+> [!WARNING] 阈值处的跳变与负阈值
+> 当 $r_i=\kappa$ 时仍采用软权重，刚超过阈值时权重立即变为 1。若阈值处的软权重小于 1，权重便会发生跳变。若将 $\kappa$ 设为负数，条件 `deltas > kappa` 会使 $\kappa<r_i<0$ 的样本也获得权重 1，此时上述分段公式不再适用。
+
+## 3. 全局缩放与批次损失
+
+原始权重决定各个样本的相对贡献。如果大量动作块的权重为零，直接对加权损失取平均还会降低整批损失的尺度。LeRobot 在训练开始时用全部评分行的原始权重均值确定一个固定分母 $\bar w$，再将每个 $w_i$ 除以该分母得到训练权重 $a_i$。与计算 $\mu$ 和 $\sigma$ 时不同，增量缺失的评分行也以权重 $f$ 计入均值（[rabc.py#L164](../../../lerobot/src/lerobot/rewards/sarm/rabc.py#L164)）。
+
+记当前批次为 $\mathcal B$，批大小为 $B=|\mathcal B|$，策略参数为 $\theta$，以第 $i$ 帧为起点的动作块损失为 $\ell_i(\theta)$。训练器将每个动作块的损失乘以相应的训练权重，再对批内全部样本取算术平均。当 $S$ 非空时，全局缩放与批次归约可写为：
 
 $$
 \bar w=\max\left(\epsilon,\frac{1}{|S|}\sum_{i\in S}w_i\right),
 \qquad a_i=\frac{w_i}{\bar w},\qquad
-\mathcal L_\mathcal B=\frac1{|\mathcal B|}\sum_{i\in\mathcal B}a_i\ell_i(\theta).
+\mathcal L_{\mathcal B}=\frac{1}{|\mathcal B|}\sum_{i\in\mathcal B}a_i\ell_i(\theta).
 $$
 
-无有效差值时 $\mu=0,\sigma=\epsilon$；评分表在选定视图中完全没有行时，$\bar w$ 直接取 1。整段未打分的回合没有行参与 $\bar w$，训练中其样本仍会拿到 $f/\bar w$。若 $\bar w=0.25$、$f=1$，这样的样本会以 4 倍损失进入训练。另有一条特殊路径：[预处理后整个批缺少 `index`](../../../lerobot/src/lerobot/rewards/sarm/rabc.py#L202)时告警并直接返回全 1，跳过常数缩放。
+当原始权重均值不低于 $\epsilon$ 时，训练权重在全部评分行上的均值为 1，单个批次的均值则随样本组成而变。由于离线评分与策略参数无关，对 $\theta$ 求导时可以把 $a_i$ 视为常数。因此，每个动作块的损失与梯度都按相同的比例缩放：
 
-## 手算一轮，检查分母
+$$
+\nabla_\theta\mathcal L_{\mathcal B}
+=\frac{1}{|\mathcal B|}\sum_{i\in\mathcal B}a_i\nabla_\theta\ell_i(\theta).
+$$
 
-设一个四帧回合的分数为 `[0.40,0.44,0.40,0.40]`，$H=1$。端点差值为 `[0.04,−0.04,0,0]`，所以 $\mu=0$、$\sigma=\sqrt{0.0008}\approx0.02828$。忽略 $\epsilon$ 引入的微小差异：
+同一样本分到另一个等大小的微批时，其梯度系数 $a_i/B$ 保持不变。给定各样本的梯度，只要每个微批或数据并行进程处理的样本数相同，对各自的加权梯度取平均就等价于合并样本后统一归约。若某个微批的权重全为零，该微批的加权损失和梯度贡献均为零，其他微批累积的梯度、优化器状态和权重衰减仍可能使参数发生变化。
 
-| 帧号 | 差值 | 原始 $w$ | 训练用 $a$ | 假设样本损失 | 对分子的贡献 |
-|---:|---:|---:|---:|---:|---:|
-| 0 | 0.04 | 1 | 2 | 3 | 6 |
-| 1 | −0.04 | 0 | 0 | 2 | 0 |
-| 2 | 0 | 0.5 | 1 | 1 | 1 |
-| 3 | 0 | 0.5 | 1 | 4 | 4 |
+> [!NOTE] 缺少有效增量与缺少评分行
+> 当 $D$ 为空时，取 $\mu=0,\sigma=\epsilon$；若当前视图连一条评分行也没有，则直接取 $\bar w=1$。整个回合未评分时，该回合没有行参与 $\bar w$ 的计算，但训练中抽到的样本仍获得 $f/\bar w$ 的权重。例如，若 $\bar w=0.25$、$f=1$，这些样本的损失将放大至原来的 4 倍。
 
-$\bar w\approx0.5$。全部入批时，普通逐样本平均损失为 2.5，加权后为 $11/4=2.75$。若一个微批只含第 0 帧，损失约为 6；若用批内权重和做分母，结果会变成 3，单样本批就失去了对非零权重大小的区分。
+> [!WARNING] 整批缺少全局帧号
+> 若预处理后的批次缺少 `index`，加权器无法按帧查询评分，会发出警告并直接返回全 1 向量，跳过全局缩放。因此，在上例中，有帧号但查不到评分的样本获得权重 4，整批缺少帧号时每个样本的权重均为 1（[rabc.py#L202](../../../lerobot/src/lerobot/rewards/sarm/rabc.py#L202)）。
 
-对固定分数，$\nabla_\theta\mathcal L=|\mathcal B|^{-1}\sum_i a_i\nabla_\theta\ell_i$。同一样本换到另一个等大小微批，$a_i$ 仍相同。等大小微批或数据并行进程取平均时，这些贡献可以直接合并。全零批令这一批的加权损失和梯度贡献为零；优化器状态、权重衰减及其他累积微批仍可能推动参数变化。
+## 4. 四帧回合的数值示例
 
-## 在训练循环中定位每个量
+设当前数据集视图仅含一个四帧回合，评分依次为 `[0.40, 0.44, 0.40, 0.40]`，取 $H=1$。四个起点对应的终点依次为 `[1, 2, 3, 3]`，进度增量为 `[0.04, −0.04, 0, 0]`。第 2 帧与第 3 帧的评分相同，最后一帧则因窗口截断与自身相减，两项零增量都计入总体标准差：
+
+$$
+\mu=0,\qquad
+\sigma=\sqrt{\frac{0.04^2+(-0.04)^2+0^2+0^2}{4}}
+=\sqrt{0.0008}\approx0.02828.
+$$
+
+取默认阈值 $\kappa=0.01$，第 0 帧的增量超过阈值，原始权重为 1；第 1 帧的增量为负，原始权重为 0。其余两帧的软权重均为 $2\sigma/(4\sigma+\epsilon)\approx0.5$，因而 $\bar w\approx(1+0+0.5+0.5)/4=0.5$。忽略 $\epsilon$ 引入的微小差异，各项计算如下：
+
+| 起点 $i$ | 终点 $j(i)$ | 增量 $r_i$ | 原始权重 $w_i$ | 训练权重 $a_i$ | 假设样本损失 $\ell_i$ | 对分子的贡献 $a_i\ell_i$ |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 1 | 0.04 | 1 | 2 | 3 | 6 |
+| 1 | 2 | −0.04 | 0 | 0 | 2 | 0 |
+| 2 | 3 | 0 | 0.5 | 1 | 1 | 1 |
+| 3 | 3 | 0 | 0.5 | 1 | 4 | 4 |
+
+四帧全部入批时，普通逐样本平均损失为 $(3+2+1+4)/4=2.5$，加权损失约为 $(6+0+1+4)/4=11/4=2.75$。若一个微批只含第 0 帧，训练权重仍约为 2，损失约为 $2\times3/1=6$。若改用批内权重和作分母，结果就会变成 $2\times3/2=3$，因为单样本批次中任何非零权重都会被分母约去。
+
+## 5. LeRobot 的训练接口与信号选择
+
+训练器解包策略后读取 `chunk_size`，为单一数据集构造 RA-BC 加权器。评分表名和信号名必须同时指定。例如，选用 `folding` 表中的稀疏 SARM 进度时，设置 `sample_weighting.score_name=folding` 和 `sample_weighting.signal_name=sarm.sparse_progress`（[lerobot_train.py#L754](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L754)，[sample_weighting.py#L133](../../../lerobot/src/lerobot/utils/sample_weighting.py#L133)）。
+
+所选信号必须在描述符中明确声明 `greater_is_better=True`，列类型须为整型或浮点型。NaN 表示缺失值，无穷值会使校验失败。由于加权依据是信号的变化量，选择信号时还需考察它在任务进行过程中能否持续反映进展（[rabc.py#L92](../../../lerobot/src/lerobot/rewards/sarm/rabc.py#L92)）。
+
+| 信号 | 含义与适用范围 |
+|---|---|
+| `sarm.sparse_progress`、`robometer.progress`、`topreward.progress` | 可直接用两端的进度差衡量窗口内的净变化 |
+| `sarm.dense_stage` | 阶段类别编号，方向属性为空，无法通过方向校验 |
+| `robometer.success_probability` | 满足方向约束，但差值衡量成功置信度的变化；若置信度长期稳定，持续推进的动作块也可能得到接近零的增量 |
+
+训练循环先对批次执行图像增强与预处理，再由 `update_policy` 计算权重和损失。加权器返回形状为 `[B]` 的权重向量，策略也须为每个动作块返回一个标量损失。两者的形状必须完全一致，`[B, 1]` 或 `[B, H]` 的损失张量均无法通过检查（[lerobot_train.py#L845](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L845)，[lerobot_train.py#L223](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L223)）。
 
 ```text
-构造阶段：
-    从解包后的策略取得 chunk_size，读 score_name 中的 signal_name
-    校验方向和数值，建全局索引表、按回合求边界
-    对评分行算 r，得到 μ、σ、原始权重均值
-每次更新：
-    预处理批，按 batch.index 查端点并计算权重向量 [B]
-    让策略返回逐样本损失 [B]，检查形状完全一致
-    loss ← mean(逐样本损失 × 归一化权重)
-    反传，按累积与同步条件更新
+初始化：
+    H ← 解包后策略配置中的 chunk_size
+    读取 score_name 中的 signal_name，校验信号方向与数值
+    按全局帧号建立索引表，确定各回合的评分边界
+    计算所有评分行的增量，用有效增量估计 μ 和 σ
+    计算所有评分行的原始权重，确定全局缩放分母
+每个微批：
+    batch ← 图像增强与预处理后的批次
+    weights, stats ← 加权器.compute_batch_weights(batch)    # 按 batch["index"] 查两端评分
+    losses, outputs ← policy(batch, reduction="none")
+    检查 weights 与 losses 的形状均为 [B]
+    loss ← mean(weights × losses)
+    反向传播，按梯度累积和同步条件更新参数
 ```
 
-1. [配置与工厂](../../../lerobot/src/lerobot/utils/sample_weighting.py#L133)要求单一数据集、策略提供 `chunk_size`、同时给出 `score_name` 和 `signal_name`。例如评分文件叫 `folding`，其中是稀疏 SARM 进度，则 `sample_weighting.type=rabc`、`sample_weighting.score_name=folding`、`sample_weighting.signal_name=sarm.sparse_progress`。可经 `extra_params` 传 `fallback_weight`。
-2. [训练装配](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L754)解包策略后创建加权器。[信号检查](../../../lerobot/src/lerobot/rewards/sarm/rabc.py#L92)要求描述符 `greater_is_better` 恰为 `True`，列类型为整型或浮点型，拒绝无穷值。`sarm.dense_stage` 是类别编号，方向为空；`robometer.progress` 与 `topreward.progress` 都可以选。`robometer.success_probability` 也满足方向约束，但它的差值衡量成功置信度变化，可能把长时间稳定推进压成接近零。
-3. [训练批处理](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L845)先做图像增强与预处理，再进入 [`update_policy`](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L223)。`policy(batch, reduction="none")` 应返回一维损失；`[B,1]`、`[B,H]` 等都过不了形状检查。`uniform` 加权器也会走这条逐样本分支。完全关闭加权时直接调用 `policy(batch)`。
-4. [π₀ 的归约](../../../lerobot/src/lerobot/policies/pi0/modeling_pi0.py#L1165)先在每个样本内按有效时间与动作维数平均；普通标量分支按整批有效元素平均。样本有效长度不等时，`uniform` 与关闭加权可以给出不同数值。相反，[ACT 的前向](../../../lerobot/src/lerobot/policies/act/modeling_act.py#L140)虽按块预测，签名只接受 `batch`，也已经把 L1 和 KL 归成标量。仅有 `chunk_size` 还不足以接入。
-5. [`compute_batch_weights`](../../../lerobot/src/lerobot/rewards/sarm/rabc.py#L227)返回的 `mean_weight`、`num_zero_weight`、`num_full_weight` 在归一化前计算。[训练记录](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L893)另从 `get_stats()` 取 `sample_weighting/delta_mean`、`delta_std`、`dataset_mean_weight` 等。留出集[直接调用普通前向](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L904)，因此 `eval_loss` 与训练加权目标使用不同归约。
+π₀ 在 `uniform` 加权下先按各样本的有效时间步和动作维度求均值，关闭加权时则通过 `policy(batch)` 按全批有效元素求均值（[modeling_pi0.py#L1165](../../../lerobot/src/lerobot/policies/pi0/modeling_pi0.py#L1165)）。各样本有效长度不等时，归约分母的差异使全 1 权重也可能改变损失，详见 [[algorithms/foundations/objectives|训练目标与损失归约]]。
 
-## 何时权重会排斥有用动作
+> [!WARNING] ACT 的逐样本损失接口
+> 加权器可以从 ACT 的配置中读取 `chunk_size`，但 LeRobot 0.7.2 的 `ACTPolicy.forward` 只接收 `batch`，并已将 $L_1$ 重建项和 KL 项归约为标量。直接传入 `reduction="none"` 会因接口不接受该参数而失败（[modeling_act.py#L140](../../../lerobot/src/lerobot/policies/act/modeling_act.py#L140)）。
 
-把物体移开以便重新抓取，短窗口内进度可能下降，长窗口却能看到恢复。反过来，窗口过长时，停顿与随后的成功会共享满权。选择 $H$ 时应同时核对策略预测范围、帧率、奖励模型实际时间分辨率。对负增量样本，建议抽看回退、避障、重抓各占多少，再决定是否保留这条规则。由于输入是固定演示与离线分数，推理阶段直接运行学到的策略，不需要为每个候选动作查询奖励。
+## 6. 权重诊断与时间窗口选择
 
-跨版本复现实验时，[旧配置迁移](../../../lerobot/src/lerobot/configs/train.py#L95)会去掉 `progress_path`、`head_mode` 等旧字段。[历史进度文件转换示例](../../../lerobot/examples/dataset/convert_rabc_progress_to_scores.py#L122)按回合和帧排序、核对全局索引，补齐信号描述后写出命名分数。分数的发布、合并与追加回合语义见 [[architecture/rewards|奖励模型与评分表]]，采样分布本身见 [[algorithms/training/sampling|数据采样]]。
+解释训练日志时，应区分当前批次的原始权重与整个数据集视图的统计量。例如，四帧示例中第 0 帧的训练权重约为 2，但它在 `num_full_weight` 中仍计作一个原始权重为 1 的样本。默认缺失权重也为 1，因此该计数还可能包含缺少有效增量的样本。
+
+| 统计范围 | 接口与指标 | 含义 |
+|---|---|---|
+| 当前批次 | `compute_batch_weights` 返回 `mean_weight`、`num_zero_weight`、`num_full_weight` | 全局缩放前的权重均值、零权重数和权重为 1 的样本数（[rabc.py#L227](../../../lerobot/src/lerobot/rewards/sarm/rabc.py#L227)） |
+| 数据集视图 | `get_stats()` 返回 `delta_mean`、`delta_std`、`dataset_mean_weight` | 分别对应 $\mu$、$\sigma$ 与 $\bar w$；训练器记录时添加 `sample_weighting/` 前缀，如 `sample_weighting/delta_mean`（[lerobot_train.py#L893](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L893)） |
+| 留出集 | `eval_loss` | 直接调用普通前向 `policy(eval_batch)`，按批次汇总，归约方式与加权训练目标不同（[lerobot_train.py#L904](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L904)） |
+
+进度增量的时间跨度由预测长度 `chunk_size` 和数据帧率共同决定。以每秒 25 帧、$H=50$ 为例，一个完整窗口反映约 2 秒内的净变化。部署参数 `n_action_steps` 只决定每次预测后执行多少步。更换数据帧率时，即使沿用相同的 $H$，窗口覆盖的实际时长也会改变。
+
+为重新抓取而暂时移开物体时，短窗口可能只覆盖进度下降的阶段，使纠正动作的权重为零；延长窗口则可能观察到后续恢复。窗口过长时，停顿与随后的成功动作又可能共享权重 1。选择 $H$ 时，应结合策略预测范围、帧率和奖励模型的实际时间分辨率，抽查负增量样本中回退、避障和重新抓取各占多少，再决定是否将负增量样本的权重置零。
+
+RA-BC 在示范样本入批后调整损失，权重为零的样本也会占用一个批次名额。各样本被抽中的频率仍由采样过程决定（详见 [[algorithms/training/sampling|数据采样]]）。由于训练权重来自固定示范的离线评分，部署时可直接根据观测运行训练好的策略，无需为各个候选动作查询奖励模型。
+
+> [!NOTE] 旧版进度文件的迁移
+> 迁移旧训练配置时会移除 `progress_path`、`head_mode` 等字段。历史进度文件需按回合和帧排序，核对全局索引并补齐信号描述，再写入命名评分表（[train.py#L95](../../../lerobot/src/lerobot/configs/train.py#L95)，[convert_rabc_progress_to_scores.py#L122](../../../lerobot/examples/dataset/convert_rabc_progress_to_scores.py#L122)）。评分表的发布、合并及追加回合时的处理规则见 [[architecture/rewards|奖励模型与评分表]]。

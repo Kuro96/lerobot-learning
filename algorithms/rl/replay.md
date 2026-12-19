@@ -1,59 +1,85 @@
-# 经验回放：一次采样怎样改变学习目标
+# 经验回放：双池采样与 Bellman 目标
+
 [[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/rl/index|强化学习卷]] · [[algorithms/rl/hil|下一章：HIL-SERL]]
 
-同一条人工纠正可能在两个回放池里出现两次，甚至带着两个不同的下一状态。第一个差异来自训练集的构成，决定它被抽中的频率；第二个差异来自内存布局，直接改变 Bellman 目标。分析回放质量时，应该分别追踪**抽到了哪条记录**和**为它配上了哪个后继**。
+经验回放通过反复采样已有的状态转移，使一次环境交互可以用于多次策略和价值函数更新。使用示范数据时，[[algorithms/rl/hil|HIL-SERL]] 将人工干预同时写入在线池和离线池，同一次纠正因而有两个采样来源，两池按相邻槽位还原的后继状态也可能不同。LeRobot 0.7.2 的训练端通过 `ReplayBuffer` 存储转移，再由 `OnlineOfflineMixer` 混合两池的样本，供 `SACAlgorithm.update` 更新模型。
 
-[Fedus 等，ICML 2020](https://proceedings.mlr.press/v119/fedus20a.html) 分开讨论回放容量与更新次数相对于采集量的比率。LeRobot 还多出一个维度：[[algorithms/rl/hil|HIL-SERL]] 将部分在线经验写进示范池。本文沿 `process_transitions → ReplayBuffer.add → OnlineOfflineMixer.get_iterator → SACAlgorithm.update` 推导实际分布。
+## 1. 状态转移与环形存储
 
-## 一条记录如何占用一个槽位
+采集端用 `Transition` 表示一条状态转移 $s,a,r,s',d,u$。前四项依次为当前状态、动作、即时奖励和后继状态；$d$（`done`）表示任务是否终止，$u$（`truncated`）表示回合是否因时限等外部条件而截断。可选字段 `complementary_info` 则记录人工干预等附加信息（[transition.py#L22](../../../lerobot/src/lerobot/utils/transition.py#L22)）。
 
-采集端发送的 [Transition](../../../lerobot/src/lerobot/utils/transition.py#L22) 包含 $s,a,r,s',d,u$，其中 $d$ 是 `done`，$u$ 是 `truncated`，还可带 `complementary_info`。训练端[接收逻辑](../../../lerobot/src/lerobot/rl/learner.py#L969) 会跳过观测、下一观测或动作含 NaN 的记录。其余记录逐条写入在线池；若已有数据集且该步 `is_intervention` 为真，再将同一条记录写入离线池。因此这里的“离线池”随训练改变，满了以后新干预会逐步覆盖原始示范。
+训练端在 `process_transitions` 中剔除当前观测、后继观测或动作含 NaN 的转移，再将其余转移逐条写入在线池。若已配置示范数据集，且该步的 `is_intervention` 为真，训练端还会将同一条转移写入离线池。因此，离线池最初由示范组成，随后逐渐纳入在线纠正；容量用尽后，新干预会依次覆盖最早写入的示范（[learner.py#L969](../../../lerobot/src/lerobot/rl/learner.py#L969)）。
 
-容量记为 $C$，有效数量记为 $n$，`position` 是下一次要写入的位置 $p$。首条记录触发[整池预分配](../../../lerobot/src/lerobot/rl/buffer.py#L134)：状态各键、动作与张量型附加信息先做 `squeeze(0)`，再加容量轴。例如 `[1,6]` 变 `[C,6]`，`[1,3,128,128]` 变 `[C,3,128,128]`，奖励和两种结束标记各为 `[C]`。后续 [add](../../../lerobot/src/lerobot/rl/buffer.py#L203) 在锁内写槽位，然后执行
+| 环节 | 参数 | LeRobot 0.7.2 默认值与训练端设置 |
+|---|---|---|
+| 回放容量 | `online_buffer_capacity`、`offline_buffer_capacity` | 在线池与离线池各 100000 条 |
+| 后继存储 | `optimize_memory` | `ReplayBuffer` 默认 `False`，训练端创建两池时均显式设为 `True`（[learner.py#L808](../../../lerobot/src/lerobot/rl/learner.py#L808)，[learner.py#L865](../../../lerobot/src/lerobot/rl/learner.py#L865)） |
+| 启动更新 | `online_step_before_learning` | 在线池达到 100 条记录（[configuration_gaussian_actor.py#L161](../../../lerobot/src/lerobot/policies/gaussian_actor/configuration_gaussian_actor.py#L161)） |
+| 图像增强 | `use_drq` | `True`，随机平移默认在四周各填充 4 像素 |
+| 批次预取 | `async_prefetch`、`queue_size` | 策略配置关闭预取，训练端实际沿用算法基类的默认值：开启预取，每池队列长度为 2 |
+
+设回放池容量为 $C$，已存记录数为 $n$，写指针 `position` 指向下一个待写槽位 $p$。各字段按列存储，同一条转移的各个分量共用一个槽位编号。每次写入时，`ReplayBuffer.add` 在同一把锁内更新该槽位的各列，随后移动写指针并更新记录数（[buffer.py#L203](../../../lerobot/src/lerobot/rl/buffer.py#L203)）：
 
 $$
 p\leftarrow(p+1)\bmod C,\qquad n\leftarrow\min(n+1,C).
 $$
 
-`storage_device` 指整池存放位置，`device` 指抽出批次后张量去向。[状态存储](../../../lerobot/src/lerobot/rl/buffer.py#L145) 用默认浮点类型分配。若为 float32，单路 RGB、$128\times128$、$C=100000$，仅当前图像就需 $100000\times3\times128^2\times4$ 字节，约 18.31 GiB。两路相机、两个同样容量的池约 73.24 GiB；若还各存一份完整后继图像，图像部分再翻倍。这是即使只收了少量记录，第一次入池也可能突然占满内存的原因。
+首次写入时，回放池根据首条转移的字段和形状一次性分配全部 $C$ 个槽位。状态字典中的各个张量、动作及张量型附加信息先经 `squeeze(0)` 去掉大小为 1 的首维，再在最前面加上容量轴。整池张量存放在 `storage_device` 上，采样所得的批次才移至 `device`（[buffer.py#L134](../../../lerobot/src/lerobot/rl/buffer.py#L134)）。
 
-首条记录也确定后续列名。在线写入遍历首次分配的状态键；`state_keys` 在[从数据集转换](../../../lerobot/src/lerobot/rl/buffer.py#L661) 时负责选列。首条记录没有附加字段时，后面新增字段不会自动分配。已建列却有某行缺值时，[写入分支](../../../lerobot/src/lerobot/rl/buffer.py#L221) 跳过该列，该位置可能保留未初始化值或被覆盖前的旧值。
+| 字段 | 单条输入示例 | 整池形状 |
+|---|---|---|
+| 状态向量或动作向量 | `[1,6]` | `[C,6]` |
+| 单路 RGB 图像 | `[1,3,128,128]` | `[C,3,128,128]` |
+| 奖励、`done`、`truncated` | 各为一个标量 | 各为 `[C]` |
+| `complementary_info` 中的单个字段 | 标量或 `[1,…]` 张量 | `[C]` 或 `[C,…]` |
 
-## 省下一份后继状态，代价是什么
+**存储量示例**：状态张量采用默认浮点类型。若为 float32，单路 $128\times128$ 的 RGB 图像在 $C=100000$ 时需 $100000\times3\times128^2\times4$ 字节，约 18.31 GiB。两路相机、两个等容量的池仅存当前图像就需约 73.24 GiB，另存完整后继图像还会使这一用量翻倍。由于按容量预分配，首次写入就可能耗尽内存（[buffer.py#L145](../../../lerobot/src/lerobot/rl/buffer.py#L145)）。
 
-`ReplayBuffer` 构造参数 `optimize_memory` 默认是 `False`，但 learner 创建[在线池](../../../lerobot/src/lerobot/rl/learner.py#L808) 和[离线池](../../../lerobot/src/lerobot/rl/learner.py#L865) 时都显式设成 `True`。普通模式保存传入的 `next_state`，优化模式把 `next_states` [指向 states](../../../lerobot/src/lerobot/rl/buffer.py#L153)，写入时跳过后继。抽到位置 $i$ 后，[采样函数](../../../lerobot/src/lerobot/rl/buffer.py#L239) 按下式还原：
+> [!WARNING] 首条转移决定可写入的字段
+> 从数据集导入时，`state_keys` 指定要读取的状态列；在线写入则遍历首次分配的状态键。若首条转移缺少某个附加字段，后续写入不会为它新建列。若该列已存在而本条转移缺值，写入时会跳过该列，采样时可能读到未初始化的值或覆盖前的旧值（[buffer.py#L661](../../../lerobot/src/lerobot/rl/buffer.py#L661)，[buffer.py#L221](../../../lerobot/src/lerobot/rl/buffer.py#L221)）。
+
+## 2. 后继状态与 Bellman 目标
+
+### 2.1 相邻槽位与时间连续性
+
+在一段连续轨迹中，执行当前动作后得到的观测也是下一步的输入。利用这一关系，回放池可以只保存每一步的当前状态，省去整列后继状态。启用内存优化后，`next_states` 与 `states` 共用存储，写入时略过传入的 `next_state`。采样时，槽位 $i$ 的后继由下一个物理槽位给出（[buffer.py#L153](../../../lerobot/src/lerobot/rl/buffer.py#L153)，[buffer.py#L239](../../../lerobot/src/lerobot/rl/buffer.py#L239)）：
 
 $$
 \hat s'_i = \text{states}[(i+1)\bmod C].
 $$
 
-要使它正确，凡需要自举的记录，其**下一物理槽位必须恰好记录真实后继观测**。这里“自举”指用下一状态的估值构造当前学习目标。`episode_ends` 在[构造时](../../../lerobot/src/lerobot/rl/buffer.py#L121) 分配，当前索引逻辑没有用它筛选后继。
+SAC 用后继状态的价值估计构造当前动作的学习目标，这一过程称为自举。采用上述存储方式时，对每条需要自举的转移，**下一物理槽位中的观测必须等于执行该动作后得到的真实观测**。若两次写入之间跳过了环境步，即使写入顺序与采集顺序一致，相邻的记录也可能相隔多个时间步。
 
-### 三种会破坏相邻性的写入
+> [!NOTE] 回合边界与后继索引
+> 当 `optimize_memory=False` 时，每条转移单独保存传入的后继，采样时直接读取同一槽位的 `next_state`。开启优化后，虽然回放池在构造时分配了 `episode_ends`，采样时却未用它筛选后继，索引仍可跨越回合边界（[buffer.py#L121](../../../lerobot/src/lerobot/rl/buffer.py#L121)）。
 
-| 写入过程 | 实际取到的后继 | 对目标的影响 |
+| 写入情形 | 按相邻槽位取得的后继 | 对一步目标的影响 |
 |---|---|---|
-| 一回合最后一条后面紧接下回合首条 | 下回合的初始观测 | `done=1` 时折扣项被置零；若仅 `truncated=1`，仍会把新回合的价值计入上一回合 |
-| 只把第 2、7 步的人工纠正追加到离线池 | 第 2 步的后继变成第 7 步的当前状态 | 跨过四个自主动作，却只乘一次折扣、只算第 2 步的奖励。在线池若完整连续，第 2 步仍接第 3 步 |
-| 池已写满，最新写入还没有后续记录 | 最新槽的后继指向最旧槽 | 满池分支允许抽到最新槽；每次均匀抽取抽到该槽的概率为 $1/C$。若最新步仍在回合内，就可能使用过期观测 |
+| 一个回合结束后紧接下一回合 | 下一回合的初始观测 | `done=1` 时折扣项为零；若仅 `truncated=1`，则上一回合的目标会计入下一回合的价值 |
+| 离线池只追加第 2、7 步的人工纠正 | 第 2 步接第 7 步的当前状态；连续写入的在线池中第 2 步接第 3 步 | 离线池跳过了四个自主动作，却只计入第 2 步的奖励并折扣一次 |
+| 池已满，最新一步尚无后续记录 | 最新槽位接最旧槽位 | 每次均匀抽样以 $1/C$ 的概率抽到最新槽位，若该步仍在回合内，就会用过期观测自举 |
+| 池尚未满，途中剔除一条含 NaN 的转移 | 被剔除记录的前一步接下一条保留记录 | 即使仍在同一回合内，也会跳过一个环境步 |
 
-例如 $C=4$，按时间顺序写入 $s_0,\dots,s_5$，物理槽 `0,1,2,3` 中依次是 $s_4,s_5,s_2,s_3$，此时 $p=2$。从槽 3 取后继会环绕到槽 0，$s_3\to s_4$ 正确；从槽 1 取后继则是 $s_5\to s_2$。问题集中在最新与最旧的接缝，单看数组末尾无法找到它。即使池未写满，中途丢弃一条含 NaN 的记录也会打断物理相邻性。
+**环形存储示例**：取 $C=4$，依次写入 $s_0,\dots,s_5$，物理槽位 `0,1,2,3` 中依次为 $s_4,s_5,s_2,s_3$，此时 $p=2$。从槽位 3 环绕至槽位 0 得到正确的 $s_3\to s_4$；从槽位 1 移至槽位 2 却得到 $s_5\to s_2$。因此，检查时间连续性时应从写指针定位最旧记录，再检查它与最新记录之间的边界。
 
-### 把误差代回 SAC
+### 2.2 后继错配引起的目标偏差
 
-用 $V_{\rm soft}$ 表示对下一动作取目标 Q 的最小值后再减去 $\alpha\log\pi$ 得到的估值。固定价值估计器，比较错误后继和真实后继时，
+启用熵项时，连续动作分支在后继状态下按策略 $\pi$ 采样动作，取各目标 Q 值的最小值，再减去以温度系数 $\alpha$ 加权的对数概率 $\alpha\log\pi$，记所得估值为 $V_{\rm soft}$。给定折扣因子 $\gamma$，一步 Bellman 目标为 $y=r+\gamma(1-d)V_{\rm soft}(s')$。固定价值估计器，将真实后继 $s'$ 换成回放提供的 $\hat s'$，两式相减后即时奖励抵消，得到目标偏差：
 
 $$
 \Delta y=\gamma(1-d)\left[V_{\rm soft}(\hat s')-V_{\rm soft}(s')\right].
 $$
 
-取 $\gamma=0.99,d=0$，从 $s_2$ 做纠正后的真实下一状态价值为 0.2，而下一次干预状态价值为 0.9，仅后继错配就把该样本的目标抬高 $0.693$。换成较差的干预状态，误差方向会相反。[连续 Q](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L307) 和 [离散 Q](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L379) 都只用 `done` 屏蔽后继。`truncated` 虽在 [BatchTransition](../../../lerobot/src/lerobot/rl/buffer.py#L32) 中，到了[前向字典](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L450) 已被省略。
+沿用第 2、7 步发生干预的例子，取 $\gamma=0.99,d=0$。若在 $s_2$ 执行纠正动作后，真实后继的价值为 0.2，而第 7 步开始时的状态价值为 0.9，离线池提供的目标就比在线池高 $0.99\times(0.9-0.2)=0.693$。若下一次干预时的状态价值更低，偏差的方向也随之反转。
 
-若存储的是零散纠正，保留每条记录随附的真实后继最直接；若存储的是连续轨迹，可以为不连续处另存后继，或显式维护有效后继索引。这些是针对相邻性问题的设计选项。把所有断点都改为 `done=1` 会截掉本应存在的后续价值，改变任务定义。
+> [!WARNING] 截断与终止对自举的影响
+> 采样批次 `BatchTransition` 同时包含 `done` 和 `truncated`，但 SAC 构造前向输入时省略了 `truncated`。连续与离散 Q 分支都只用 `done` 屏蔽后继价值。若将所有存储断点一律改为 `done=1`，就会截去本应计入的未来收益，改变任务定义（[buffer.py#L32](../../../lerobot/src/lerobot/rl/buffer.py#L32)，[sac_algorithm.py#L450](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L450)，[sac_algorithm.py#L307](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L307)，[sac_algorithm.py#L379](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L379)）。
 
-## 均匀抽样也会产生很不均匀的经验权重
+## 3. 采样分布与经验权重
 
-先看单池。对请求量 $b$，代码令实际批量 $m=\min(b,n)$，然后用 `randint` **有放回**地抽取。令 $N$ 表示能被抽到的槽位数：
+### 3.1 单池有放回采样
+
+单个回放池收到大小为 $b$ 的采样请求后，先按已存记录数确定实际批大小 $m=\min(b,n)$，再用 `randint` 从可选槽位中均匀、有放回地抽取 $m$ 次。启用内存优化且池尚未填满时，最新一条记录仍在等待后继，采样范围将它排除。因此，对已初始化的池，可选槽位数 $N$ 为：
 
 $$
 N=\begin{cases}
@@ -62,26 +88,36 @@ n & \text{其他情况}.
 \end{cases}
 $$
 
-未满时排除最新一条，为它等待后继。因此 $n=1<C$ 且请求正批量时，随机区间为 $[0,0)$，无法抽样。$n=2<C$、请求 64 条时，返回两行，两个索引必定都是 0。一般地，在 $N>0$ 的固定池中，一条记录至少出现一次的概率为 $1-(1-1/N)^m$，期望不同记录数为
+在 $N>0$ 且采样期间内容固定的池中，一条可选记录连续 $m$ 次都未被抽中的概率为 $(1-1/N)^m$，因而它在批内至少出现一次的概率为 $1-(1-1/N)^m$。对全部 $N$ 条可选记录分别计算这一概率并求和，即可得到批内不同记录数的期望：
 
 $$
 N\left[1-(1-1/N)^m\right].
 $$
 
-例如有 100 个可选槽，抽 100 次，期望只见约 63.4 条不同记录。若池里存了 1000 条示范、容量大于 1000 且暂时没有新增干预，最后一条将持续不可采样；当成功奖励只出现在末行时，这会影响正例数量。
+例如，从 100 个可选槽位中抽取 100 次，批内平均只有约 63.4 条不同记录，其余行来自重复抽样。批大小 $m$ 决定单池一次返回多少行数据，可选槽位数 $N$ 则限制了这些行能覆盖多少条经验。由于计算 $m$ 时采用已存记录数 $n$，排除最新槽位后，返回行数甚至可能超过可选槽位数。
 
-### 两个池怎样改写这个分布
+> [!WARNING] 启用内存优化后，未满池的最新记录暂不可抽
+> - 当 $n=1<C$ 且请求行数为正时，随机索引区间为 $[0,0)$，无法采样。
+> - 当 $n=2<C$ 且请求 64 条时，实际返回两行，但两个索引必定都是 0。
+> - 若离线池容量大于 1000，已存入 1000 条示范且暂时没有新增干预，最后一条将持续被排除。若成功奖励仅出现在末行，采样批次就会缺少这一正例。
 
-设请求总批量 $B$，`online_ratio` 为 $q$。[`OnlineOfflineMixer.get_iterator`](../../../lerobot/src/lerobot/rl/data_sources/data_mixer.py#L69) 先分配请求量，再各自采样，最后拼接：
+### 3.2 双池请求量与实际在线比例
+
+设请求的总批大小为 $B$，配置项 `online_ratio` 为 $q$。混合器 `OnlineOfflineMixer.get_iterator` 先按比例分配请求量，再由在线池和离线池分别采样，最后沿批次轴拼接。以下用下标 $i$ 区分在线池与离线池，两池各自按已存记录数限制返回行数（[data_mixer.py#L69](../../../lerobot/src/lerobot/rl/data_sources/data_mixer.py#L69)）：
 
 $$
 b_{\rm on}=\max(1,\lfloor Bq\rfloor),\quad b_{\rm off}=B-b_{\rm on},\quad
 m_i=\min(b_i,n_i).
 $$
 
-例如 $B=128,q=0.5$，在线池仅有 20 条而离线池充足时，返回 $20+64=84$ 行，实际在线比例为 $20/84\approx23.8\%$。这是混合器算例；默认训练端要[在线池达到 100 条](../../../lerobot/src/lerobot/policies/gaussian_actor/configuration_gaussian_actor.py#L161) 才开始更新。若 $q=0$，在线仍请求 1 行。无离线池时，[直接调用 sample](../../../lerobot/src/lerobot/rl/data_sources/data_mixer.py#L58) 请求整个 $B$，而迭代器先算 $b_{\rm on}$ 再返回在线迭代器，因此 $B=128,q=0.5$ 只请求 64 行。纯在线配置在两个 CLI 上还有[[architecture/reinforcement|父类校验限制]]。
+取 $B=128,q=0.5$，两池各收到 64 行的请求。若在线池只有 20 条记录，离线池有充足的示范，混合器将返回 $20+64=84$ 行，实际在线比例为 $20/84\approx23.8\%$。离线池仍按原配额供样，在线池缺少的 44 行不会由离线池补足。此例单独考察混合器的行为，此时在线池尚未达到默认的 100 条更新门槛。
 
-在一次更新里，假设两池大小固定、每条经验在每池至多出现一次。用 $I_{i,x}$ 表示经验 $x$ 在池 $i$ 内可抽。它在拼接批次中的期望出现次数为
+> [!NOTE] 在线请求量的下限与纯在线采样
+> 即使 $q=0$，混合器仍向在线池请求 1 行。无离线池时，直接调用 `sample` 会请求完整的 $B$ 行，而 `get_iterator` 先算出 $b_{\rm on}$，再返回在线迭代器。因此，当 $B=128,q=0.5$ 时，两种入口分别请求 128 行和 64 行。两个命令行入口的纯在线配置还受[[architecture/reinforcement|父类校验限制]]（[data_mixer.py#L58](../../../lerobot/src/lerobot/rl/data_sources/data_mixer.py#L58)）。
+
+### 3.3 人工干预的期望采样次数
+
+设采样期间两池大小固定，每池均有可选记录，且每条经验在每个池中至多存储一次。用 $I_{i,x}$ 表示经验 $x$ 在池 $i$ 中是否可抽，可抽时取 1，否则取 0。每次抽到池内某条可选记录的概率为 $1/N_i$，抽取 $m_i$ 次后，该记录平均出现 $m_i/N_i$ 次。记 $x$ 在拼接批次中的出现次数为 $c_x$，其期望等于两池贡献之和：
 
 $$
 \mathbb E[c_x]=
@@ -89,22 +125,69 @@ I_{{\rm on},x}\frac{m_{\rm on}}{N_{\rm on}}+
 I_{{\rm off},x}\frac{m_{\rm off}}{N_{\rm off}} .
 $$
 
-若两池各抽 64 条，可选槽各为 1000 和 100，则普通在线步期望出现 0.064 次，纯示范步为 0.64 次，两池都有的纠正步为 0.704 次。**同一纠正步的期望出现次数是普通在线步的 11 倍。** 这个比例会随池大小、覆盖和最后一个槽是否可抽而变。若两池为该步配了不同后继，训练还会按两个来源的频率拟合两个不同目标。[[algorithms/rl/sac|SAC 的批均值损失]] 没有按这些抽样概率做反向加权。
+| 经验来源 | 在线池贡献（1000 个可选槽位，抽 64 次） | 离线池贡献（100 个可选槽位，抽 64 次） | 每批期望出现次数 |
+|---|---:|---:|---:|
+| 普通在线步 | $64/1000$ | 0 | 0.064 |
+| 仅存于离线池的示范步 | 0 | $64/100$ | 0.64 |
+| 两池均可抽到的纠正步 | $64/1000$ | $64/100$ | 0.704 |
 
-附加字段也可能改变损失。[拼接函数](../../../lerobot/src/lerobot/rl/buffer.py#L778) 沿批次轴合并主字段，修改左侧批次；[附加字典](../../../lerobot/src/lerobot/rl/buffer.py#L813) 只有两侧都提供的键才会拼接。若在线 64 行有 `discrete_penalty` 而离线 64 行缺失，奖励长 128，惩罚仍长 64。传给离散 Q 的 `rewards + discrete_penalties` 会遇到形状冲突；若仅剩一行，还可能广播到全批。只有保留附加信息的更新会走这条路径。
+在这组参数下，**一次人工纠正的期望出现次数是普通在线步的 11 倍**。这一倍数随两池大小、旧记录的覆盖情况及最新槽位是否可抽而变化。[[algorithms/rl/sac|SAC 的批均值损失]] 对各行等权求平均，未按采样概率的倒数加权。因此，若两池为同一次纠正提供不同的后继，价值函数就会按各自的采样频率拟合两个不同的目标。
 
-## 图像增强、预取和实际更新密度
+> [!WARNING] 附加字段与奖励的批大小可能不同
+> 拼接时，主字段沿批次轴合并并写回左侧批次，附加字典中只有两侧共有的键才会拼接。若在线 64 行有 `discrete_penalty`，离线 64 行缺失该字段，奖励有 128 行而惩罚仍只有 64 行。保留附加信息的离散 Q 更新在计算 `rewards + discrete_penalties` 时会发生形状冲突；若惩罚仅有一行，还可能广播到全批（[buffer.py#L778](../../../lerobot/src/lerobot/rl/buffer.py#L778)，[buffer.py#L813](../../../lerobot/src/lerobot/rl/buffer.py#L813)）。
 
-`sample` 在同一把锁中抽索引、读取状态与动作、搬到训练设备，离开锁后再增强图像。`use_drq=True` 时，所有图像键的当前与后继批次沿第 0 轴拼接，$K$ 个视角形成 `[2Km,C_img,H,W]`。默认[随机平移](../../../lerobot/src/lerobot/rl/buffer.py#L42) 复制边缘填充 4 像素，每幅独立从 0 至 8 抽取纵、横裁剪起点，再[按原顺序拆回](../../../lerobot/src/lerobot/rl/buffer.py#L272)。一次调用可以同时处理全部图像，但同一对前后帧或不同相机不保证得到相同偏移。这是 [DrQ 的图像增强思路](https://arxiv.org/abs/2004.13649) 在采样层的用法。
+## 4. 图像增强、异步预取与更新频率
 
-[`RLTrainer`](../../../lerobot/src/lerobot/rl/trainer.py#L50) 调用 `algorithm.configure_data_iterator` 时只传混合器和批量。[基类默认值](../../../lerobot/src/lerobot/rl/algorithms/base.py#L62) 是异步预取、每池队列长度 2；策略配置里写着 `async_prefetch=False`，这条调用链没有把它传下去。每个池的[后台线程](../../../lerobot/src/lerobot/rl/buffer.py#L348) 先采样，再把整批放入队列。因此新回合已写入时，下一次更新仍可能拿到较早抽好的批次。生产者遇采样异常会设置本地停止事件，消费者若已经阻塞在无超时的 `get` 上，可能一直等不到结果。遇到训练停滞，先核对各池可选槽数和图像形状。
+### 4.1 批次构造与随机平移
 
-在一个观察窗口内，设新接收且保留的在线记录有 $M>0$ 条，执行了 $L$ 次 `update`，每次按 `utd_ratio` 取 $U$ 批。连续 critic 的更新次数与新经验数之比为 $UL/M$；若在线子批固定为 $m_{\rm on}$，在线采样行数与新经验数之比为 $ULm_{\rm on}/M$。例如 100 条新记录、50 次调用、$U=4$，每条新经验对应 2 次 critic 更新；每批抽 64 条在线数据时，按行计是 128。训练器[跨过门槛后持续更新](../../../lerobot/src/lerobot/rl/learner.py#L408)，这个比率无法仅从 `utd_ratio` 读出。
+单池采样时，`sample` 在同一把锁内抽取索引、读取状态和动作等字段，并将批次移至训练设备。释放锁后，采样器按 [DrQ](https://arxiv.org/abs/2004.13649) 的方法增强图像。设有 $K$ 路相机，每路图像的通道数、高度和宽度分别为 $C_{\rm img},H,W$，默认启用 `use_drq=True` 时，当前帧和后继帧经历以下变换（[buffer.py#L42](../../../lerobot/src/lerobot/rl/buffer.py#L42)，[buffer.py#L272](../../../lerobot/src/lerobot/rl/buffer.py#L272)）：
 
-## 回放导出再导入，哪些信息还能恢复
+| 步骤 | 图像张量形状 | 操作 |
+|---|---|---|
+| 读取 | 每路各有两组 `[m,C_img,H,W]` | 分别取出当前状态与后继状态的图像 |
+| 拼接 | `[2Km,C_img,H,W]` | 按相机顺序将各路当前帧、后继帧沿第 0 轴拼接 |
+| 填充 | `[2Km,C_img,H+8,W+8]` | 在四周各复制 4 像素的边缘 |
+| 随机裁剪 | `[2Km,C_img,H,W]` | 每幅图独立从 0 至 8 中抽取纵、横起点，裁回原尺寸 |
+| 拆分 | 每路各有两组 `[m,C_img,H,W]` | 按原顺序拆回各图像字段；同一对前后帧及不同视角的偏移量可能不同 |
 
-[导出](../../../lerobot/src/lerobot/rl/buffer.py#L566) 按 $(p-n+i)\bmod C$ 从最早记录开始写。遇到 `done` 或 `truncated` 就结束当前 episode，尾部残帧也会另存。落盘字段有状态、动作、`next.reward`、`next.done` 和附加字段；`next.done` 只写原 `done`，后继观测和单独的 `truncated` 没有对应列。
+### 4.2 异步预取与批次时序
 
-[导入](../../../lerobot/src/lerobot/rl/buffer.py#L643) 优先读 `next.done`，缺失时才按末行或 episode 切换推断结束。非终止且仍在同一 episode 时才取下一行，否则临时令后继等于当前状态。[真正入池](../../../lerobot/src/lerobot/rl/buffer.py#L493) 时又固定 `truncated=False`，优化模式还会丢弃临时构造的后继。相比之下，直接用[示范录制器](../../../lerobot/src/lerobot/rl/gym_manipulator.py#L728) 生成的数据把 `terminated or truncated` 一起写进 `next.done`。同一个超时事件经这两条路径导入，可能有不同的自举掩码。
+异步预取将采样时刻与参数更新时刻分开。每个池的后台线程先完成采样和图像增强，再把整批数据放入各自的队列。混合器每次从两个队列中各取一批并拼接，因此，即使训练端刚写入了新回合，下一次更新仍可能使用写入之前抽好的记录（[buffer.py#L348](../../../lerobot/src/lerobot/rl/buffer.py#L348)）。
 
-复查异常样本时，可以按“原 episode 与帧号 → 入池来源 → 物理槽与写指针 → 采样后继 → `done` → 目标值”逐项对齐。已有的[字段对齐示例](../../../lerobot/tests/utils/test_replay_buffer.py#L476) 使用显式后继存储，而[节省内存的示例](../../../lerobot/tests/utils/test_replay_buffer.py#L531) 比较存储大小。判断稀疏干预是否适合优化存储时，最关键的仍是两次干预之间是否隔着未写入该池的动作。
+> [!NOTE] 训练端实际采用的预取参数
+> 策略配置中 `async_prefetch=False`，但 `RLTrainer` 调用 `algorithm.configure_data_iterator` 时只传入混合器和批大小。因此，这条调用路径沿用算法基类的默认值，即开启异步预取，每个池的队列最多容纳 2 批（[trainer.py#L50](../../../lerobot/src/lerobot/rl/trainer.py#L50)，[base.py#L62](../../../lerobot/src/lerobot/rl/algorithms/base.py#L62)）。
+
+> [!WARNING] 采样异常可能导致训练停滞
+> 若后台线程在采样时发生异常，生产者会设置本地停止事件并退出。此时若消费者已经阻塞在没有超时限制的 `get` 调用上，就可能一直等待。排查时先核对每个池的可选槽位数，再检查各路图像的通道数与空间尺寸能否沿批次轴拼接。
+
+### 4.3 每条新增经验对应的更新量
+
+回放容量决定池中能保留多少条经验，更新次数与采集量之比则描述经验的复用程度（[Fedus 等，ICML 2020](https://proceedings.mlr.press/v119/fedus20a.html)）。训练端在在线池达到启动门槛后持续更新，两次更新之间收到的新记录数可以不同。因此，`utd_ratio` 只给出一次更新调用消耗的批次数，计算实际复用程度还需统计同期的采集量（[learner.py#L408](../../../lerobot/src/lerobot/rl/learner.py#L408)）。
+
+设观察期内新接收且保留的在线记录有 $M>0$ 条，训练端调用了 $L$ 次 `update`，每次按 `utd_ratio` 取 $U$ 批，每批在线部分固定为 $m_{\rm on}$ 行。以新增 100 条记录、调用 50 次、$U=4$、每批抽取 64 行在线数据为例，按连续动作价值函数（critic）的更新次数和按采样行数计算，可得两种比率：
+
+| 统计量 | 计算式 | 示例结果 |
+|---|---|---|
+| 连续 critic 更新次数与新增在线记录数之比 | $UL/M$ | $4\times50/100=2$ 次更新 |
+| 在线采样行数与新增在线记录数之比 | $ULm_{\rm on}/M$ | $4\times50\times64/100=128$ 行 |
+
+## 5. 数据集转换与回放诊断
+
+### 5.1 回合边界与终止标志
+
+回放池按写入顺序导出数据。以 $i$ 表示从 0 开始的导出序号，对应的物理槽位为 $(p-n+i)\bmod C$，因而首行总是池中最早的记录。遇到 `done` 或 `truncated` 时，导出过程结束当前回合，遍历结束后还会单独保存尾部剩余帧。数据集中的回合边界和用于自举的终止标志由此具有不同的含义（[buffer.py#L566](../../../lerobot/src/lerobot/rl/buffer.py#L566)）。
+
+| 转换阶段 | 字段与后继状态的处理 |
+|---|---|
+| 回放池导出 | 保存状态、动作、`next.reward`、`next.done` 和附加字段。`next.done` 只写入原始 `done`，后继观测和 `truncated` 均无独立列 |
+| 数据集导入 | 优先读取 `next.done`，缺列时才用数据集末行或回合切换推断终止。仅在当前步未终止且下一行仍属同一回合时读取下一行观测，否则暂用当前状态作为后继（[buffer.py#L643](../../../lerobot/src/lerobot/rl/buffer.py#L643)） |
+| 重新写入回放池 | 固定传入 `truncated=False`。若启用内存优化，写入时还会舍弃导入阶段构造的后继，采样时重新按相邻槽位取值（[buffer.py#L493](../../../lerobot/src/lerobot/rl/buffer.py#L493)） |
+
+> [!WARNING] 同一次超时在两种数据来源中的自举掩码
+> 若回合因超时结束而任务尚未终止，回放导出会结束该回合并保留 `next.done=False`，重新导入后 SAC 仍会自举。直接录制示范时，录制器将 `terminated or truncated` 写入 `next.done`，同一次超时因而得到 `True`，导入后后继价值被屏蔽（[gym_manipulator.py#L728](../../../lerobot/src/lerobot/rl/gym_manipulator.py#L728)）。
+
+### 5.2 异常样本定位与存储方式选择
+
+排查异常目标时，可先用原回合编号和帧号定位同一条转移，分别查出它在两池中的物理槽位及采样时的写指针，再将采样后继与原始后继逐项比较，最后核对 `done` 和目标值。现有字段对齐示例采用显式后继存储，内存优化示例则比较两种方式的存储量（[test_replay_buffer.py#L476](../../../lerobot/tests/utils/test_replay_buffer.py#L476)，[test_replay_buffer.py#L531](../../../lerobot/tests/utils/test_replay_buffer.py#L531)）。
+
+选择存储方式时，关键在于一个池内相邻的两条记录是否对应连续的环境步。若离线池只保留零散纠正，两次干预之间的自主动作通常没有写入该池，宜为每条纠正单独保存真实后继。若回放池主要存放连续轨迹，则可复用相邻观测，并在不连续处另存后继，或显式维护指向有效后继的索引。
