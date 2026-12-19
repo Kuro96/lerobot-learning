@@ -1,21 +1,34 @@
-# FLUX.3 Action：为什么下一步要从上一条命令算起
+# FLUX.3 Action：视频与动作的联合流匹配
+
 [[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/world/index|世界模型卷]] · [[algorithms/world/lingbot_va|下一章：LingBot-VA]]
 
-设机器人上一条关节命令是 30°，测量值刚到 28°，策略预测的下一步增量为 2°。应该发 30° 还是 32°？在 FLUX.3 Action 的 `history + delta` 路径中，答案是 **32°**。因为监督信号来自相邻两条命令的差，传感器测量值是另一路条件。即使把历史长度缩成 1，上一条命令也仍然有用。
+FLUX.3 Action（[Black Forest Labs 技术报告](https://bfl.ai/models/flux-3-action)）是一种视频动作模型，以相机图像、实测状态和任务指令为条件，通过流匹配联合生成未来视频的潜变量与动作块。推理时，策略只返回动作，但每一步去噪都保留视频与动作 token 之间的双向注意力。LeRobot 0.7.2 的策略入口为 `Flux3Policy`，默认采用 `history + delta`，由配对处理器将预测的关节增量累加到上一条命令上。
 
-从这里出发，可以把整条策略拆成三个问题：如何让训练过渡与在线命令一致；如何让稀疏相机快照、密集动作和未来视频共用一次注意力；如何防止视频 token 的数量决定动作损失的大小。
+## 1. 输入输出与数据契约
 
-## 数据窗口为什么多读一条命令
+记批大小为 $B$，机器人状态与动作的维度均为 $D$。策略根据最近 $H$ 步观测预测连续 $K$ 步动作，在线执行其中的前 $R$ 步后重新规划，要求 $1\le R\le K$。历史窗口中的图像可以稀疏采样，实测状态则逐步保留。下表对比 `Flux3Config` 的默认值与 SO-101 检查点保存的配置（[flux3.mdx#L75](../../../lerobot/docs/source/flux3.mdx#L75)）。
 
-记当前采集时刻为 0，历史长度为 $H$，预测长度为 $K$，状态与动作维度为 $D$。`Flux3Config` 对[三种时间窗口分别取索引](../../../lerobot/src/lerobot/policies/flux3/configuration_flux3.py#L381)。以[本地文档所列 SO-101 权重](../../../lerobot/docs/source/flux3.mdx#L75)为例，$H=8,K=42,D=6$，视觉快照数为 2，过去命令参与条件。
+| 参数 | 含义 | 类默认值 | SO-101 检查点 |
+|---|---|---:|---:|
+| `n_obs_steps` | 观测历史长度 $H$ | 1 | 8 |
+| `history_snapshots` | 独立编码的视觉快照数 | 1 | 2 |
+| `condition_on_past_actions` | 将历史命令作为模型输入 | `False` | `True` |
+| `chunk_size` | 动作预测长度 $K$ | 32 | 42 |
+| `n_action_steps` | 每次规划后的执行步数 $R$ | 32 | 32 |
+| `fps` | 控制频率 $f$ | 30 Hz | 30 Hz |
+| `delta_absolute_dims` | 在差分模式下保留绝对值的通道 | `[]` | `[-1]`（夹爪） |
 
-| 数据 | 索引，含两端 | 该例的读取量 | 交给模型的部分 |
+### 1.1 观测窗口与命令差分
+
+以当前决策时刻为 0，记 $u_j$ 为时刻 $j$ 下发的绝对命令。首步关节增量描述从上一条命令 $u_{-1}$ 到当前命令 $u_0$ 的变化，第一张未来图像则记录时刻 1 的观测。因此，命令窗口的起点和终点均比图像窗口早一步。以 SO-101 的 $H=8,K=42,D=6$ 为例，训练时各字段的时间索引如下（[configuration_flux3.py#L381](../../../lerobot/src/lerobot/policies/flux3/configuration_flux3.py#L381)）：
+
+| 数据 | 时间索引（含两端） | 读取量 | 条件与监督目标 |
 |---|---|---|---|
-| 图像 | $1-H,\ldots,K$ | 每路 50 张 | 历史 8 张中取首尾，未来 42 张独立编码 |
-| 实测状态 | $1-H,\ldots,0$ | 8 行 | 8 行全部保留 |
-| 绝对命令 $u$ | $-H,\ldots,K-1$ | 50 行 | 前 8 行描述过去，后 42 行产生目标 |
+| 图像 | $1-H,\ldots,K$ | 每路 50 张 | 取历史 8 帧的首尾作为快照，另将未来 42 帧编码为一段视频 |
+| 实测状态 | $1-H,\ldots,0$ | 8 行 | 保留全部 8 行状态作为条件 |
+| 绝对命令 $u$ | $-H,\ldots,K-1$ | 50 行 | 前 8 行用于构造历史条件，后 42 行与各自的前一条命令配对构造目标 |
 
-前 8 条命令为 $u_{-8},\ldots,u_{-1}$，做差只能得到 7 项。[`_past`](../../../lerobot/src/lerobot/policies/flux3/processor_flux3.py#L349)在最前面补一行**归一化空间的零**，使它们与 8 行状态逐行拼接。设最后一个夹爪通道保持绝对值，其余关节用连续差：
+在 `action_representation=delta` 模式下，关节增量由相邻命令的差给出，实测状态单独作为观测条件。对于 SO-101，前五个通道表示关节增量，最后一个通道直接表示夹爪的目标开度。记 $d$ 为通道索引，$y_{j,d}$ 为归一化前的动作分量，则
 
 $$
 y_{j,d}=
@@ -25,104 +38,139 @@ u_{j,d}-u_{j-1,d},&\text{其余通道}.
 \end{cases}
 $$
 
-[动作处理器](../../../lerobot/src/lerobot/policies/flux3/processor_flux3.py#L434)对完整窗口先做变换，再从变换后的第 $H-1$ 行开始截取，恰好留下 $y_0,\ldots,y_{41}$。如果先切出未来段再差分，第一条命令就失去参照。`action_representation=absolute` 时，同一段代码直接取每对命令的后一项。
+完整窗口中的 50 条命令经相邻配对、变换和归一化后得到 49 行。前 7 行对应历史命令，从索引 $H-1$（本例为 7）开始截取，恰好留下 $y_0,\ldots,y_{41}$ 对应的 42 步目标。若先截取未来段再差分，就会丢失计算首步增量所需的 $u_{-1}$。当 `action_representation=absolute` 时，所有通道均取每对命令的后一项（[processor_flux3.py#L434](../../../lerobot/src/lerobot/policies/flux3/processor_flux3.py#L434)）。
 
-状态和动作各有一组分位数。设 $l=q_{01}$、$h=q_{99}$，$s=h-l$，当 $s\le10^{-6}$ 时换成 1。[正向及逆向映射](../../../lerobot/src/lerobot/policies/flux3/processor_flux3.py#L276)分别为
+构造历史条件时，前 8 条命令 $u_{-8},\ldots,u_{-1}$ 只能产生 7 行变换结果。历史预处理器通过 `_past` 在序列开头补一行**归一化空间中的零向量**，使这 8 行能与实测状态逐行拼接。即使 $H=1$ 且关闭历史命令条件，首步增量的计算与还原仍需上一条命令作为参照（[processor_flux3.py#L349](../../../lerobot/src/lerobot/policies/flux3/processor_flux3.py#L349)）。
+
+### 1.2 状态与动作的分位数归一化
+
+实测状态和动作分别按通道统计分位数。对每个通道，取第 1 和第 99 百分位数 $l=q_{01}$、$h=q_{99}$，令 $s=h-l$；当 $s\le10^{-6}$ 时取 $s=1$。默认裁剪阈值 `normalization_clip` 为 6。省略时间与通道下标，归一化动作 $z$ 和预测值 $\hat z$ 对应的物理量 $\hat y$ 分别为（[processor_flux3.py#L276](../../../lerobot/src/lerobot/policies/flux3/processor_flux3.py#L276)）：
 
 $$
 z=\operatorname{clip}\left(2\frac{y-l}{s}-1,-6,6\right),\qquad
 \hat y=l+\frac{s}{2}(\hat z+1).
 $$
 
-裁剪上限 6 是类默认值。若命令差的分位数为 $[-4^\circ,4^\circ]$，$2^\circ$ 对应 $z=0.5$；若误用绝对关节角的 $[-90^\circ,90^\circ]$，同一个模型输出会被还原成 $45^\circ$。这解释了为什么[创建历史处理器](../../../lerobot/src/lerobot/policies/flux3/processor_flux3.py#L105)要求保存的动作、状态分位数或显式 `normalization_stats`，且通用归一化映射须为 `IDENTITY`。进一步可对照 [[algorithms/training/normalization|分位数归一化]]。
+> [!WARNING] 命令增量与绝对关节角的统计量
+> 命令差的分位数为 $[-4^\circ,4^\circ]$ 时，增量 $2^\circ$ 对应 $z=0.5$。若误用绝对关节角的分位数 $[-90^\circ,90^\circ]$，同一输出会还原为 $45^\circ$。动作与状态分位数须从已保存的处理器加载或用 `normalization_stats` 显式指定，通用归一化映射须设为 `IDENTITY`（[processor_flux3.py#L105](../../../lerobot/src/lerobot/policies/flux3/processor_flux3.py#L105)，另见 [[algorithms/training/normalization|分位数归一化]]）。
 
-## 队列里有动作时仍要运行处理器
+## 2. 模型结构与信息流
 
-`select_action` 只保存待执行的归一化动作；[历史预处理器](../../../lerobot/src/lerobot/policies/flux3/processor_flux3.py#L354)保存相机、测量状态、命令队列和反变换所用的 `output_anchor`。[连接函数](../../../lerobot/src/lerobot/policies/flux3/processor_flux3.py#L478)检查三份处理器的通道、窗口和分位数，并让后处理器引用同一个历史对象。按一个控制周期看：
+### 2.1 视频编码与时间坐标
 
-1. 刚开始时以第一次测量值初始化 `last_command`，重复首个观测和这条命令填满 $H$ 个历史位置。此后每个周期追加新观测与上次还原的绝对命令，最新一条成为 `output_anchor`。
-2. 队列空时，[策略生成整块并截取执行前缀](../../../lerobot/src/lerobot/policies/flux3/modeling_flux3.py#L646)。上述 SO-101 配方预测 42 步，执行前 32 步，在 30 Hz 下约 1.07 秒后重算。余下 10 步参与联合预测，随后丢弃。
-3. [后处理器](../../../lerobot/src/lerobot/policies/flux3/processor_flux3.py#L455)把单步 `[B,D]` 还原为物理量，加到上一命令上，绝对通道直接覆盖，并把结果存为新的 `last_command`。下一周期的预处理会把它设成新锚点。
+扩散 Transformer（DiT）保留基础模型的视频目标流与视频条件流，并为具体机器人增加动作目标流与动作条件流。四条内容流与任务文本共同参与速度预测。各条流的张量形状和时间坐标由 `packer` 决定，默认按照 `conditioning` 选择 `frame` 或 `history` 两种编码方式之一（[modeling_flux3.py#L167](../../../lerobot/src/lerobot/policies/flux3/modeling_flux3.py#L167)）。
 
-继续开头的例子，连续预测 $+2^\circ,-1^\circ$ 应依次发 $32^\circ,31^\circ$。若第二步跳过预处理，`output_anchor` 仍是 30°，结果会变成 29°。若传入 `[B,K,D]` 整块，后处理按时间累加同样可得 $32^\circ,31^\circ$，但只在输入是二维单步时更新 `last_command`。离线回放多步历史时，通过 `observation.command_history` 显式提供前序命令。接管或换回合时要一起重置策略和配对处理器；只调[策略的 reset](../../../lerobot/src/lerobot/policies/flux3/modeling_flux3.py#L240)会保留旧命令。
+视频变分自编码器（VAE）将连续 $n$ 帧压缩为 $\ell(n)=1+\lfloor(n-1)/4\rfloor$ 个潜在帧。当前帧与未来帧是否一起编码，决定了预测序列的长度与起始时间。记视频位置编码频率为 $f_v$（`video_position_fps`，默认 24 Hz，设为空时采用控制频率 $f$），动作步号为 $j=0,\ldots,K-1$（[video_vae.py#L965](../../../lerobot/src/lerobot/policies/flux3/f3/video_vae.py#L965)，[packing.py#L603](../../../lerobot/src/lerobot/policies/flux3/f3/packing.py#L603)）。
 
-## 两种视频编码路径有不同的时间原点
-
-[模型构造](../../../lerobot/src/lerobot/policies/flux3/modeling_flux3.py#L167)保留基础模型的视频目标与视频条件流，另加特定机器人的动作目标与动作条件流。`packer` 默认跟随 `conditioning`，负责决定每条流的形状和位置。令 $\ell(n)=1+\lfloor(n-1)/4\rfloor$，$f$ 表示控制频率，$f_v$ 表示 `video_position_fps`，为空时回退到 $f$。
-
-| 规则 | `frame` | `history` |
+| 编码规则 | `frame` | `history` |
 |---|---|---|
-| 训练视频 | 当前帧和未来一起编码，取首潜在帧作条件。短片在末尾补黑到 45 帧，再裁潜变量。 | 在 $H$ 帧里均匀选快照，每张单独编码。未来 $K$ 帧另走 `encode_task`。 |
+| 训练视频 | 当前帧和未来帧一起编码，取首个潜在帧作条件。短片在末尾补黑至 45 帧，编码后裁去多余潜变量（[packing.py#L571](../../../lerobot/src/lerobot/policies/flux3/f3/packing.py#L571)） | 从 $H$ 帧中均匀选取快照，逐张独立编码；未来 $K$ 帧单独组成一段视频，由 `encode_task` 编码（[packing.py#L444](../../../lerobot/src/lerobot/policies/flux3/f3/packing.py#L444)） |
 | 预测潜在帧数 | $\ell(K+1)-1$ | $\ell(K)$ |
-| 视频目标时间起点 | $4/f_v$ | $4\ell(H)/f_v$ |
-| 动作条件 | 一行当前状态，乘 `action_scale` | $H$ 行状态，若启用历史命令则按 `[过去命令,状态]` 拼成 $2D$，条件本身不乘 `action_scale` |
-| 动作目标时间 | $(j+1)/f$，$j=0,\ldots,K-1$ | $j/f$，历史状态从 $(1-H)/f$ 到 0 |
+| 视频目标的起始时间 | $4/f_v$ | $4\ell(H)/f_v$ |
+| 动作条件 | 当前一行状态，乘以 `action_scale` | $H$ 行状态；若启用历史命令，按 `[历史命令, 状态]` 拼接为 $2D$ 维。条件不乘 `action_scale` |
+| 状态时间 | 0 | 从 $(1-H)/f$ 到 0 |
+| 动作目标时间 | $(j+1)/f$ | $j/f$ |
 
-实现分布在 [frame 的编码与打包](../../../lerobot/src/lerobot/policies/flux3/f3/packing.py#L571)、[history 的快照与目标](../../../lerobot/src/lerobot/policies/flux3/f3/packing.py#L444)、[推理的目标时间表](../../../lerobot/src/lerobot/policies/flux3/f3/packing.py#L603)及 [VAE 的两个入口](../../../lerobot/src/lerobot/policies/flux3/f3/video_vae.py#L965)。`history` 独立编码未来，配置要求 $K\ge17$；`frame` 需要 `n_obs_steps=1`，改模式时还要把命令表示切为 `absolute`。见[配置约束](../../../lerobot/src/lerobot/policies/flux3/configuration_flux3.py#L204)。
+在 `history` 模式下，视频从历史窗口起点计时，动作从当前决策时刻计时。将秒数乘 100 后向下取整即得时间编号。单张快照取最新帧；从 8 帧中取两张时选索引 0 和 7。取 $f_v=24$ Hz、$f=30$ Hz，两张快照的编号为 0、29。因 $\ell(8)=2$，首个未来潜在帧的编号为 $\lfloor100\times8/24\rfloor=33$，前三步动作的编号为 0、3、6（[positional.py#L157](../../../lerobot/src/lerobot/policies/flux3/f3/positional.py#L157)）。
 
-`history` 只取一张快照时选最新一张。取两张时，8 帧中的索引为 0、7。把算例的视频位置频率设为类默认 24，控制频率为 30。[位置编号](../../../lerobot/src/lerobot/policies/flux3/f3/positional.py#L157)按秒乘 100 后向下取整，两个快照的时间编号为 0、29，第一帧预测视频为 $\lfloor100\times8/24\rfloor=33$。动作目标的前三个编号则为 0、3、6。相机从历史窗口起点计时，动作以当前决策为原点。把这两列数字按相同原点强行对齐，会改变训练所用的位置关系。
+每个 token 都有四维坐标 $(t,h,w,l)$。视频用前三轴表示时间编号、空间行号和列号，文本用第四轴表示词序。动作沿用 `prc_audio` 的一维时序格式：历史条件坐标为 $(t,0,0,-1)$，目标坐标为 $(t,0,0,0)$。末行状态与首步动作虽然同在 $t=0$，模型仍可通过第四轴和各自的输入投影加以区分（[positional.py#L38](../../../lerobot/src/lerobot/policies/flux3/f3/positional.py#L38)）。
 
-每个 token 有[四维坐标](../../../lerobot/src/lerobot/policies/flux3/f3/positional.py#L38) $(t,h,w,l)$。视频占用时间和空间，文本用最后一轴表示词序。历史动作条件使用 $(t,0,0,-1)$，动作目标使用 $(t,0,0,0)$。所以末行状态与第一条动作虽然都在 $t=0$，仍有不同的第四坐标和输入投影。`prc_audio` 在这里复用了按时间排列的一维数据格式。
+> [!NOTE] 编码方式与时间原点
+> `history` 独立编码未来视频，要求 $K\ge17$。切换到 `frame` 时须设置 `n_obs_steps=1`、`action_representation=absolute`，清空 `delta_absolute_dims` 并关闭历史命令条件。推理时应沿用训练时各条流的时间原点；将视频和动作的首个目标强行对齐会改变两者在注意力中的相对位置（[configuration_flux3.py#L204](../../../lerobot/src/lerobot/policies/flux3/configuration_flux3.py#L204)）。
 
-## 五条输入何时开始互相读取
+### 2.2 多视角画布与五条输入序列
 
-`grid` 与固定 DROID 拼图的边界处理不同。[通用网格](../../../lerobot/src/lerobot/policies/flux3/utils.py#L52)对 $V$ 个视角取 $c=\lceil\sqrt V\rceil$ 列、$r=\lceil V/c\rceil$ 行，按行放置。每格高宽分别为画布高宽除以行列数后向下取整。三视角在 2×2 中留出右下角；若画布尺寸不能整除，末行或末列还会有窄边。这些未写入区域保持零，经过[映射到模型值域](../../../lerobot/src/lerobot/policies/flux3/f3/packing.py#L177)后为 −1。DROID 路径则在指定拼图右侧和底部做反射补边。
+多路相机在同一时刻的图像先拼成一张画布，再由视频 VAE 编码。相机顺序由 `camera_keys` 指定；若未指定，则按特征名排序，DROID 布局还会将腕部相机移至首位。沿用 $H=8,K=42,D=6$ 的示例，两路图像左右并排组成 `256×512` 的画布，每个潜在帧对应 `8×16` 的空间网格，每格产生一个 96 维 token（[packing.py#L137](../../../lerobot/src/lerobot/policies/flux3/f3/packing.py#L137)）。
 
-以 $H=8,K=42,D=6$ 为例，假设左右双相机画布为 `256×512`，文本固定长度 320。相机顺序先看 `camera_keys`，未指定时按特征名排序；DROID 另将腕部移到首位。[画布](../../../lerobot/src/lerobot/policies/flux3/f3/packing.py#L137)经视频 VAE 压缩为空间 `8×16`、每位置 96 维。
+冻结的 Qwen3-VL-4B 文本编码器默认提取第 4、8、…、32 层的隐藏状态，沿通道拼接为 $8\times2560$ 维向量。文本编码器内部使用填充掩码，后续联合 Transformer 在同一批次内处理等长序列。取文本固定长度为 320，未来视频含 $\ell(42)=11$ 个潜在帧，五条序列的形状如下（[text_encoder.py#L53](../../../lerobot/src/lerobot/policies/flux3/f3/text_encoder.py#L53)，[text_encoder.py#L128](../../../lerobot/src/lerobot/policies/flux3/f3/text_encoder.py#L128)）：
 
-| 流 | 输入投影前形状 | 序列长度 |
-|---|---|---|
-| 未来视频 `x_video` | `[B,11×8×16,96]` | 1408 |
-| 两张快照 `x_video_cond` | `[B,2×8×16,96]` | 256 |
-| 未来动作 `x_action` | `[B,42,6]` | 42 |
-| 历史命令与状态 `x_action_cond` | `[B,8,12]` | 8 |
-| 指令 `ctx` | `[B,320,20480]` | 320 |
+| 输入流 | 投影前形状 | 每个样本的 token 数 |
+|---|---|---:|
+| 未来视频 `x_video` | `[B, 11×8×16, 96]` | 1408 |
+| 两张快照 `x_video_cond` | `[B, 2×8×16, 96]` | 256 |
+| 未来动作 `x_action` | `[B, 42, 6]` | 42 |
+| 历史命令与状态 `x_action_cond` | `[B, 8, 12]` | 8 |
+| 任务指令 `ctx` | `[B, 320, 20480]` | 320 |
+| 合计 | — | 2034 |
 
-合计 2034 个位置。文本宽度来自冻结的 Qwen3-VL-4B：按[默认层号](../../../lerobot/src/lerobot/policies/flux3/f3/text_encoder.py#L53)取第 4、8、…、32 层隐藏状态，沿通道[拼接](../../../lerobot/src/lerobot/policies/flux3/f3/text_encoder.py#L128)为 $8\times2560$。文本编码器使用自己的填充掩码，接下来的联合 Transformer 按等长序列工作。训练先[排除时间越界的整条样本，再按文本长度分组](../../../lerobot/src/lerobot/policies/flux3/modeling_flux3.py#L437)，最后按组内有效样本占比合并损失。全批越界时看 `n_valid_windows=0`，能解释恰好为零的损失。
+> [!NOTE] 通用网格与 DROID 的补边方式
+> `grid` 按行排列 $V$ 个视角，取 $c=\lceil\sqrt V\rceil$ 列、$r=\lceil V/c\rceil$ 行。每格的高、宽分别由画布高、宽除以行、列数后向下取整。三视角在 `2×2` 网格中空出右下格，尺寸不能整除时底部或右侧还会留下窄边。这些区域的像素值为 0，映射到模型值域后为 −1。DROID 则在固定拼图的右侧和底部做反射补边（[utils.py#L52](../../../lerobot/src/lerobot/policies/flux3/utils.py#L52)，[packing.py#L177](../../../lerobot/src/lerobot/policies/flux3/f3/packing.py#L177)）。
 
-[默认 DiT 结构](../../../lerobot/src/lerobot/policies/flux3/f3/transformer.py#L64)为宽度 3072、24 个头，每头 128 维，四个旋转位置轴各分 32 维。权重可用 `dit_config` 覆盖。一次速度预测经历三个阶段：
+### 2.3 分流编码与联合注意力
 
-1. **各流内部计算。** 每条内容流有自己的输入投影，文本另有投影。去噪时间逐 token 嵌入，生成平移、缩放和残差门。默认前 5 层各模态分别做 `ModeBlock`，动作还读不到视频。
-2. **联合注意力。** [拼接有效内容流](../../../lerobot/src/lerobot/policies/flux3/f3/transformer.py#L657)，进入默认 28 个 `SingleStreamBlock`。每层将调制后的文本与内容拼在一起，用共享 QKV 投影，归一化 Q、K 并施加四轴 RoPE。注意力和前馈输出相加，再拆回文本与内容并分别做门控残差。[这里没有因果掩码](../../../lerobot/src/lerobot/policies/flux3/f3/transformer.py#L361)，动作能读未来视频，视频也能读动作。
-3. **按长度拆回各流。** [输出层](../../../lerobot/src/lerobot/policies/flux3/f3/transformer.py#L687)恢复各自通道，训练损失和积分器只取未来视频与未来动作。条件张量在积分期间固定，但其隐藏表示每次都会与带噪目标重新交互。
+各条输入流先通过独立的线性投影映射到同一隐藏维度。DiT 默认的隐藏维度为 3072，共有 24 个注意力头，每头 128 维，四轴 RoPE 各占 32 维。检查点可通过 `dit_config` 覆盖这些结构参数。去噪时间按 token 嵌入，生成调制所需的平移量、缩放量和残差门控系数（[transformer.py#L64](../../../lerobot/src/lerobot/policies/flux3/f3/transformer.py#L64)）。
 
-这也解释了接入另一种机械臂时的代价。[权重映射](../../../lerobot/src/lerobot/policies/flux3/f3/wiring.py#L127)复用共享动作块和调制参数，输入与输出投影随动作维度变化。启用默认 LoRA 时，[注意力与前馈投影加适配器，动作头完整保存](../../../lerobot/src/lerobot/policies/flux3/modeling_flux3.py#L224)。打开 `condition_on_past_actions` 会把条件头输入从 $D$ 改成 $2D$，即使相机与机器人完全相同，也要处理这处权重形状变化。
+| 阶段 | 默认结构与信息流 |
+|---|---|
+| 分流编码 | 前 5 层 `ModeBlock` 分别处理各条内容流与文本，动作 token 只能读取本流信息。随后沿序列维拼接参与计算的内容流（[transformer.py#L657](../../../lerobot/src/lerobot/policies/flux3/f3/transformer.py#L657)） |
+| 联合注意力 | 28 层 `SingleStreamBlock` 逐层拼接调制后的文本与内容，共享 Q、K、V 投影，对 Q、K 归一化并施加四轴 RoPE。注意力与前馈分支的输出相加后拆回文本和内容，分别做门控残差更新（[transformer.py#L361](../../../lerobot/src/lerobot/policies/flux3/f3/transformer.py#L361)） |
+| 输出投影 | 按原序列长度拆分内容流，各自投影回原通道数。训练损失与推理积分器只使用未来视频和未来动作的速度预测（[transformer.py#L687](../../../lerobot/src/lerobot/policies/flux3/f3/transformer.py#L687)） |
 
-## 动作权重 50 和 0.5 为什么可能接近
+联合注意力没有因果掩码，因而首步动作就能读取整段带噪视频，视频也能根据整段动作更新。训练时，未来视频来自加噪后的真实视频潜变量；推理时，它来自与动作同步去噪的视频样本。尽管历史快照和状态等条件张量在积分期间保持固定，其隐藏表示仍会在每次速度求值时随带噪目标重新计算。
 
-[Black Forest Labs 的 FLUX 3 Action 技术报告](https://bfl.ai/models/flux-3-action)在图 5–7 中分别分析视频与动作的去噪误差曲线，研究动作尺度、训练时间分布与偏移。报告还追溯到骨干预训练方法 [Self-Flow（Chefer 等）](https://arxiv.org/abs/2603.06507)：学生看到按掩码混合两种噪声水平的 token，同时学习去噪和重建较干净输入下的 EMA 教师特征。本地策略微调直接监督视频与动作速度，下面的两种时间分别分配给两种模态。
+## 3. 训练目标与损失细节
 
-[本地训练代码](../../../lerobot/src/lerobot/policies/flux3/modeling_flux3.py#L478)默认先抽动作时间。设 $u$ 是均匀随机数，$z$ 是标准正态随机数，$S_a(t)=at/(1+(a-1)t)$：
+### 3.1 两种模态的流时间与速度目标
+
+物理时间坐标表示视频帧与动作的先后关系，流时间则表示加噪时的插值比例。训练时默认先为每条样本抽取动作流时间 $t_A$，再独立抽取视频流时间 $t_V$。在采样公式中，$u$ 服从区间 $(0,1)$ 上的均匀分布，$z$ 服从标准正态分布，$S_a(t)=at/(1+(a-1)t)$ 为时间偏移函数。两种流时间分别为（[modeling_flux3.py#L478](../../../lerobot/src/lerobot/policies/flux3/modeling_flux3.py#L478)）：
 
 $$
 t_A=S_{42}\big(\operatorname{sigmoid}(0.75\operatorname{logit}u)\big),\qquad
 t_V=\operatorname{sigmoid}(1.08+z).
 $$
 
-例如 $u=0.5,z=0$ 时，$t_A\approx0.977,t_V\approx0.746$。关掉 `separate_timesteps` 后两路都用 $t_A$。目标动作先乘 `action_scale`（默认 2），再与视频各自按 $x_t=(1-t)x_0+t\epsilon$ 加噪，目标速度是 $\epsilon-x_0$。实际加噪前会将时间舍入到输入精度，再把同一舍入值交给网络。[训练时还给视频条件另加最多 0.2 的随机噪声](../../../lerobot/src/lerobot/policies/flux3/f3/packing.py#L364)，动作条件保持干净；推理条件时间均为零。
+例如，取 $u=0.5,z=0$，得到 $t_A\approx0.977,t_V\approx0.746$。同一模态内的所有目标 token 共享一个流时间，因此这条样本中整段动作的噪声比例均高于视频。关闭 `separate_timesteps` 后，两种模态共用 $t_A$，此例中视频的噪声比例也随之升至约 0.977。
 
-对每个 token 先在通道上求均方误差，记两路的均值为 $\bar e_V,\bar e_A$，长度为 $N_V,N_A$。[`flow_loss`](../../../lerobot/src/lerobot/policies/flux3/f3/packing.py#L395)有两种归约：
+对于任一模态，记干净目标为 $x_0$。视频的目标是未来帧的潜变量，动作的目标是归一化动作乘以 `action_scale`（默认为 2）。给定标准高斯噪声 $\epsilon$，两种模态分别按 $x_t=(1-t)x_0+t\epsilon$ 构造带噪样本。对流时间求导得到目标速度 $\epsilon-x_0$，网络据此学习从数据端指向噪声端的速度场。
+
+> [!NOTE] 流时间的舍入与条件噪声
+> 加噪前，流时间先舍入到相应输入张量的精度，网络接收同一个舍入值，以使时间嵌入与实际噪声比例一致。训练时，视频条件另用一个随机流时间加噪，默认上限 `conditioning_noise_max` 为 0.2；动作条件始终保持干净。推理时两种条件的流时间均为零（[packing.py#L364](../../../lerobot/src/lerobot/policies/flux3/f3/packing.py#L364)）。
+
+### 3.2 损失归约与模态权重
+
+视频每个潜在帧包含多个空间 token，而动作每个时间步只有一个 token。为区分序列长度与显式权重的作用，先对每个目标 token 的速度误差沿通道求均方，再记视频与动作各自的平均误差为 $\bar e_V,\bar e_A$，目标序列长度为 $N_V,N_A$，损失权重为 $w_V,w_A$。`flow_loss` 提供两种归约方式（[packing.py#L395](../../../lerobot/src/lerobot/policies/flux3/f3/packing.py#L395)）：
 
 $$
 L_{\rm modalities}=w_V\bar e_V+w_A\bar e_A,\qquad
 L_{\rm joint}=\frac{w_VN_V\bar e_V+w_AN_A\bar e_A}{N_V+N_A}.
 $$
 
-DROID 三台 `360×640` 相机合成内容 `540×640`，空间向上取整得 `17×20`，32 步对应 8 个未来潜在帧。取 $N_V=2720,N_A=32$，联合归约下 $w_V=1,w_A=50$ 的动作与视频系数比只有 $1600/2720\approx0.588$。换成按模态归约后，类默认 $1:0.5$ 的相对大小就与之接近。若把 50 原样搬过去，比例会放大 85 倍。改变画布大小也会改变联合归约的相对权重。
+按模态归约（`modalities`，默认）时，动作与视频平均误差的系数比为 $w_A/w_V$；按全部目标 token 联合归约（`joint_tokens`）时，该比值为 $w_AN_A/(w_VN_V)$。因此，若增大画布使视频 token 数增加，而动作长度与权重不变，联合归约会降低动作误差的相对权重。
 
-还有一层通道权重。[SO-101 的权重](../../../lerobot/docs/source/flux3.mdx#L176)为 `[1,1,1,1,1,2]`，先平方再除以平方均值，前五维各为 $2/3$，末维为 $8/3$。同样大的误差，夹爪对损失的贡献是单个关节的 4 倍。日志里的 `action_mse` 仍取原始通道均值。
+以 DROID 为例，三台 `360×640` 相机的图像拼成 `540×640` 的有效画面，空间尺寸各除以 32 后向上取整，得到 `17×20` 的潜在网格。32 步预测对应 8 个未来潜在帧，因此 $N_V=2720,N_A=32$。下表比较同一组误差在不同归约规则下的系数比：
 
-## 采样时，两种引导怎样相互影响
+| 归约方式 | 视频与动作权重 | 动作与视频平均误差的系数比 |
+|---|---|---:|
+| `joint_tokens`（DROID 示例） | $w_V=1,w_A=50$ | $1600/2720\approx0.588$ |
+| `modalities`（类默认值） | $1:0.5$ | $0.5$ |
+| `modalities`（沿用联合归约的权重） | $1:50$ | $50$，为第一行的 85 倍 |
 
-`predict_action_chunk` [逐样本组装条件](../../../lerobot/src/lerobot/policies/flux3/modeling_flux3.py#L610)，`_sample` 以 `inference_seed` 新建随机数生成器，依次抽视频和动作噪声。相同形状、相同种子会复用同样的初始噪声；直接传动作噪声时形状是 `[B,D,K]`，最终输出为 `[B,K,D]`。两路推理共享同一时间网格。
+计算 $\bar e_A$ 时还可对各通道的平方误差加权。SO-101 的 `action_channel_weights` 为 `[1,1,1,1,1,2]`，逐项平方并除以平方值的均值后，前五维的系数各为 $2/3$，末维为 $8/3$。当各维误差相同时，夹爪对动作损失的贡献是单个关节的 4 倍。日志中的 `action_mse` 仍按原始通道等权平均（[flux3.mdx#L176](../../../lerobot/docs/source/flux3.mdx#L176)）。
 
-对每个模态 $m$，[两次前向](../../../lerobot/src/lerobot/policies/flux3/f3/sampling.py#L43)分别读空文本和任务文本，速度取 $v_m=v_{m,\varnothing}+g_m(v_{m,c}-v_{m,\varnothing})$。当视频和动作引导都为 1，代码才走单次条件前向。类默认视频 4、动作 1，四步共 8 次 DiT 前向；本地 SO-101 文档列出的保存值为 3、3。即使动作引导为 1，视频引导仍会改变下一积分步读到的视频，进而影响动作。
+> [!WARNING] 越界窗口与零损失
+> 训练时，若 `pad.time.*` 掩码表明样本中有任一时间步越界，整条样本都会被排除。其余样本按编码后的文本长度分组计算损失，再按各组占全部有效样本的比例加权平均。若整批窗口均越界，返回的损失和两项均方误差都为 0，此时可从日志中的 `n_valid_windows=0` 确认原因（[modeling_flux3.py#L437](../../../lerobot/src/lerobot/policies/flux3/modeling_flux3.py#L437)）。
 
-### 二阶 UniPC 为什么每个时间点只查询一次速度
+## 4. 推理与闭环执行
 
-[默认配置](../../../lerobot/src/lerobot/policies/flux3/configuration_flux3.py#L152)使用 4 步 `cosmos_unipc`，采样偏移为 5。积分器维护浮点噪声水平，模型接收由整数刻度还原的时间。[构造时间表](../../../lerobot/src/lerobot/policies/flux3/f3/sampling.py#L86)时先从 0.999 均匀走向 0，再用 $S_5$ 做有理变换。每一步将浮点值乘 1000 后截断成整数，[模型入口](../../../lerobot/src/lerobot/policies/flux3/modeling_flux3.py#L565)再除以 1000。
+### 4.1 联合采样与分模态引导
 
-| 步号 | 积分器噪声水平 $\sigma$，约值 | 模型看到的时间 | 本轮校正阶数 | 向下一点预测的阶数 |
+推理从视频与动作的两组高斯噪声出发，在同一时间网格上同时向数据端积分。整块预测接口 `predict_action_chunk` 逐样本组装条件，内部的 `_sample` 每次以 `inference_seed` 新建随机数生成器，依次采样视频和动作噪声。形状与种子相同时，初始噪声也相同。显式传入的动作噪声形状为 `[B, D, K]`，输出动作块的形状为 `[B, K, D]`（[modeling_flux3.py#L610](../../../lerobot/src/lerobot/policies/flux3/modeling_flux3.py#L610)）。
+
+对于视频或动作模态 $m$，记空文本与任务文本 $c$ 对应的预测速度分别为 $v_{m,\varnothing}$ 和 $v_{m,c}$。两次前向使用相同的带噪样本与观测条件，仅替换文本。给定引导系数 $g_m$，积分使用的速度为 $v_m=v_{m,\varnothing}+g_m(v_{m,c}-v_{m,\varnothing})$（[sampling.py#L43](../../../lerobot/src/lerobot/policies/flux3/f3/sampling.py#L43)）。
+
+| 引导配置 | 视频 `guidance_scale` | 动作 `guidance_scale_action` | 4 步采样的 DiT 前向次数 |
+|---|---:|---:|---:|
+| 类默认值 | 4 | 1 | 8 |
+| SO-101 检查点 | 3 | 3 | 8 |
+| 仅使用任务文本 | 1 | 1 | 4 |
+
+只有两种引导系数均为 1 时，每次速度求值才只需一次条件前向。默认配置下，动作速度直接取任务文本对应的预测值，视频速度则会随视频引导系数变化。由于下一步的动作 token 可以读取更新后的视频，调节视频引导仍会改变后续的动作预测（[configuration_flux3.py#L152](../../../lerobot/src/lerobot/policies/flux3/configuration_flux3.py#L152)）。
+
+### 4.2 二阶 UniPC 的时间网格与预测校正
+
+默认采样器 `cosmos_unipc` 执行 4 步积分，`sampler_shift` 为 5。时间网格先从 0.999 到 0 均匀划分，再应用有理变换 $S_5$。积分器保留浮点噪声水平 $\sigma$；传给模型的时间则先将 $\sigma$ 乘以 1000，截断为整数刻度，再在模型入口除以 1000（[sampling.py#L86](../../../lerobot/src/lerobot/policies/flux3/f3/sampling.py#L86)，[modeling_flux3.py#L565](../../../lerobot/src/lerobot/policies/flux3/modeling_flux3.py#L565)）。
+
+| 步号 | 积分器噪声水平 $\sigma$（约值） | 输入模型的流时间 | 本轮校正阶数 | 下一步预测阶数 |
 |---|---:|---:|---:|---:|
 | 0 | 0.999800 | 0.999 | 无 | 1 |
 | 1 | 0.937265 | 0.937 | 1 | 2 |
@@ -130,9 +178,10 @@ DROID 三台 `360×640` 相机合成内容 `540×640`，空间向上取整得 `1
 | 3 | 0.624687 | 0.624 | 2 | 1 |
 | 终点 | 0 | 无调用 | — | — |
 
-这里的偏移会把较多求值点留在高噪声区。最后一个区间单独跨过约 0.625。换成 [Euler 分支](../../../lerobot/src/lerobot/policies/flux3/f3/sampling.py#L69)还会改变起点和模型时间表示：Euler 从 1 出发，直接传入偏移后的浮点时间。保持步数相同时，比较的因素包括网格和求解方法。
+> [!NOTE] UniPC 与 Euler 的时间网格
+> 偏移使求值点集中在高噪声区，最后一个区间的跨度约为 0.625。Euler 从 1 出发，直接将偏移后的浮点时间传给模型。因此，即使两种采样器的积分步数相同，比较结果也同时反映了求解方法、起始噪声水平和模型时间精度的差异（[sampling.py#L69](../../../lerobot/src/lerobot/policies/flux3/f3/sampling.py#L69)）。
 
-对任一模态，设本轮网络给出速度 $v_i$，先按**求解器的** $\sigma_i$ 计算干净端估计 $D_i=x_i-\sigma_i v_i$。定义
+以下用下标 $i$ 表示从噪声端开始的积分步号。对任一模态，记本轮进入网络的样本为 $x_i$，引导后的预测速度为 $v_i$。用积分器的浮点噪声水平 $\sigma_i$ 沿预测速度反向外推，得到干净端估计 $D_i=x_i-\sigma_i v_i$。以信号与噪声系数之比的对数 $\lambda_i$ 度量步长，定义
 
 $$
 \alpha_i=1-\sigma_i,\quad
@@ -140,27 +189,65 @@ $$
 h=\lambda_{i+1}-\lambda_i,\quad b=e^{-h}-1.
 $$
 
-从当前状态 $x_i$ 到下一点的基础预测为
+每一轮先用新得到的 $D_i$ 校正上一个区间的终点，再从校正后的样本出发预测下一点。首轮没有已完成的区间，直接从初始噪声出发。将校正后的值写回 $x_i$，保留本轮已算出的 $D_i$，则从当前状态到下一点的基础预测为
 
 $$
 P_{i+1}=\frac{\sigma_{i+1}}{\sigma_i}x_i-\alpha_{i+1}bD_i.
 $$
 
-这里有一个可以直接验证的恒等式：$-\alpha_{i+1}b=1-\sigma_{i+1}/\sigma_i$。第一步没有历史，代入 $D_i$ 即得 $x_i+(\sigma_{i+1}-\sigma_i)v_i$，和相同时间网格上的 Euler 一致。
-
-中间两步已有历史。[二阶预测](../../../lerobot/src/lerobot/policies/flux3/f3/sampling.py#L196)先算 $r=(\lambda_{i-1}-\lambda_i)/h$，以归一化差商校正基础预测：
+由 $\lambda_i$ 的定义可得 $-\alpha_{i+1}b=1-\sigma_{i+1}/\sigma_i$。首步将 $D_i$ 代入基础预测，结果为 $x_i+(\sigma_{i+1}-\sigma_i)v_i$，与相同网格上的 Euler 更新一致。中间两步已有历史估计，令 $r=(\lambda_{i-1}-\lambda_i)/h$，利用归一化差商得到二阶预测（[sampling.py#L196](../../../lerobot/src/lerobot/policies/flux3/f3/sampling.py#L196)）：
 
 $$
 x_{i+1}^{\mathrm{pred}}=P_{i+1}
 -\alpha_{i+1}b\,\frac{D_{i-1}-D_i}{2r}.
 $$
 
-下一次网络调用在这个预测点上给出新的干净端估计。现在既知道区间起点的估计，也知道终点的估计，就能回头校正刚走完的区间。[一阶校正](../../../lerobot/src/lerobot/policies/flux3/f3/sampling.py#L163)使用两端差的一半，二阶校正把更早的差商和本次端点差一起使用。[系数构造](../../../lerobot/src/lerobot/policies/flux3/f3/sampling.py#L100)对二阶校正求解两行矩阵，第一行为 `[1,1]`，第二行为 `[r,1]`，右侧由步长对应的指数项给出。预测只用已经得到的速度历史，校正复用当前这次速度调用。
+下一轮在预测点求得新的干净端估计后，上一区间两端的估计均已知。一阶校正取两端估计之差的一半；二阶校正还利用更早的差商。两项系数由二元线性方程组确定，系数矩阵的两行分别为 `[1,1]`、`[r,1]`，右端由该区间步长对应的指数项给出。校正与下一次预测共用本轮速度求值（[sampling.py#L163](../../../lerobot/src/lerobot/policies/flux3/f3/sampling.py#L163)，[sampling.py#L100](../../../lerobot/src/lerobot/policies/flux3/f3/sampling.py#L100)）。
 
-实现有个关键次序：[放进历史的是校正前的 $D_i$](../../../lerobot/src/lerobot/policies/flux3/f3/sampling.py#L189)，传给下一次预测的样本则已经校正。因此从第二轮开始，$D_i$ 与预测所用的 $x_i$ 可能来自校正前后两个不同状态。最后只剩一步时降到一阶。终点 $\sigma=0$ 对应 $\lambda$ 趋向正无穷，基础预测第一项消失，第二项恰好保留末次 $D_i$。这也解释了最后一次校正为何不会触发额外前向。
+> [!NOTE] 历史估计与末步降阶
+> 求解器保存的是校正前计算的 $D_i$。从第二轮起，预测公式中的 $x_i$ 已经校正，$D_i$ 仍来自校正前的预测点。最后只剩一个区间时，预测降为一阶。终点 $\sigma=0$ 对应 $\lambda$ 趋于正无穷，基础预测的第一项消失，第二项恰好保留末次 $D_i$，因而无需在终点额外调用网络（[sampling.py#L189](../../../lerobot/src/lerobot/policies/flux3/f3/sampling.py#L189)）。
 
-视频与动作在同一个字典里各自保存历史，速度预测时又能相互读取。求解器状态[保持 float32](../../../lerobot/src/lerobot/policies/flux3/modeling_flux3.py#L543)，进入网络时按模型精度转换。最后[只取动作、除以 `action_scale`](../../../lerobot/src/lerobot/policies/flux3/modeling_flux3.py#L587)，才回到本章开头的反归一化与命令累加。对比 [[algorithms/world/cosmos|Cosmos 3]]，后者为两路模态创建独立的调度器。
+视频与动作在同一个字典中分别保存积分历史，每次速度求值时通过联合注意力交换信息。相比之下，[[algorithms/world/cosmos|Cosmos 3]] 为两种模态分别创建调度器。FLUX.3 Action 的求解器状态保持 `float32`，仅在进入网络时转换为模型精度。积分结束后，策略取出动作并除以 `action_scale`，得到归一化动作块（[modeling_flux3.py#L543](../../../lerobot/src/lerobot/policies/flux3/modeling_flux3.py#L543)，[modeling_flux3.py#L587](../../../lerobot/src/lerobot/policies/flux3/modeling_flux3.py#L587)）。
 
-### 改变步数与改变权重
+### 4.3 动作队列与逐步命令还原
 
-报告的 *Split Guidance for Video and Action* 与蒸馏实验讨论了怎样减少推理次数。[上游发布说明](https://github.com/black-forest-labs/flux-action#flux-3-action)将基础、引导蒸馏和单步蒸馏列为不同权重包，并区分 BF16 与原生 FP8r。本地算法中的 `num_inference_steps` 只改变积分网格；要复用单步蒸馏得到的速度场，需匹配相应权重。这里的 `history + delta` 可同步逐步执行。`frame` 下的 `use_relative_actions` 以状态为参照，`select_action` 会拒绝这条执行路径，额外 RTC 参数也会触发异常。需要执行与重算重叠时，先对照 [[algorithms/control/rtc|实时分块]]；需要检查跨块视觉记忆时，可比较 [[algorithms/world/lingbot_va|LingBot-VA 的缓存回写]]。
+单步接口 `select_action` 仅在动作队列为空时预测整块动作，并将前 $R$ 步归一化动作依次入队。SO-101 每次预测 42 步，执行前 32 步，在 30 Hz 下的重规划间隔为 $32/30\approx1.07$ 秒。余下 10 步参与联合预测，在截取执行序列时丢弃（[modeling_flux3.py#L646](../../../lerobot/src/lerobot/policies/flux3/modeling_flux3.py#L646)）。
+
+动作队列决定何时重新规划，历史预处理器则在每个控制周期更新图像、实测状态和绝对命令，并将最近一条命令设为反变换的参照 `output_anchor`。连接预处理与后处理时，系统检查观测历史、动作目标和动作输出三份处理器的通道、窗口与分位数配置，使后处理器引用同一个历史对象（[processor_flux3.py#L354](../../../lerobot/src/lerobot/policies/flux3/processor_flux3.py#L354)，[processor_flux3.py#L478](../../../lerobot/src/lerobot/policies/flux3/processor_flux3.py#L478)）。
+
+```text
+每个控制周期（history + delta）：
+    若为首个周期：
+        last_command ← 首次实测状态
+        重复首个观测和 last_command，填满 H 步历史
+    否则：
+        将当前观测和 last_command 追加到历史窗口
+    output_anchor ← 历史窗口中的最后一条绝对命令
+    若动作队列为空：
+        依据当前历史与任务指令预测 K 步归一化动作，将前 R 步入队
+    取出队首动作 [B, D]，逐通道反归一化
+    增量通道 ← output_anchor 的对应分量 + 预测增量
+    绝对通道 ← 预测绝对值
+    last_command ← 合并各通道得到的绝对命令
+    下发 last_command
+```
+
+以单个关节为例，设上一条命令为 $30^\circ$，当前实测值为 $28^\circ$，两步预测增量为 $+2^\circ,-1^\circ$。逐步累加后应依次下发 $32^\circ,31^\circ$。若误用实测值作参照，首步就会得到 $30^\circ$；若首步正确，但第二步因队列非空而跳过预处理，`output_anchor` 仍为 $30^\circ$，第二步就会误发 $29^\circ$。
+
+> [!WARNING] 整块还原与回合重置
+> 整块 `[B, K, D]` 按时间累加也得到 $32^\circ,31^\circ$，但仅单步输入 `[B, D]` 更新 `last_command`。离线回放多步历史时，用 `observation.command_history` 提供前序命令。接管或换回合时须重置策略和配对处理器；仅调用策略的 `reset()` 会保留旧命令（[processor_flux3.py#L455](../../../lerobot/src/lerobot/policies/flux3/processor_flux3.py#L455)，[modeling_flux3.py#L240](../../../lerobot/src/lerobot/policies/flux3/modeling_flux3.py#L240)）。
+
+## 5. 实现细节、局限与实验对照
+
+### 5.1 主干预训练与机器人适配
+
+技术报告图 5–7 分别给出视频与动作的去噪误差曲线，用于分析动作尺度、训练流时间分布与时间偏移的影响。主干预训练采用 [Self-Flow（Chefer 等）](https://arxiv.org/abs/2603.06507)：学生网络接收按掩码混合两种噪声水平的 token，在学习去噪的同时重建 EMA 教师网络从较干净输入中提取的特征。LeRobot 的策略微调则直接监督未来视频和动作的速度。
+
+适配另一种机械臂时，共享的动作处理层与调制参数可以复用，动作输入与输出投影的形状则随动作维度变化。即使机器人与相机保持不变，启用 `condition_on_past_actions` 也会使条件头的输入维度从 $D$ 增至 $2D$，需要相应调整权重。默认 LoRA 方案在注意力与前馈投影中加入适配器，动作头与条件头则完整训练并保存（[wiring.py#L127](../../../lerobot/src/lerobot/policies/flux3/f3/wiring.py#L127)，[modeling_flux3.py#L224](../../../lerobot/src/lerobot/policies/flux3/modeling_flux3.py#L224)）。
+
+### 5.2 蒸馏权重与执行限制
+
+技术报告的 *Split Guidance for Video and Action* 一节与蒸馏实验讨论了减少推理次数的方法。基础模型、引导蒸馏模型和单步蒸馏模型分别发布了独立的权重包，并区分 BF16 与原生 FP8r（[上游发布说明](https://github.com/black-forest-labs/flux-action#flux-3-action)）。调整 `num_inference_steps` 只会改变积分网格；若要使用单步蒸馏得到的速度场，还须加载相应权重。
+
+> [!WARNING] 命令增量与状态相对动作的执行边界
+> `history + delta` 支持同步逐步执行。`frame` 下的 `use_relative_actions` 以实测状态为参照，`select_action` 会拒绝该执行方式，向推理接口传入额外 RTC 参数也会触发异常。若需在执行旧动作块的同时重新规划，可参阅 [[algorithms/control/rtc|实时分块]]；跨动作块保留视觉历史的机制可对比 [[algorithms/world/lingbot_va|LingBot-VA 的缓存回写]]。

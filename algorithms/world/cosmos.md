@@ -1,115 +1,203 @@
-# Cosmos 3：视频和动作怎样对准同一时刻
+# Cosmos 3：视频与动作的时间对齐和联合流匹配
+
 [[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/world/index|世界模型卷]] · [[algorithms/world/flux|下一章：FLUX.3 Action]]
 
-给模型两路 20 Hz 的相机图像，请它生成接下来 16 步动作。视频编码器每 4 帧才产生一个新的潜在帧，动作却每步都要输出。**第 4 个动作怎样找到第 1 个未来潜在帧？** Cosmos 3 把两者放在同一条连续时间轴上，再让它们在生成分支里双向交换信息。它们在内存中甚至不相邻。
+Cosmos 3（[技术报告 §2.3、图 5](https://arxiv.org/html/2606.02800#S2.SS3)）以当前图像和语言指令为条件，通过流匹配联合生成未来视频与机器人动作块。模型用多模态旋转位置编码（M-RoPE）对齐时间分辨率不同的两条序列，视频与动作在每一步去噪中都通过双向注意力交换信息。LeRobot 0.7.2 以 `Cosmos3Policy` 为策略入口，支持 Nano 和 Edge 两种世界动作模型（[configuration_cosmos3.py#L571](../../../lerobot/src/lerobot/policies/cosmos3/configuration_cosmos3.py#L571)）。
 
-这里有三个不同的“时间”：采集数据的帧号、旋转位置编码的时间坐标、从噪声走向样本的积分时间。用 LIBERO 的一个窗口跟踪这三者，就能解释为什么改错 `fps`、相机排列或 `use_state`，形状仍可能全部正确。
+## 1. 输入输出与数据契约
 
-## 先选骨干，再选机器人配方
+记当前数据帧为 $i$，批大小为 $B$，真实动作维度为 $d$。每步动作对应从当前观测到下一帧观测的过渡，因此训练一个 16 步动作块需要 17 帧图像：首帧提供初始条件，后续 16 帧与动作共同构成监督目标。推理时只需当前观测，未来图像由模型生成（[configuration_cosmos3.py#L548](../../../lerobot/src/lerobot/policies/cosmos3/configuration_cosmos3.py#L548)）。
 
-[Cosmos 3 技术报告 §2.3、图 5](https://arxiv.org/html/2606.02800#S2.SS3) 把输入分成自回归的理解序列和连续去噪的生成序列。每层有两套 Transformer 参数，跨序列的信息交换发生在注意力中。报告列出 Edge、Nano、Super 三种规模。LeRobot 0.7.2 的[注册项](../../../lerobot/src/lerobot/policies/cosmos3/configuration_cosmos3.py#L571)是下面两种，二者都沿用 `Cosmos3Policy → OmniMoTModel → Cosmos3VFMNetwork`。
-
-| 策略类型 | 骨干与宽度 | 同一个理解侧键如何给两路查询使用 |
+| 配置项 | LIBERO 默认值 | 时间范围与作用 |
 |---|---|---|
-| `cosmos3_nano` | Qwen3-VL MoT，36 层，隐藏宽度 4096 | 理解与生成各自对 Q、K 做 RMSNorm。理解键经过归一化和位置旋转后，两路查询可共用。 |
-| `cosmos3_edge` | Nemotron 3 Dense VL MoT，28 层，宽度 2048，前馈层默认用平方 ReLU | 理解侧 Q、K 在归一化位置用恒等映射；生成侧自己归一化 Q、K，还专门对理解键做一次 RMSNorm 后再旋转，供生成查询读取。 |
+| `n_obs_steps` | 1 | 推理时每路相机提供第 $i$ 帧 |
+| `chunk_size` | 16 | 一次预测的动作步数 |
+| `image_observation_delta_indices` | 0 至 16 | 训练图像覆盖 $i,\ldots,i+16$ |
+| `action_delta_indices` | 0 至 15 | 训练动作覆盖 $i,\ldots,i+15$ |
+| `drop_n_last_frames` | 16 | 排除回合末尾不足以构成完整窗口的 16 个起点 |
+| `n_action_steps` | 16 | 每次预测后进入执行队列的动作步数 |
 
-这处差别直接改变了跨分支的注意力分数。看 [Nano 的归一化层](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L2293)、[Edge 的归一化层与 MLP](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L2394) 和[两套键的计算顺序](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L1509)。层数和宽度见[本地模型对照](../../../lerobot/docs/source/cosmos3.mdx#L31)。两者的分词器也跟随各自的权重。
+### 1.1 动作表示与机器人配置
 
-换机器人则要回答另一组问题：哪些行是干净条件，哪些通道要预测，动作投影用哪套参数？[配置类默认值](../../../lerobot/src/lerobot/policies/cosmos3/configuration_cosmos3.py#L331)对应 LIBERO，[发布的基础权重配置](../../../lerobot/docs/source/cosmos3.mdx#L221)带的是 DROID 配方。
+动作表示由数据集决定，策略配置则决定动作的归一化方式、是否引入当前状态以及采样步数。LeRobot 的配置类默认采用 LIBERO 的设置，发布的基础检查点在 `config.json` 中保存的则是 DROID 的设置（[configuration_cosmos3.py#L331](../../../lerobot/src/lerobot/policies/cosmos3/configuration_cosmos3.py#L331)，[cosmos3.mdx#L221](../../../lerobot/docs/source/cosmos3.mdx#L221)）。
 
-| 配方 | 数据与动作条件 | 采样 |
+| 配置项 | LIBERO（类默认值） | DROID（基础检查点） |
 |---|---|---|
-| LIBERO | `domain_id=5`，16 步，10 维，动作按分位数归一化，无状态行 | 30 步，`guidance_scale=1` |
-| DROID | `domain_id=8`，32 步，7 个关节加夹爪，状态前置，计入静止帧，恒等归一化 | 4 步，`guidance_scale=3` |
+| `domain_id` | 5 | 8 |
+| `chunk_size` 与动作维度 | 16 步，10 维：3 维平移增量、6 维旋转、1 维夹爪 | 32 步，8 维：7 个关节位置、1 维夹爪 |
+| `use_state`、`idle_state` | 均为 `false`，无状态行 | 均为 `true`，状态行前置并参与静止帧计数 |
+| 动作归一化 | 分位数归一化（`QUANTILES`） | 恒等映射（`IDENTITY`） |
+| `num_inference_steps` | 30 | 4 |
+| `guidance_scale` | 1 | 3 |
 
-`domain_id` 为整批样本指定同一个编号，从默认 32 组投影中选择动作输入与输出的参数。RoboCasa 配方使用第 30 号。即使动作宽度相同，换编号也会换掉读写动作的矩阵。具体见 [DomainAwareLinear](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L1353) 与[调用点](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L1235)。
+动作的输入和输出投影各有 32 组参数，整批样本通过同一个 `domain_id` 选择对应的投影矩阵。例如，LIBERO 使用第 5 号，DROID 使用第 8 号，RoboCasa 使用第 30 号。即使两种机器人的动作维度相同，切换编号也会改变动作与隐藏表示之间的映射（[modeling_cosmos3.py#L1353](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L1353)，[modeling_cosmos3.py#L1235](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L1235)）。
 
-## 17 张图如何变成 250 个视频 token
+### 1.2 多相机画布与视频编码
 
-训练从时刻 $i$ 读图像 $i,\ldots,i+16$，同时读动作 $i,\ldots,i+15$。每个动作对应一次从当前观察到下一观察的过渡。`image_observation_delta_indices`、`action_delta_indices` 和 `drop_n_last_frames` 将三项约束写在[同一处](../../../lerobot/src/lerobot/policies/cosmos3/configuration_cosmos3.py#L548)。`n_obs_steps=1` 描述推理拿到的当前观测；训练还需要未来图像作为目标。
+相机图像按 `image_features` 的顺序合成为一幅画面。单视图直接使用原图，双视图左右拼接，三视图则将第一路放在上方，其余两路各缩至一半高度，在下方平分画面宽度。合成图的短边决定分辨率档位，高宽比决定该档位内的画布尺寸（[processor_cosmos3.py#L86](../../../lerobot/src/lerobot/policies/cosmos3/processor_cosmos3.py#L86)，[processor_cosmos3.py#L354](../../../lerobot/src/lerobot/policies/cosmos3/processor_cosmos3.py#L354)）。
 
-以[双相机 LIBERO 数据](../../../lerobot/docs/source/cosmos3.mdx#L94)为例，下面尺寸均按高、宽排列，$B$ 表示批量。
+以 20 Hz 的双相机 LIBERO 数据为例，第三人称视图在左，腕部视图在右。提示词记录整张画布的分辨率，而视频 token 的数量由画面内容实际占用的网格决定。下表中的空间尺寸按高、宽排列，$D$ 表示主干的隐藏维度（[cosmos3.mdx#L94](../../../lerobot/docs/source/cosmos3.mdx#L94)，[processor_cosmos3.py#L315](../../../lerobot/src/lerobot/policies/cosmos3/processor_cosmos3.py#L315)）。
 
-| 操作 | 结果 | 为什么 |
+| 阶段 | 张量形状或空间尺寸 | 变换 |
 |---|---|---|
-| 两路视图各 `[B,17,3,256,256]`，左右拼接 | `256×512` | 左边第三人称，右边腕部，顺序来自 `image_features` |
-| 按短边选 256 档，按高宽比选画布 | 内容 `160×320`，画布 `192×320` | 等比缩小至原来的 $320/512$，底部反射填充 32 行 |
-| 量化、映射到 `[-1,1]`，调整维序 | `[B,3,17,192,320]` | `pixel_values_videos_gen` 给 VAE；提示词也用画布尺寸 |
-| Wan2.2 VAE 编码，标准化并裁去填充 | `[B,48,5,10,20]` | 第一帧独立，其余每 4 帧合一；空间每边压缩 16 倍，保留内容网格 |
-| 每个潜在帧按 `2×2` 分块 | `[B,5,50,192]` | 每帧 $5\times10$ 个块，每块 $2\times2\times48$ 个数 |
-| 投影、加时间嵌入、展平 | `[B,250,D]` | $D$ 为所选骨干的宽度 |
+| 双相机输入 | 每路 `[B,17,3,256,256]` | 沿宽度拼接为 `256×512`，将像素量化为 `uint8` |
+| 256 档画布 | 内容 `160×320`，画布 `192×320` | 等比缩小至原来的 $320/512$，底部反射填充 32 行 |
+| `pixel_values_videos_gen` | `[B,3,17,192,320]` | 将像素映射到 `[-1,1]`，把通道轴移到时间轴之前 |
+| Wan2.2 VAE 编码 | `[B,48,5,10,20]` | 首帧单独编码，其余每 4 帧合为一帧；高、宽各压缩 16 倍，取编码分布的众数，标准化后裁去填充 |
+| 潜在帧分块 | `[B,5,50,192]` | 每帧按 `2×2` 分块，得到 $5\times10$ 个图块，每块含 $2\times2\times48$ 个数 |
+| 视频嵌入 | `[B,250,D]` | 逐块投影，给待预测帧加去噪时间嵌入，展平时间轴与图块轴 |
 
-计算可沿[画布档位](../../../lerobot/src/lerobot/policies/cosmos3/processor_cosmos3.py#L86)、[内容网格](../../../lerobot/src/lerobot/policies/cosmos3/processor_cosmos3.py#L315)、[布局及缩放](../../../lerobot/src/lerobot/policies/cosmos3/processor_cosmos3.py#L354)、[取编码分布的众数并裁剪](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L1081)和 [patchify](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L1302)复算。用整张画布去数，会多算一行潜在块，误得 300 个 token。如果裁后的潜在尺寸是奇数，`patchify` 又会在右边或底部补零到偶数，这一步发生在裁剪之后。
+> [!NOTE] 画布裁剪与图块补齐的顺序
+> 若按整张画布计算，潜在网格高为 12，每帧会多出一行图块，误得 $5\times6\times10=300$ 个 token。编码器先将网格裁至内容高度 10，因此实际共有 250 个 token。若裁剪后的高或宽为奇数，`patchify` 才会在底部或右侧补零至偶数（[modeling_cosmos3.py#L1081](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L1081)，[modeling_cosmos3.py#L1302](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L1302)）。
 
-单视图直接用原图；三视图时第一路占上方，下方两路各缩到半高并分摊宽度。生成侧看的是这张合成图。标准[预处理流水线](../../../lerobot/src/lerobot/policies/cosmos3/processor_cosmos3.py#L604)给理解侧写入文本：任务、视角描述、帧率、画布分辨率和静止帧数。`mm_token_type_ids` 全是 0，文本末尾接结束符和 `<|vision_start|>`。这解释了为什么骨干带视觉塔，这条配方仍通过 VAE 送入相机数据。调换左右相机又保留旧的 `view_description`，文本会把两块图像指向相反的视角。
+### 1.3 文本条件与静止帧计数
 
-静止帧数还暴露了训练与推理的信息差。[计数器](../../../lerobot/src/lerobot/policies/cosmos3/processor_cosmos3.py#L232)读取归一化前的动作，按通道名找位置、旋转、夹爪和关节。20 Hz 下，平移范数阈值是 $0.005/20=0.00025$，旋转阈值是每步 $1.5^\circ/20$；夹爪比较相邻差值与 0.01。所有适用条件同时成立且连续至少 3 帧才计数。连续静止 4 帧计 4，隔开的两个 2 帧都计 0。推理没有未来动作，[提示词填 0](../../../lerobot/src/lerobot/policies/cosmos3/processor_cosmos3.py#L446)。如果训练集中长停顿很多，可先核对通道命名和训练时实际写入的 `idle_frame` 分布。
+标准预处理将相机画面经 VAE 送入生成分支，理解分支只接收文本。提示词包含任务、视角描述、帧率、画布分辨率及静止帧数，末尾依次附加结束符和 `<|vision_start|>`。虽然主干包含视觉塔，这一配置下的 `mm_token_type_ids` 全为 0，表示理解分支的输入均为文本 token（[processor_cosmos3.py#L604](../../../lerobot/src/lerobot/policies/cosmos3/processor_cosmos3.py#L604)）。
 
-## 两个序列、三种时间
+训练时，静止帧计数器在动作归一化之前按通道名识别平移、旋转、夹爪和关节。若连续至少 3 帧都满足全部适用判据，计数器就将整段计入静止帧数。例如，连续静止 4 帧计 4 帧；若中间有运动将其分成两段，每段仅 2 帧，则两段均计 0 帧。下表给出 20 Hz 下的判据（[processor_cosmos3.py#L232](../../../lerobot/src/lerobot/policies/cosmos3/processor_cosmos3.py#L232)）。
 
-动作 `[B,16,10]` 补到 `[B,16,64]`，每行经所选域的线性层和动作模态嵌入映射成一个 token。`use_state=true` 时，`pack_actions` 把当前状态作为第 0 行放在前面；状态须与动作同宽，语义也要逐通道对应。状态被保留为条件，输出前再去掉。见[形状检查](../../../lerobot/src/lerobot/policies/cosmos3/configuration_cosmos3.py#L523)和[序列规划](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L637)。
+| 通道 | 每帧判据 |
+|---|---|
+| 平移 | 平移向量的范数小于 $0.005/20=0.00025$ |
+| 旋转 | 每个旋转相对单位旋转的角度小于 $1.5^\circ/20$ |
+| 夹爪 | 每个通道的相邻帧差值绝对值小于 0.01 |
+| 关节 | 每个关节的相邻帧角度差绝对值小于 $0.005/20$ 弧度 |
 
-设 $g$ 为文本最大位置加 1 再加默认间隔 15000，$f$ 为数据帧率，时间压缩率 $c=4$。代码用 `base_fps=24` 和 `second_per_grid_ts_gen=c/f` 得到每个潜在帧的位置增量 $24/f$。[M-RoPE 索引](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L1149)可写成
+> [!WARNING] 提示词与实际观测的一致性
+> 调换左右相机后若沿用原有的 `view_description`，图像形状保持不变，文本描述的两个视角却会颠倒。推理时没有未来动作，提示词中的 `idle_frame` 固定填 0；若训练数据包含大量长停顿，应核对通道命名和训练时该字段的分布（[processor_cosmos3.py#L446](../../../lerobot/src/lerobot/policies/cosmos3/processor_cosmos3.py#L446)）。
+
+## 2. 模型结构与信息流
+
+### 2.1 理解分支与生成分支
+
+混合 Transformer（MoT）的每一层为两个分支分别设置归一化层、注意力投影和前馈网络。理解分支自回归地处理文本，生成分支通过注意力读取文本信息，对视频与动作联合去噪。技术报告列出 Edge、Nano 和 Super 三种规模，LeRobot 的两种实现均沿用 `Cosmos3Policy → OmniMoTModel → Cosmos3VFMNetwork` 的调用路径（[cosmos3.mdx#L31](../../../lerobot/docs/source/cosmos3.mdx#L31)）。
+
+| 策略类型 | 主干 | 层数 | 隐藏维度 $D$ | 查询与键的归一化 |
+|---|---|---:|---:|---|
+| `cosmos3_nano` | Qwen3-VL MoT | 36 | 4096 | 两个分支分别对自身的查询和键做 RMSNorm（[modeling_cosmos3.py#L2293](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L2293)） |
+| `cosmos3_edge` | Nemotron 3 Dense VL MoT，前馈层默认采用平方 ReLU | 28 | 2048 | 理解分支对查询和键采用恒等映射，生成分支对自身的查询和键做 RMSNorm（[modeling_cosmos3.py#L2394](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L2394)） |
+
+> [!NOTE] 两种主干对理解分支的键采用不同处理
+> Nano 将理解分支的键归一化并施加 RoPE 后，供两路查询共用。Edge 则为生成分支单独计算一组键：对理解分支投影出的键先做 RMSNorm，再施加 RoPE。因此，同一文本 token 参与两路注意力打分时使用的键有所不同。两种主干也各自使用与权重配套的分词器（[modeling_cosmos3.py#L1509](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L1509)）。
+
+### 2.2 动作序列与多模态时间坐标
+
+LIBERO 的动作块形状为 `[B,16,10]`，沿通道轴补零至 `[B,16,64]`。每行经所选机器人的线性投影并加上动作模态嵌入，形成一个动作 token。启用 `use_state=true` 时，`pack_actions` 将当前状态置于第 0 行，作为已知条件保留至采样结束，返回动作前再移除该行（[modeling_cosmos3.py#L637](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L637)）。
+
+> [!WARNING] 状态与动作的通道对应关系
+> 启用状态行时，配置校验要求 `observation.state` 存在且形状与动作一致。由于状态与动作共用投影矩阵，每个通道还须表示相同的物理量。即使两者维度相同，关节排列或旋转表示不一致也会改变状态行的含义（[configuration_cosmos3.py#L523](../../../lerobot/src/lerobot/policies/cosmos3/configuration_cosmos3.py#L523)）。
+
+记理解分支的文本序列为 $U$，视频和动作序列分别为 $V$、$A$。三者按 `[文本 U | 视频 V | 动作 A]` 排列。默认 LIBERO 配置下，生成序列 $G=[V;A]$ 共含 $250+16=266$ 个 token。若文本补齐后的长度为 $L_U$，则时间、高度和宽度三个轴的位置坐标组成形状为 $[3,B,L_U+266]$ 的张量。
+
+数据帧号记录采集顺序，M-RoPE 的时间坐标则表示每个 token 在视频中的时刻。设数据帧率为 $f$，VAE 时间压缩率为 $c=4$，生成序列的起始坐标 $g$ 为文本最大位置加 1 再加默认间隔 15000。由 `base_fps=24` 和 `second_per_grid_ts_gen=c/f` 可得相邻潜在帧的坐标增量为 $(24/c)(c/f)=24/f$（[modeling_cosmos3.py#L1149](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L1149)）。
+
+每个潜在帧间隔涵盖 $c$ 个控制周期，因此动作的时间坐标增量为视频的 $1/c$。记 $k$ 为潜在帧索引，$(h,w)$ 为帧内图块的行列索引，$j$ 为打包后的动作行号，$\delta$ 为第 0 行相对当前图像的帧偏移。各索引从 0 开始，视频与动作的三维坐标分别为：
 
 $$
 p_V(k,h,w)=(g+k\,24/f,h,w),\qquad
 p_A(j)=(g+(j+\delta)\,24/(cf),0,0).
 $$
 
-无状态行时 $\delta=1$，第一个动作索引 $j=0$ 对齐第 1 张未来图像。20 Hz 下，视频坐标依次为 $g,g+1.2,g+2.4,\ldots$，动作坐标从 $g+0.3$ 开始。因此第 4 个动作 $j=3$ 落在 $g+1.2$，第 16 个落在 $g+4.8$。有状态行时 $\delta=0$，第 0 行与当前图像同时，第一条待预测动作在第 1 行。两个公式的空间坐标还区分了同一时刻的不同图块。
+无状态行时 $\delta=1$，第一个动作 $j=0$ 与执行后得到的第 1 张未来图像对齐。在 20 Hz 下，视频时间坐标依次为 $g,g+1.2,g+2.4,\ldots$，动作从 $g+0.3$ 开始。第 4 个动作 $j=3$ 与首个未来潜在帧的时间坐标均为 $g+1.2$，第 16 个动作与最后一个潜在帧则同处 $g+4.8$。
 
-实际内存顺序是 `[文本 U | 视频 V | 动作 A]`，生成序列 $G=[V;A]$ 长 266。文本补齐后长度为 $L$ 时，位置张量为 `[3,B,L+266]`。噪声强度则另走一条路：[视频与动作嵌入](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L1280)只给待预测行加去噪时间的嵌入，清洁的首帧和状态行保留自己的位置坐标。
+有状态行时 $\delta=0$，第 0 行与当前图像同时，首个待预测动作移至第 1 行，仍与第 1 张未来图像对齐。空间坐标区分同一时刻的不同图块。去噪时间描述的是当前噪声强度，模型只对待预测的视频帧和动作行添加相应嵌入，首帧和状态行仍保留各自的 M-RoPE 坐标（[modeling_cosmos3.py#L1280](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L1280)）。
 
-[两次注意力调用](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L1582)实现下面的可见范围，列表示键：
+> [!NOTE] 帧率误差对时间坐标和静止判据的影响
+> 若 `fps` 高于实际采集帧率，视频与动作的时间坐标间隔会按相同比例缩小，两者仍在每 4 步对齐，张量形状也保持不变。此时提示词中的帧率偏高，平移、旋转与关节的逐帧静止阈值也随之降低，同一段缓慢运动因而更难被计为静止。
 
-| 查询 | 有效文本 U | 视频 V | 动作 A |
+### 2.3 注意力可见性与速度输出
+
+时间坐标为模型提供跨模态的相对位置线索，注意力掩码决定每个查询可以读取的内容。每层分别计算理解分支和生成分支的注意力：文本查询只能读取截至自身的有效文本，生成查询则可读取全部有效文本以及完整的视频和动作序列。下表各列表示键的来源（[modeling_cosmos3.py#L1582](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L1582)）。
+
+| 查询 | 有效文本 $U$ | 视频 $V$ | 动作 $A$ |
 |---|---|---|---|
-| 理解 U | 因果，读到自身 | 屏蔽 | 屏蔽 |
-| 生成中的视频 V | 全部 | 全部 | 全部 |
-| 生成中的动作 A | 全部 | 全部 | 全部 |
+| 理解分支：文本 $U$ | 因果，含自身 | 屏蔽 | 屏蔽 |
+| 生成分支：视频 $V$ | 全部 | 全部 | 全部 |
+| 生成分支：动作 $A$ | 全部 | 全部 | 全部 |
 
-所以第 4 个动作和第 1 个未来潜在帧共享时间坐标，仍可读到更远的预测。时间对齐提供位置线索，注意力掩码决定可见性。即使首帧一直保持干净，首帧的隐藏状态也能读未来带噪 token。每次网络调用结束时，[拆开生成序列](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L1257)，视频经 `llm2vae` 还原网格，动作经 `llm2action` 还原到 64 通道。想比较“视频先生成，动作再读取”的因果约束，可接读 [[algorithms/world/lingbot_va|LingBot-VA 的分块注意力]]。
+因此，第 4 个动作既能读取与它同时的首个未来潜在帧，也能读取更晚的带噪视频和动作。首帧作为条件始终保持干净，其隐藏状态仍会随未来 token 的变化而改变。若需比较先生成视频、再由动作读取视频的因果约束，可参见 [[algorithms/world/lingbot_va|LingBot-VA 的分块注意力]]。
 
-## 目标函数的分母里藏着条件帧
+每次前向结束时，模型按视频 token 数拆分生成序列。视频部分经 `llm2vae` 投影并还原为 `[B,48,5,10,20]` 的潜在网格，动作部分经 `llm2action` 投影至 64 个通道。两路输出分别给出当前噪声水平下视频潜变量与动作的速度，供训练时计算误差或推理时积分（[modeling_cosmos3.py#L1257](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L1257)）。
 
-`OmniMoTModel.forward` [构造两路干净目标和噪声](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L465)。对每个样本，默认先用 `waver` 从均匀随机数 $u$ 构造 $t$，再按画布分辨率应用偏移 $s$：
+## 3. 训练目标与损失细节
+
+### 3.1 噪声水平与流匹配目标
+
+训练时，标准化后的视频潜变量和打包后的动作构成两路干净样本。对每条样本，`OmniMoTModel.forward` 默认让两路共享噪声水平 $\sigma$，各自独立采样高斯噪声。采样器先用 `waver` 将均匀随机数 $u$ 变换为 $t$，再按画布的分辨率档位选择偏移系数 $s$（[modeling_cosmos3.py#L465](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L465)，[modeling_cosmos3.py#L730](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L730)）：
 
 $$
 t=1-u-1.29\big(\cos^2(\pi u/2)-1+u\big),\qquad
 \sigma=\frac{st}{1+(s-1)t}.
 $$
 
-[默认采样](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L730)让视频、动作共享同一个 $\sigma$，噪声张量分别抽取。256 档用 $s=3$，若 $u=0.5$，则 $t=0.5,\sigma=0.75$。网络收到的去噪步是 $1000\sigma=750$。两路按同一公式形成输入与速度目标：
+在 256 档画布上，默认取 $s=3$。若 $u=0.5$，则 $t=0.5,\sigma=0.75$，网络接收的去噪时间步为 $1000\sigma=750$。记任一路的干净目标为 $x_0$，同形状的标准高斯噪声为 $\epsilon$，沿两者之间的直线插值并对 $\sigma$ 求导，即得带噪输入与目标速度：
 
 $$
 x_\sigma=(1-\sigma)x_0+\sigma\epsilon,\qquad
 v^\star=\epsilon-x_0.
 $$
 
-首个潜在帧、可选状态行的有效 $\sigma$ 为 0，动作填充通道恒为 0。[损失](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L799)先把条件位置的平方误差置零，再对每个样本各自取平均。设 $e_V,e_A$ 为逐元素速度误差，$T$ 为潜在帧数，$R$ 为打包动作总行数，$\mathcal J$ 为待预测的动作行号集合，$d$ 为真实动作宽度：
+### 3.2 条件掩码与损失归约
+
+首个潜在帧和可选状态行的有效 $\sigma$ 均为 0，动作补齐通道恒为 0。计算损失时，模型将条件帧和状态行的平方误差置零，仍将它们计入各自的平均分母；动作补齐通道则在求均值前直接裁去。两路损失先在每条样本内分别归约，默认权重均为 10（[modeling_cosmos3.py#L799](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L799)）。
+
+记 $e_V,e_A$ 为逐元素速度误差，$T$ 为潜在帧数，$C,H,W$ 分别为潜在网格的通道数、高和宽，相应的索引为 $c',h',w'$。打包后的动作共 $R$ 行，$\mathcal J$ 为待预测的动作行号集合，$q$ 为从 0 开始的动作通道索引。对单条样本，视频损失、动作损失与加权总损失分别为：
 
 $$
-L_V=\frac{\sum_{k>0,c,h,w}e_V^2}{TCHW},\qquad
+L_V=\frac{\sum_{k>0,c',h',w'}e_V^2}{TCHW},\qquad
 L_A=\frac{\sum_{j\in\mathcal J,\,q<d}e_A^2}{Rd},\qquad
 L=10L_V+10L_A.
 $$
 
-例如所有有效元素的平方误差都是 1，LIBERO 得 $L_V=4/5$、$L_A=1$，总损失为 18。把状态行加到同一个 16 步例子中，$L_A$ 变成 $16/17$，动作填充的 54 列始终不计入分母。还有一层样本筛选：[任意 `pad.time.*` 出现真值](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L241)都会排除整条样本；有效样本数下限为 1，所以全批越界时返回零损失。
+假设所有待预测元素的平方误差均为 1。LIBERO 的 5 个潜在帧中有 4 帧待预测，16 行动作全部待预测，因此 $L_V=4/5$、$L_A=1$，总损失为 $10\times4/5+10\times1=18$。若在同一段 16 步动作前加入状态行，$L_A$ 就降为 $16/17$。两种情况下，补齐的 54 列均不计入动作损失的分母。
 
-默认[冻结 VAE 和理解侧](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L1009)，训练生成侧及外围投影。动作模块[单独分组](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L166)，按默认学习率的 5 倍更新。从基础权重重新训练动作映射时，`load_action_modules=false` 会保留这些模块的初始化，并在[加载后恢复为 true](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L193)。对已经微调的动作策略重复这个选项，会丢掉学到的动作映射。
+> [!WARNING] 时间补齐会排除整条样本
+> 只要某条样本的任一 `pad.time.*` 字段含有 `True`，该样本的视频和动作损失就会同时从批次均值中排除。归约时有效样本数的下限为 1，因此整批窗口都越过回合边界时返回零损失。遇到这种情况，应先检查窗口起点和时间补齐掩码（[modeling_cosmos3.py#L241](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L241)）。
 
-## 推理时的 30 步更新了什么
+## 4. 推理与闭环执行
 
-只输入当前画面时，网格仍声明完整的 5 个潜在帧。`encode_clean` [把时间轴补到目标长度](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L720)，再以 $\sigma=1$ 初始化所有待预测位置。这时网络看到一帧真实观测、四帧视频噪声和一串动作噪声。
+### 4.1 视频与动作的联合采样
 
-1. [生成函数](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L589)每步以同一积分时间调用网络，同时得到两路速度。启用文本引导时，在 `guidance_interval` 的严格开区间内再用空提示词计算一次，两路均取 $v_\varnothing+w(v_{\rm text}-v_\varnothing)$。训练时的[空提示词替换](../../../lerobot/src/lerobot/policies/cosmos3/processor_cosmos3.py#L538)默认概率为 0.1。
-2. 将条件行与动作填充列速度清零。[两个 UniPC 实例](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L871)分别维护积分历史，沿同一时间表更新视频和动作。默认从 0.999 到 0 构造网格，用 `sampling_shift=5` 偏移。训练启用独立动作噪声后，推理这里仍共享时间表。
-3. [策略裁回真实宽度](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L269)，得到 `[B,16,10]`。`select_action` 只把前 `n_action_steps` 行放入队列，取空后才读新观测重采样。20 Hz 执行满 16 步覆盖 0.8 秒。`save_predicted_video` 控制保留潜变量用于解码，关闭保存仍要计算视频速度。
-4. 策略后处理先反归一化。[LIBERO 环境处理器](../../../lerobot/src/lerobot/policies/cosmos3/processor_cosmos3.py#L697)再把 6 维旋转当作矩阵前两列，以叉积补第三列、SVD 投影到旋转群并转为轴角；夹爪按 $\operatorname{clip}(1-2g,-1,1)$ 转换。10 维训练标签至此才成为 7 维环境指令。旋转表示对照见 [[algorithms/training/actions|动作表示]]。
+推理时每路相机只提供当前图像，视频网格仍覆盖完整的 5 个潜在帧。`encode_clean` 将首帧编码后沿时间轴补零至目标长度，随后以 $\sigma=1$ 初始化待预测部分。在 LIBERO 示例中，首次前向的输入包含 1 帧真实观测的潜变量、4 帧视频噪声和 16 步动作噪声（[modeling_cosmos3.py#L720](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L720)）。
 
-## 适用范围与报告中的实验
+训练时，处理器默认以 0.1 的概率将提示词置空。推理时，视频和动作分别按 $v_\varnothing+w_{\rm cfg}(v_{\rm text}-v_\varnothing)$ 计算引导速度。两个速度下标依次表示空提示词和任务提示词，$w_{\rm cfg}$ 为引导系数 `guidance_scale`（[processor_cosmos3.py#L538](../../../lerobot/src/lerobot/policies/cosmos3/processor_cosmos3.py#L538)，[modeling_cosmos3.py#L589](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L589)）。
 
-如果任务需要同时检查“预计会看到什么”和“打算怎样动”，同一轮积分产生的两路输出提供了可对照的轨迹。报告 [§6.2.5](https://arxiv.org/html/2606.02800#S6.SS2.SSS5) 就把预测动作放进模拟器，比较实际渲染与预测视频；其中 LIBERO-10 适配实验单独比较初始化方案。本地[四套任务合训和 LIBERO-10 单独训练](../../../lerobot/docs/source/cosmos3.mdx#L369)对应不同数据范围。
+默认采样网格从 0.999 到 0 等距划分，再按 `sampling_shift=5` 偏移。两个 UniPC 求解器各自维护积分历史，在每个时间步使用同一次联合前向得到的两路速度。即使训练时为动作独立采样噪声水平，推理时两路仍共用同一时间表。LIBERO 默认执行 30 步积分（[modeling_cosmos3.py#L871](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L871)）。
 
-如果想给定完整动作只生成视频，或给定完整视频反推动作，先看[配置入口](../../../lerobot/src/lerobot/policies/cosmos3/configuration_cosmos3.py#L458)。`build_sequence_plan` 虽然列出正向与逆向动力学分支，公开策略只接受 `wam`、单个当前观察和双路注意力；时间因果视频与 EDM 采样会在配置阶段报错。默认 VAE 下，块长还须为 4 的倍数。需要高频读取新观测时，可先缩短执行前缀；需要让动作单向读取特定层的视频特征时，可对照 [[algorithms/world/praxis|Praxis-1 的动作专家]]。
+```text
+联合采样(当前图像, 任务提示词, 可选状态):
+    编码首帧，保留可选状态行，用高斯噪声初始化未来视频和动作
+    for 每个 UniPC 时间步:
+        以任务提示词为条件，同时预测视频速度和动作速度
+        if guidance_scale ≠ 1 且 (guidance_interval 为 None 或时间步严格位于其开区间内):
+            用空提示词再预测一次，分别计算两路引导速度
+        将首帧、状态行和动作补齐通道的速度置零
+        用视频求解器更新视频潜变量
+        用动作求解器更新动作序列
+    移除可选状态行
+    return 动作块, 视频潜变量
+```
+
+### 4.2 动作队列与环境指令
+
+策略的 `predict_action_chunk` 将动作裁回真实维度，返回 `[B,16,10]`。单步接口 `select_action` 只将前 `n_action_steps` 步放入队列，每个控制周期取出一步，队列耗尽后才根据最新观测重新采样。在 20 Hz 下执行完整的 16 步覆盖 0.8 秒，缩短执行前缀即可提高重规划频率（[modeling_cosmos3.py#L269](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L269)）。
+
+策略先对动作做反归一化，LIBERO 环境处理器再将 10 维训练表示转换为 7 维指令。平移增量保持不变，6 维旋转按矩阵的前两列排列，以叉积补出第三列，经奇异值分解（SVD）投影到旋转群后转为 3 维轴角。反归一化后的夹爪开度 $g_{\rm grip}$ 按 $\operatorname{clip}(1-2g_{\rm grip},-1,1)$ 转换（[processor_cosmos3.py#L697](../../../lerobot/src/lerobot/policies/cosmos3/processor_cosmos3.py#L697)；参见 [[algorithms/training/actions|动作表示]]）。
+
+## 5. 实现细节、局限与实验对照
+
+### 5.1 微调参数与检查点加载
+
+默认训练配置冻结 Wan2.2 VAE 和理解分支，更新生成分支及其外围投影。动作输入投影、输出投影与动作模态嵌入组成独立的优化器参数组，学习率为基础学习率的 5 倍。这样可以在保留预训练理解能力的同时，针对目标机器人的动作表示调整输入和输出映射（[modeling_cosmos3.py#L1009](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L1009)，[modeling_cosmos3.py#L166](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L166)）。
+
+> [!WARNING] 从基础权重初始化与恢复微调策略
+> 从基础检查点重新训练动作映射时，设置 `load_action_modules=false` 可跳过动作模块的权重，保留其初始参数。加载完成后该选项自动恢复为 `true`。若在恢复已微调的策略时再次设为 `false`，模型会跳过已经学到的动作映射（[modeling_cosmos3.py#L193](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L193)）。
+
+### 5.2 联合预测的评估与适用范围
+
+联合采样为检查动作与视觉预测的一致性提供了两条时间对齐的轨迹。评估时可开启 `save_predicted_video`，保留每个动作块对应的视频潜变量供解码，再与执行动作后的实际画面逐段比较。关闭保存时，视频 token 仍参与动作预测，每个积分步都需要计算视频速度。
+
+技术报告将预测动作送入模拟器，比较实际渲染画面与预测视频，并在 LIBERO-10 适配实验中比较不同初始化方案（[技术报告 §6.2.5](https://arxiv.org/html/2606.02800#S6.SS2.SSS5)）。LeRobot 的闭环结果分别列出四套 LIBERO 任务联合训练和仅用 LIBERO-10 训练的策略。比较初始化方案时，应先对齐训练数据范围（[cosmos3.mdx#L369](../../../lerobot/docs/source/cosmos3.mdx#L369)）。
+
+> [!NOTE] LeRobot 0.7.2 的策略边界
+> `build_sequence_plan` 列出了给定完整动作预测视频的正向动力学分支，以及给定完整视频反推动作的逆向动力学分支。公开策略仅支持 `wam` 模式、单个当前观测和双路注意力。默认 VAE 要求动作块长度为 4 的倍数，启用视频时间因果注意力或 EDM 采样会在配置阶段报错（[configuration_cosmos3.py#L458](../../../lerobot/src/lerobot/policies/cosmos3/configuration_cosmos3.py#L458)）。若需让动作单向读取特定层的视频特征，可参见 [[algorithms/world/praxis|Praxis-1 的动作专家]]。

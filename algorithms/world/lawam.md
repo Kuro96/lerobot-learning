@@ -1,19 +1,54 @@
-# LaWAM：切断动作损失的梯度后，预测的视觉子目标还有什么用？
+# LaWAM：潜在动作蒸馏与视觉子目标引导的流匹配
+
 [[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/world/index|世界模型卷]] · [[algorithms/world/longwam|下一章：Long-WAM]]
 
-让夹爪把积木推向盒口，未来图像里最有用的信息可能是积木相对边缘的位置。LaWAM 先预测这样一幅**空间特征图**，再让动作头看当前图与预测图之间的变化。默认的 `detach_future_feature=true` 截断一条反向传播路径，动作头在前向计算时仍然读取预测图。替换这幅图会改变动作条件，冻结生成它的参数则只改变训练时谁能更新。
+LaWAM（[Chen 等，2026](https://arxiv.org/abs/2606.15768)）用潜在动作连接世界模型与机器人控制，根据当前观测和任务指令预测动作块末步的空间特征图。这幅预测图既接受示范末帧的监督，又在推理时作为**视觉子目标**，供流匹配动作专家在每一步积分中与当前特征对照。LeRobot 0.7.2 的 `lawam` 策略以 `LaWAMPolicy` 为入口，支持原生权重加载、策略微调与推理（[lawam.mdx#L33](../../../lerobot/docs/source/lawam.mdx#L33)）。
 
-[Chen 等的 LaWAM 论文](https://arxiv.org/abs/2606.15768)把这个接口分两阶段学出来。第一阶段用当前和未来观测反推动作的潜在表示，再让解码器根据当前特征和潜在动作预测未来。第二阶段学习只凭当前观测和指令产生潜在动作，使同一个解码器能在线工作。LeRobot 的 `lawam` 提供[原生权重加载、策略微调和推理](../../../lerobot/docs/source/lawam.mdx#L33)。先从第二阶段的一次微调前向看清三个不同的「动作」。
+## 1. 输入输出与数据契约
 
-## 谁能看到示范的最后一帧
+以 [LIBERO SFT 检查点](https://huggingface.co/jialei02/lawam-libero-sft-lerobot/blob/main/config.json)为例，记批大小为 $B$。两台相机的图像分辨率均为 $256\times256$，其中 `image` 为主视角，`image2` 为腕部视角。每台相机恰有一个角色，潜在动作模型（LAM）所用的 `lam_image_feature` 必须选自主视角，本例取 `image`（[configuration_lawam.py#L197](../../../lerobot/src/lerobot/policies/lawam/configuration_lawam.py#L197)）。
 
-沿用 [LIBERO SFT 检查点](https://huggingface.co/jialei02/lawam-libero-sft-lerobot/blob/main/config.json)的例子：两台相机、每帧 $256\times256$、7 维动作、`action_horizon=8`。`image` 是主视角，`image2` 是腕部视角，`lam_image_feature` 选择 `image`。[角色校验](../../../lerobot/src/lerobot/policies/lawam/configuration_lawam.py#L197)保证每台相机恰有一个角色，世界模型的输入相机必须属于主视角。
+训练样本以当前帧为时间原点，数据集分别解析图像、状态和动作的采样偏移。图像在 0 到 `action_horizon-1` 之间均匀取 `num_video_frames` 个采样点并取整。当预测长度为 8 步、默认采样 2 帧时，图像偏移为 `[0,7]`，状态偏移为 `[0]`，动作偏移为 `[0,…,7]`（[configuration_lawam.py#L260](../../../lerobot/src/lerobot/policies/lawam/configuration_lawam.py#L260)，[factory.py#L64](../../../lerobot/src/lerobot/datasets/factory.py#L64)）。
 
-[图像偏移](../../../lerobot/src/lerobot/policies/lawam/configuration_lawam.py#L260)把 `num_video_frames` 个采样点均匀布置在 0 到 `action_horizon-1` 之间并取整。默认两帧取 `[0,7]`，状态取 `[0]`，动作取 `[0,…,7]`。[数据集工厂](../../../lerobot/src/lerobot/datasets/factory.py#L64)分别解析这三组偏移。到处理器时，时间轴分流：
+| 输入与去向 | 本例形状 | 预处理与可见范围 |
+|---|---|---|
+| 多视角图像与指令 → Qwen3-VL | 每路 `[B,3,256,256]` | 仅取各相机第 0 帧，与指令组成多模态消息（[processor_lawam.py#L278](../../../lerobot/src/lerobot/policies/lawam/processor_lawam.py#L278)） |
+| 主视角图像 → LAM | 训练 `[B,2,3,256,256]`，推理 `[B,3,256,256]` | 复制主视角图像，按 ImageNet 通道统计量归一化。训练读取 `primary_video`，推理读取 `primary_image`；腕部末帧不参与未来特征监督（[processor_lawam.py#L438](../../../lerobot/src/lerobot/policies/lawam/processor_lawam.py#L438)） |
+| 关节状态 → 动作专家 | 仅当前帧 | 默认 `flow_use_state=false`，即使批次包含关节状态，处理器也会忽略该输入（[processor_lawam.py#L450](../../../lerobot/src/lerobot/policies/lawam/processor_lawam.py#L450)） |
+| 示范动作 → 动作专家 | `[B,8,7]` → `[B,50,32]` | 动作按数据集最小值和最大值归一化，沿时间和动作维度补零。标准训练入口读取复数字段 `actions` 及同形状的逐元素掩码 `actions_mask`（[processor_lawam.py#L414](../../../lerobot/src/lerobot/policies/lawam/processor_lawam.py#L414)） |
 
-- [Qwen 输入](../../../lerobot/src/lerobot/policies/lawam/processor_lawam.py#L278)只取各相机的第 0 帧，连同指令构造多模态消息。
-- [潜在动作模型（LAM）输入](../../../lerobot/src/lerobot/policies/lawam/processor_lawam.py#L438)取指定主相机，复制后按 ImageNet 通道统计量归一化。训练读 `primary_video`，推理读 `primary_image`。腕部末帧不会参与世界模型目标。
-- [动作准备](../../../lerobot/src/lerobot/policies/lawam/processor_lawam.py#L414)把示范写入固定宽度和长度的 `actions`，同步创建逐元素的 `actions_mask`。标准训练入口要求的是这个复数字段。
+### 1.1 动作块的有效长度与补齐长度
+
+本例每步动作有 7 个分量，策略一次预测 8 步，内部流匹配网络则为每条轨迹分配 50 个动作 token。外层策略和内部网络对 `action_horizon` 的定义不同，前者表示有效预测长度，后者表示补齐后的序列长度。两层配置的对应关系如下（[modeling_lawam.py#L139](../../../lerobot/src/lerobot/policies/lawam/modeling_lawam.py#L139)）：
+
+| 外层配置 | 默认值 | 含义与内部对应项 |
+|---|---|---|
+| `action_horizon` | 8 | 有效预测步数，传给内部 `effective_action_horizon`，同时确定示范末帧的偏移 |
+| `chunk_size` | 50 | 补齐后的步数，传给内部 `action_horizon` |
+| `flow_action_dim` | 32 | 每步补齐后的动作维度，本例前 7 维对应机器人动作 |
+| `n_action_steps` | 未指定时取 `action_horizon` | 每次规划后入队的步数，本例为 8，至多等于有效预测步数 |
+
+### 1.2 物理时间与目标帧
+
+训练处理器以数据集帧率为采样频率 $f$。动作从 0 编号，`build_time_grid` 给出第 $i$ 步的物理时间 $t_i=i/f$。目标帧对应末步命令的起始时刻，距动作块执行完毕还差一个控制周期。因此，频率从 20 Hz 提高到 25 Hz 时，若要维持 0.40 秒的执行时长，需将预测长度从 8 步改为 10 步（[processor_lawam.py#L563](../../../lerobot/src/lerobot/policies/lawam/processor_lawam.py#L563)，[flowmatching_expert.py#L45](../../../lerobot/src/lerobot/policies/lawam/vlas/flowmatching_expert.py#L45)）。
+
+| 采样频率 | 有效步数 | 末步编号 | 目标帧相对时刻 | 完整动作块执行时长 |
+|---|---:|---:|---|---|
+| 20 Hz | 8 | 7 | $7/20=0.35$ 秒 | $8/20=0.40$ 秒 |
+| 25 Hz | 8 | 7 | $7/25=0.28$ 秒 | $8/25=0.32$ 秒 |
+| 25 Hz | 10 | 9 | $9/25=0.36$ 秒（[test_lawam.py#L661](../../../lerobot/tests/policies/lawam/test_lawam.py#L661)） | $10/25=0.40$ 秒 |
+
+## 2. 模型结构与信息流
+
+LaWAM 分两个阶段学习潜在动作。第一阶段，逆动力学编码器根据当前与未来观测推断两帧之间的运动，世界模型解码器据此从当前特征预测未来特征。第二阶段，策略只凭当前观测和指令估计同一潜在动作，以便在执行时复用解码器。两种潜在动作描述整段运动，而机器人动作逐步指定控制命令。
+
+| 表示 | 本例形状 | 来源 | 用途 |
+|---|---|---|---|
+| 教师潜在动作 $z^\star$ | `[B,1,32]` | 冻结的逆动力学教师读取主视角首末帧 | 提供蒸馏目标 |
+| 策略潜在动作 $\hat z$ | `[B,1,32]` | 聚合 Qwen3-VL 中的潜在动作查询 | 调节世界模型解码器 |
+| 机器人动作 $a$ | `[B,8,7]` | 示范轨迹或动作专家生成并裁剪后的动作块 | 提供动作监督或用于控制 |
+
+在第二阶段的微调中，主视角末帧提供两种监督：它与当前帧共同确定教师潜在动作，其空间特征又是世界模型的预测目标。动作专家在训练和推理时都读取策略自行预测的子目标，因此训练时就能接触到未来特征的预测误差。下图给出了默认配置下三项损失与各分支的关系。
 
 ```mermaid
 flowchart TD
@@ -21,7 +56,7 @@ flowchart TD
     Q --> Z[策略预测的潜在动作]
     Q --> H[完整语义序列]
     I[当前主视角] --> X[当前 DINOv3 特征]
-    F[示范末帧] --> Y[目标 DINOv3 特征]
+    F[主视角示范末帧] --> Y[目标 DINOv3 特征]
     I --> T[冻结的逆动力学教师]
     F --> T
     T --> D[潜在动作蒸馏损失]
@@ -31,71 +66,105 @@ flowchart TD
     W --> P[预测视觉子目标]
     P --> L[未来特征损失]
     Y --> L
-    P -->|默认在此停止梯度| A[动作 DiT]
+    P -->|默认在此停止梯度| A[动作专家 DiT]
     X --> A
     H --> A
-    N[加噪的机器人动作] --> A
+    N[带噪机器人动作] --> A
     A --> R[动作速度损失]
 ```
 
-图中的教师只提供蒸馏标签，真实末帧特征只用于监督。即使训练时已经有一幅完美的未来图，送给动作头的也始终是策略自己预测的子目标。这样动作头在训练时就能接触到预测误差。
+### 2.1 逐帧视觉编码与逆动力学教师
 
-## 三种动作和两组查询
+记当前主视角与示范末帧的空间特征为 $X,Y\in\mathbb R^{B\times256\times768}$。冻结的 DINOv3 将时间轴并入批维度，独立编码每一帧。两帧的特征首次发生显式交互是在逆动力学编码器中，此时单个查询可以同时读取两个时刻的全部图像 token（[vjepa_encoder.py#L23](../../../lerobot/src/lerobot/policies/lawam/lam_core/core/vjepa_encoder.py#L23)，[lam_encoder.py#L105](../../../lerobot/src/lerobot/policies/lawam/lam_core/core/utils/lam_encoder.py#L105)）。
 
-| 对象 | 本例形状 | 由谁产生 | 用途 |
-|---|---|---|---|
-| 教师潜在动作 $z^\star$ | `[B,1,32]` | 当前与未来主视角的逆动力学编码器 | 蒸馏目标 |
-| 策略潜在动作 $\hat z$ | `[B,1,32]` | Qwen 隐藏状态经查询聚合 | 驱动世界解码器 |
-| 机器人动作 $a$ | `[B,8,7]` | 示范或动作头的最终输出 | 监督和控制 |
+| 阶段 | 张量形状 | 计算过程 |
+|---|---|---|
+| 逐帧编码 | `[B,2,3,256,256]` → `[2B,3,256,256]` | 两帧共享 DINOv3 权重，默认读取隐藏状态索引 `-2` |
+| 提取空间特征 | `[B,2,256,768]` | 去掉 1 个分类 token 和 4 个寄存器 token，每帧保留 $16\times16=256$ 个 768 维图像 token |
+| 时空编码 | `[B,512,1024]` | 将特征投影至 1024 维，加入时空位置编码，展平时间轴与空间网格 |
+| 查询聚合 | `[B,513,1024]` | 查询先通过交叉注意力读取 512 个图像 token，再拼接到序列末尾，经过 24 层编码。默认掩码允许同模态互读，查询可读取全部模态（[modules.py#L157](../../../lerobot/src/lerobot/policies/lawam/lam_core/core/utils/modules.py#L157)） |
+| 查询输出 | `[B,1,32]` | 只取序列末尾的查询输出，投影至 32 维 |
 
-### 教师路径：`quantized` 保存的是连续向量
+> [!NOTE] 教师输出 `quantized` 的含义
+> 教师通过 `get_latent_action` 调用 `VAEQuantizer.inference`，对查询取均值、归一化并线性映射。返回字段 `quantized` 保存的是连续高斯后验的均值 $\mu$，计算中没有离散码本查找。微调时，教师输出脱离计算图后再复制为蒸馏目标 $z^\star$（[lam_model.py#L125](../../../lerobot/src/lerobot/policies/lawam/lam_core/core/lam_model.py#L125)，[vq.py#L40](../../../lerobot/src/lerobot/policies/lawam/lam_core/core/vq.py#L40)，[lawam.py#L449](../../../lerobot/src/lerobot/policies/lawam/vlas/lawam.py#L449)）。
 
-文件名 [`vjepa_encoder.py`](../../../lerobot/src/lerobot/policies/lawam/lam_core/core/vjepa_encoder.py#L23) 容易引起误解。这里实际构造冻结的 DINOv3。它把 `[B,2,3,256,256]` 展成 `[2B,3,256,256]` **逐帧**编码，默认取隐藏状态索引 `-2`，去掉 1 个分类位置和 4 个寄存器位置，保留每帧 $16\times16=256$ 个 768 维特征，恢复成 `[B,2,256,768]`。两帧第一次显式交互发生在后续的[逆动力学编码器](../../../lerobot/src/lerobot/policies/lawam/lam_core/core/utils/lam_encoder.py#L105)中。
+### 2.2 时空位置编码
 
-教师先把图像特征投影到 1024 维，加入时空位置编码。[查询先交叉读取全部 512 个图像位置](../../../lerobot/src/lerobot/policies/lawam/lam_core/core/utils/modules.py#L157)，随后与它们拼成 513 个位置，经过 24 层编码。默认模态掩码允许同模态互读，查询行可以读全部模态。最后只取末尾的查询输出并投影到 32 维。
-
-[`get_latent_action`](../../../lerobot/src/lerobot/policies/lawam/lam_core/core/lam_model.py#L125)将这个结果交给 `VAEQuantizer.inference`。尽管输出键叫 `quantized`，[当前实现](../../../lerobot/src/lerobot/policies/lawam/lam_core/core/vq.py#L40)对查询求均值、归一化、线性映射后直接返回高斯后验均值 $\mu$。没有离散码本查找。训练蒸馏时，[教师输出会脱离梯度图并复制](../../../lerobot/src/lerobot/policies/lawam/vlas/lawam.py#L449)，默认以均方误差拟合该连续目标。
-
-### 时空位置编码的一处对称性
-
-[逆动力学编码器](../../../lerobot/src/lerobot/policies/lawam/lam_core/core/utils/lam_encoder.py#L105)对配置中的完整帧数使用三维编码，单帧回退使用二维编码。[三维实现](../../../lerobot/src/lerobot/policies/lawam/lam_core/core/utils/pos_embs.py#L43)默认把 1024 维预算分成时间 512、行 256、列 256。三个向量分别从第 0 维写起，在末尾补零到 1024，再逐元素相加。用 $P_d$ 表示宽度为 $d$ 的正余弦编码，$Z$ 表示右侧补零：
+输入帧数与配置一致时，逆动力学编码器分别对帧序号 $t$、行号 $h$ 和列号 $w$ 编码，默认维度依次为 512、256 和 256。若多帧编码器只接收一帧，则回退到二维编码。记 $P_d$ 为 $d$ 维正余弦编码，$Z$ 表示在向量右侧补零至 1024 维，三维编码为（[lam_encoder.py#L105](../../../lerobot/src/lerobot/policies/lawam/lam_core/core/utils/lam_encoder.py#L105)，[pos_embs.py#L43](../../../lerobot/src/lerobot/policies/lawam/lam_core/core/utils/pos_embs.py#L43)）：
 
 $$
 E(t,h,w)=Z(P_{512}(t))+Z(P_{256}(h))+Z(P_{256}(w)).
 $$
 
-因此前 256 维含三轴之和，接下来的 256 维只含时间，后 512 维没有额外位置项。在方形网格里，`(t,2,5)` 与 `(t,5,2)` 的**这份附加编码**相同。原因是行列用相同频率且逐元素相加。[二维解码器使用的版本](../../../lerobot/src/lerobot/policies/lawam/lam_core/core/utils/pos_embs.py#L93)同样从索引 0 开始相加。要区分这两个位置，还能依赖上游视觉特征本身携带的空间信息。若做位置消融，需区分原图编码器和这一级附加坐标。
+> [!NOTE] 行列互换时的对称性
+> 三个向量均从第 0 维开始相加，前 256 维包含三轴之和，接下来的 256 维只含时间项，后 512 维为零。由于行列使用相同频率，方形网格上 `(t,2,5)` 与 `(t,5,2)` 的附加编码相同。解码器的二维编码也从第 0 维开始相加。上游视觉特征仍可区分这两个位置，因此位置消融应分别考察视觉编码器和这一级附加坐标（[pos_embs.py#L93](../../../lerobot/src/lerobot/policies/lawam/lam_core/core/utils/pos_embs.py#L93)）。
 
-### 策略路径：16 个占位符怎样得到一个潜在动作
+### 2.3 多模态查询与策略潜在动作
 
-[处理器恢复](../../../lerobot/src/lerobot/policies/lawam/latent_world/processor_utils.py#L45)按模型来源和版本载入文本处理器。若聊天模板只存在于分词器上，就将其传给外层处理器。随后把潜在动作占位符注册为特殊词元，查询实际 ID。这样，后面的分组逻辑可以在展开的序列中按一个 ID 寻找所有位置。
+Qwen3-VL 的输入依次为主视角图像、任务指令与 8 个潜在动作查询、腕部图像、策略提示与 8 个动作查询。两组查询都使用占位符 `<ACT_PH>`，按出现顺序分组后分别注入两套可训练向量。由于语言主干采用因果注意力，两组查询均可读取主视角与指令，只有第二组能读取腕部图像（[vlm_adapter.py#L74](../../../lerobot/src/lerobot/policies/lawam/latent_world/vlm_adapter.py#L74)，[batch_utils.py#L25](../../../lerobot/src/lerobot/policies/lawam/latent_world/batch_utils.py#L25)）。
 
-[消息顺序](../../../lerobot/src/lerobot/policies/lawam/latent_world/vlm_adapter.py#L74)是「主视角 → 指令和 8 个潜在动作查询 → 腕部图 → 策略提示和 8 个动作查询」。两组都使用 `<ACT_PH>`；[按出现顺序分组](../../../lerobot/src/lerobot/policies/lawam/latent_world/batch_utils.py#L25)后，分别注入两套可训练向量。前一组查询在因果语言主干里读到主视角和指令；后一组还可读腕部图。把相机从主视角改成腕部视角，会同时改变查询能用的证据与世界模型可选的输入。
+语言主干默认保留 Qwen 的前 16 层。记展开后的序列长度为 $L$，完整隐藏状态为 $H\in\mathbb R^{B\times L\times2048}$。策略在 `_run_vlm_stage` 中取出第一组查询对应的 `[B,8,2048]` 张量用于估计潜在动作，同时保留完整的 $H$，使动作专家能够读取两组查询及其余所有有效 token（[qwen3vl.py#L84](../../../lerobot/src/lerobot/policies/lawam/vlas/qwen3vl.py#L84)，[lawam.py#L414](../../../lerobot/src/lerobot/policies/lawam/vlas/lawam.py#L414)）。
 
-[本地按配置保留 Qwen 语言主干前 16 层](../../../lerobot/src/lerobot/policies/lawam/vlas/qwen3vl.py#L84)。设完整输出为 $H\in\mathbb R^{B\times L\times2048}$。[`_run_vlm_stage`](../../../lerobot/src/lerobot/policies/lawam/vlas/lawam.py#L414)只从第一组取出 `[B,8,2048]` 交给 [`VLMToLAMQFormer`](../../../lerobot/src/lerobot/policies/lawam/vlas/lawam.py#L128)。后者用一个可学习的 32 维查询，通过 8 头交叉注意力读这 8 个位置，做残差、前馈和归一化，输出 $\hat z$。完整的 $H$ 则保留下来供动作专家读取。第二组查询只是 $H$ 的一部分，动作头还看得到其他有效位置。
+潜在动作聚合模块 `VLMToLAMQFormer` 用一个可学习的 32 维查询，通过 8 头交叉注意力汇总第一组的 8 个隐藏状态，再经残差连接、前馈网络和归一化得到 $\hat z$。未来预测入口要求 $\hat z$ 的查询轴长度为 1。两组查询各占 8 个 token，机器人动作的预测步数则由 `action_horizon` 独立指定（[lawam.py#L128](../../../lerobot/src/lerobot/policies/lawam/vlas/lawam.py#L128)，[lawam.py#L493](../../../lerobot/src/lerobot/policies/lawam/vlas/lawam.py#L493)）。
 
-因此 `num_action_queries=8`、`flow_action_num_queries=8`、`lam_num_queries=1` 各司其职。恰好预测 8 步动作与查询数量没有绑定关系。未来预测入口会[显式检查潜在动作的查询轴长度为 1](../../../lerobot/src/lerobot/policies/lawam/vlas/lawam.py#L493)。
+| 查询配置 | 默认值 | 作用 |
+|---|---:|---|
+| `num_action_queries` | 8 | Qwen 第一组查询数，决定潜在动作聚合模块读取的 token 数 |
+| `flow_action_num_queries` | 8 | Qwen 第二组查询数，决定腕部图像之后的动作查询数 |
+| `lam_num_queries` | 1 | 逆动力学编码器的查询数，与机器人动作块的预测步数独立 |
 
-## 从 32 维运动描述恢复 256 个空间位置
+> [!NOTE] 占位符识别与相机角色
+> 文本处理器按模型来源和版本加载。若仅分词器保存了聊天模板，外层处理器会沿用该模板。注册 `<ACT_PH>` 为特殊 token 后，处理器按其实际 ID 在展开的序列中定位全部占位符。将一台相机从主视角改为腕部视角，既会使第一组查询失去该路图像，也会缩小 LAM 可选的相机范围（[processor_utils.py#L45](../../../lerobot/src/lerobot/policies/lawam/latent_world/processor_utils.py#L45)）。
 
-记当前和目标特征为 $X,Y\in\mathbb R^{B\times256\times768}$。策略预测
+### 2.4 视觉子目标的条件解码
+
+潜在动作 $\hat z$ 概括整段运动，当前特征 $X$ 则保留物体在空间中的分布。以将积木推向盒口为例，动作专家需要根据积木与盒口边缘的相对位置确定推动方向。世界模型（LaWM）的解码器 $D_\theta$ 将运动条件作用于当前特征图的每个空间 token，预测末帧特征 $\widehat Y$：
 
 $$
 \widehat Y=D_\theta(X,\hat z).
 $$
 
-解码器[把 $X$ 投影到 1024 维并加二维位置编码](../../../lerobot/src/lerobot/policies/lawam/lam_core/core/utils/lam_decoder.py#L136)，把 $\hat z$ 单独投影到 `[B,1024]`。每个 [AdaLN 块](../../../lerobot/src/lerobot/policies/lawam/lam_core/core/utils/lam_decoder.py#L61)用这个条件产生六组参数，注意力与前馈分支各用一套平移、缩放、门控。以注意力子层为例：
+解码器将 $X$ 投影至 1024 维并加入二维位置编码，同时将 $\hat z$ 单独投影为 `[B,1024]`。每个自适应层归一化（AdaLN）块据此生成六组参数，注意力与前馈分支各使用一组缩放、平移和门控向量。记第 $l$ 层输入为 $X_l$，以注意力子层为例（[lam_decoder.py#L136](../../../lerobot/src/lerobot/policies/lawam/lam_core/core/utils/lam_decoder.py#L136)，[lam_decoder.py#L61](../../../lerobot/src/lerobot/policies/lawam/lam_core/core/utils/lam_decoder.py#L61)）：
 
 $$
 U=(1+s(\hat z))\odot\operatorname{LN}(X_l)+b(\hat z),\qquad
 X'_l=X_l+g(\hat z)\odot\operatorname{Attn}(U,U,U).
 $$
 
-同一组运动条件广播到所有空间位置。不同位置的输入包含各自的图像特征和附加坐标，自注意力又允许远距离的信息交换，所以一个全局向量也能引导不同位置产生不同变化。末层把特征投影回 768 维，返回 `[B,1,256,768]`，策略去掉单一时间维获得 $\widehat Y$。一次解码只给一个未来时刻的特征图。要判断积木中途是否绕过障碍，仅凭这一张终点特征图会丢失路径信息。
+缩放、平移和门控向量沿空间轴广播。各处的图像特征与坐标不同，自注意力又能在远距离的图像区域之间交换信息，所以同一运动条件可以引起不同的局部变化。末层将特征投影回 768 维，返回 `[B,1,256,768]`。策略去掉长度为 1 的时间轴后得到 $\widehat Y$，其中只包含一个未来时刻的信息。
 
-### 截断的是哪条梯度
+### 2.5 动作专家的交替注意力
 
-[策略前向](../../../lerobot/src/lerobot/policies/lawam/vlas/lawam.py#L652)按本地默认权重计算
+动作专家将完整的 $H$ 投影至 768 维，按当前特征 $X$、预测特征 $\widehat Y$、投影后的 $H$ 的顺序拼接成 `[B,512+L,768]` 的条件序列。默认 `flow_use_state=false`、`flow_num_target_vision_tokens=-1`，因此查询序列仅由 50 个带噪动作 token 组成，隐藏维度为 1024（[flowmatching_expert.py#L414](../../../lerobot/src/lerobot/policies/lawam/vlas/flowmatching_expert.py#L414)）。
+
+动作专家 `AlternateVLDiT` 在偶数层使用交叉注意力，在奇数层使用动作自注意力。各交叉注意力层接收同一条完整条件序列，按层选择视觉或语义掩码，再与原始填充掩码取交集。默认 `flow_attend_text_every_n_blocks=2`，16 层从 0 编号，每 4 层重复一次下列模式（[cross_attention_dit.py#L383](../../../lerobot/src/lerobot/policies/lawam/vlas/cross_attention_dit.py#L383)）：
+
+| 层编号 | 可读取的内容 | 作用 |
+|---|---|---|
+| 0、4、8、12 | $H$ 中的有效 token | 结合指令与多视角上下文确定任务 |
+| 1、5、9、13 | 有效动作 token | 在各动作步之间交换任务信息 |
+| 2、6、10、14 | $X$ 与 $\widehat Y$ 的 512 个空间 token | 对照当前布局与视觉子目标 |
+| 3、7、11、15 | 有效动作 token | 将视觉变化传递给其他动作步 |
+
+## 3. 训练目标与损失细节
+
+### 3.1 流匹配时间与动作速度监督
+
+物理时间 $t_i$ 描述动作在控制序列中的执行时刻，流匹配时间 $\tau$ 描述带噪动作沿插值路径的进度。默认每条轨迹独立抽取一个标量 $b\sim\mathrm{Beta}(1.5,1)$，同一轨迹的各步共享 $\tau$。记 $\epsilon$ 为与补齐后的示范动作 $a$ 同形状的标准高斯噪声，则插值状态与目标速度分别为（[flowmatching_expert.py#L330](../../../lerobot/src/lerobot/policies/lawam/vlas/flowmatching_expert.py#L330)）：
+
+$$
+\tau=0.999(1-b),\qquad x_\tau=(1-\tau)\epsilon+\tau a,\qquad v^\star=a-\epsilon.
+$$
+
+当 $\tau$ 从 0 增至 1 时，$x_\tau$ 从噪声移向示范动作。训练时，只要某一步有任一有效通道，该步就能参与动作自注意力。速度损失则逐元素计算预测速度 $\hat v$ 与 $v^\star$ 的平方误差，将掩码选出的误差之和除以全批有效标量数，分母下限为 1。本例每条完整示范的有效区为前 8 步的前 7 维，共 $8\times7=56$ 个标量（[flowmatching_expert.py#L524](../../../lerobot/src/lerobot/policies/lawam/vlas/flowmatching_expert.py#L524)）。
+
+> [!WARNING] 回合末尾的补齐与机器人编号
+> 1. **时间补齐**：`_prepare_actions` 按输入张量的实际步数和动作维度生成 `actions_mask`，未合并数据集的 `pad.time.action`。若回合末尾已用重复值补足 8 步，重复部分也会计入监督（[processor_lawam.py#L424](../../../lerobot/src/lerobot/policies/lawam/processor_lawam.py#L424)，参见 [[algorithms/training/sampling|时间窗与采样]]）。
+> 2. **机器人编号**：`embodiment_id` 决定按机器人类别选用的动作投影，LIBERO 示例取 25。速度损失的掩码还要乘以 `embodiment_id != 0`，因此编号为 0 的样本对该项的分子和分母均无贡献，仍可参与未来特征和蒸馏监督（[flowmatching_expert.py#L69](../../../lerobot/src/lerobot/policies/lawam/vlas/flowmatching_expert.py#L69)）。
+
+### 3.2 联合损失与梯度路径
+
+微调同时约束机器人动作的速度、末帧的空间特征和策略预测的潜在动作。后两项默认都采用均方误差，权重 `perceptual_weight` 与 `lam_encoder_distill_weight` 均为 0.1。记 $\operatorname{sg}$ 为停止梯度算子，它在前向计算中保留输入数值，反向传播时导数为零。默认总损失为（[lawam.py#L652](../../../lerobot/src/lerobot/policies/lawam/vlas/lawam.py#L652)）：
 
 $$
 \mathcal L=
@@ -104,58 +173,91 @@ $$
 +0.1\,\operatorname{MSE}(\hat z,z^\star).
 $$
 
-$\operatorname{sg}$ 保留输入数值，反传导数为零。假设三个原始分量依次为 0.30、0.80、0.20，则 `loss_total` 为 0.40。返回字典保留原始分量，`loss_vlm` 固定为零。这个零表示没有额外的语言建模损失；共享 Qwen 仍能从下列路径学习：
+例如，若三项原始损失依次为 0.30、0.80 和 0.20，则 `loss_total` 为 $0.30+0.1\times0.80+0.1\times0.20=0.40$。返回字典保留各项加权前的数值。`loss_vlm` 固定为零，表示微调没有额外的语言建模损失，Qwen 主干仍可通过下列路径获得梯度。
 
-| 来源 | 默认可以沿哪些边更新 |
-|---|---|
-| 动作速度误差 | 动作专家、语义投影、完整 $H$ 所连接的可训练主干参数 |
-| 未来特征误差 | 世界解码器、生成 $\hat z$ 的聚合模块和主干 |
-| 蒸馏误差 | 生成 $\hat z$ 的聚合模块和主干；教师固定 |
-
-[冻结策略](../../../lerobot/src/lerobot/policies/lawam/latent_world/runtime/freeze_policy.py#L88)先冻结 LAM，再按 `unfreeze_lam_decoder` 重新打开解码器参数。[`detach_future_feature`](../../../lerobot/src/lerobot/policies/lawam/vlas/lawam.py#L526)只作用于送往动作头的那一份 $\widehat Y$。例如关闭该截断，即便解码器权重仍冻结，动作误差也可以通过它对输入的导数改变 $\hat z$。反过来，若保留截断并把 `perceptual_weight` 置零，解码器便失去了这两项对其参数的有效训练信号。
-
-另两个开关的效果也不同。`enable_loss_distill=false` 跳过逆动力学教师，保留前向预测。`future_prediction=false` 则在[共享编码阶段](../../../lerobot/src/lerobot/policies/lawam/vlas/lawam.py#L579)让 $\widehat Y=X$，未来特征损失置零。动作头此时收到两份当前特征，视觉序列的长度仍为 512。由此可以区分「预测质量」「动作梯度去向」和「动作头能否读到预测」三种实验问题。
-
-## 动作专家交替看什么
-
-[动作头](../../../lerobot/src/lerobot/policies/lawam/vlas/flowmatching_expert.py#L414)先把整个 $H$ 投影到 768 维，再将条件按 `[当前 X，预测 Ŷ，投影后的 H]` 拼成 `[B,512+L,768]`。默认 `flow_use_state=false`，`flow_num_target_vision_tokens=-1`，动作查询序列只有 50 个位置，每个 1024 维。实际喂给策略的关节状态在这套配置下会被[处理器忽略](../../../lerobot/src/lerobot/policies/lawam/processor_lawam.py#L450)。
-
-[`AlternateVLDiT`](../../../lerobot/src/lerobot/policies/lawam/vlas/cross_attention_dit.py#L383)在同一条条件序列上换掩码。默认 `flow_attend_text_every_n_blocks=2`，16 层从 0 编号，每 4 层重复一次：
-
-| 层 | 查询读取的内容 | 作用 |
+| 损失项 | 默认反向传播路径 | 可更新的参数 |
 |---|---|---|
-| 0、4、8、12 | $H$ 中的有效位置 | 从语义与多视角上下文确定任务 |
-| 1、5、9、13 | 有效动作位置 | 在动作时间轴上交换信息 |
-| 2、6、10、14 | $X$ 与 $\widehat Y$ 的 512 个位置 | 对照当前布局与预测子目标 |
-| 3、7、11、15 | 有效动作位置 | 把视觉变化传给其他动作位置 |
+| 动作速度误差 | 从动作专家经语义投影回传至完整的 $H$ | 动作专家、语义投影与主干中的可训练参数 |
+| 未来特征误差 | 从 $\widehat Y$ 经世界模型解码器回传至 $\hat z$ | 解码器、潜在动作聚合模块与主干中的可训练参数 |
+| 潜在动作蒸馏误差 | 从 $\hat z$ 回传至第一组查询的隐藏状态 | 潜在动作聚合模块与主干中的可训练参数；教师固定 |
 
-掩码与原始文本填充掩码取交集。实现把完整条件张量传入各交叉注意力层，变的是可见性。若取 $L=256$、批量 1，以 FP32 计，单份条件张量占 $(512+256)\times768\times4=2.25$ MiB，其中一幅预测图占 0.75 MiB，32 维潜在动作仅占 128 字节。默认[重复两次动作训练](../../../lerobot/src/lerobot/policies/lawam/vlas/lawam.py#L679)后，拼接条件按同一精度约占 4.5 MiB。相比之下，256 像素的单张 RGB 图恰好也有 $3\times256^2=196{,}608$ 个标量，与 $256\times768$ 相同。计算节省的主要来源是只预测一个特征时刻、只解码一次，随后复用条件。
+**停止梯度只作用于传给动作专家的那一份 $\widehat Y$**。默认 `detach_future_feature=true` 时，动作速度误差仍可经 $H$ 更新主干，未来特征误差也仍可训练解码器。若保持这一设置并将 `perceptual_weight` 置零，解码器就会同时失去动作速度误差和未来特征误差提供的训练信号（[lawam.py#L526](../../../lerobot/src/lerobot/policies/lawam/vlas/lawam.py#L526)）。
 
-训练还有一项容易遗漏的代价：共享编码先提取主视频特征，蒸馏教师的 `get_latent_action` 内又调用一次视觉编码。上线时[推理入口](../../../lerobot/src/lerobot/policies/lawam/vlas/lawam.py#L748)只为当前主图提取特征并解码一次，省去教师路径。与 [[algorithms/world/longwam|Long-WAM]] 的多步未来视频去噪相比，这里重复计算集中在动作专家。
+> [!NOTE] 参数冻结与输入梯度
+> 参数冻结决定优化器可以更新哪些权重。策略先冻结整个 LAM，默认再按 `unfreeze_lam_decoder=true` 解冻解码器。若保留冻结的解码器并关闭梯度截断，动作速度误差仍可通过解码器对输入的导数回传至 $\hat z$，从而更新产生潜在动作的网络（[freeze_policy.py#L88](../../../lerobot/src/lerobot/policies/lawam/latent_world/runtime/freeze_policy.py#L88)）。
 
-## 50 个位置、8 个动作、两种时间
+## 4. 推理与闭环执行
 
-[配置映射](../../../lerobot/src/lerobot/policies/lawam/modeling_lawam.py#L139)把外层 `chunk_size=50` 传给内部 `action_horizon`，外层 `action_horizon=8` 传给内部 `effective_action_horizon`。因此训练时 `[B,8,7]` 会补成 `[B,50,32]`；默认只监督每条样本前 $8\times7=56$ 个标量。动作查询的时间掩码由每步是否有任一有效通道决定，损失则按逐元素掩码求均值。以 FP32 计，单份 `[50,32]` 占 6,400 字节，原始 `[8,7]` 仅 224 字节。即使有效动作很短，投影和大部分隐藏张量仍按 50 项分配。
+### 4.1 子目标复用与 Euler 积分
 
-这里有两个会改变实际监督量的边界：
+每次重规划时，策略从当前多视角图像和指令计算 $H$ 与 $\hat z$，用 DINOv3 编码当前主视角，再解码一次得到 $\widehat Y$。动作专家在整个积分过程中复用这些条件。默认引导系数为 1，10 步显式 Euler 积分每步计算一次速度，沿正时间方向加上 $0.1\hat v$，并将有效时间范围以外的动作重新清零（[lawam.py#L748](../../../lerobot/src/lerobot/policies/lawam/vlas/lawam.py#L748)，[flowmatching_expert.py#L580](../../../lerobot/src/lerobot/policies/lawam/vlas/flowmatching_expert.py#L580)）。
 
-1. [`_prepare_actions`](../../../lerobot/src/lerobot/policies/lawam/processor_lawam.py#L424)按输入张量的实际长度和宽度标记有效区，未合并数据集的 `pad.time.action`。如果回合末尾已经用重复值补满 8 步，重复部分仍落在有效区内。采样策略见 [[algorithms/training/sampling|时间窗与采样]]。
-2. [速度损失](../../../lerobot/src/lerobot/policies/lawam/vlas/flowmatching_expert.py#L524)另乘 `embodiment_id != 0`。编号 0 对动作损失的分子和分母都无贡献，仍可参与未来特征和蒸馏监督。LIBERO 示例使用 25；编号还决定[按机器人类别选择的动作投影](../../../lerobot/src/lerobot/policies/lawam/vlas/flowmatching_expert.py#L69)。
+```text
+predict_action_chunk(当前多视角图像, 指令, 采样频率, 机器人编号):
+    H, ẑ ← 编码图文并聚合第一组查询
+    X ← DINOv3(当前主视角图像)
+    Ŷ ← 世界模型解码器(X, ẑ)
+    条件序列 ← 拼接(X, Ŷ, 语义投影(H))
+    物理时间网格 ← [i / 采样频率，i = 0, ..., 49]
+    有效掩码 ← 图文填充掩码与仅前 8 步有效的动作掩码
+    x ← 标准高斯噪声 [B, 50, 32]
+    x[:, 8:, :] ← 0
+    for j = 0, ..., 9:
+        τ ← j / 10
+        v̂ ← 动作专家(x, τ, 物理时间网格, 条件序列, 有效掩码, 机器人编号)
+        x ← x + 0.1 × v̂
+        x[:, 8:, :] ← 0
+    动作块 ← x[:, :8, :]                 # [B, 8, 32]
+    return 动作块[:, :, :7]             # [B, 8, 7]
+```
 
-**物理时间**告诉模型第 $i$ 个动作对应何时。[`build_time_grid`](../../../lerobot/src/lerobot/policies/lawam/vlas/flowmatching_expert.py#L45)取 $t_i=i/f$，从 0 编号；[训练处理器](../../../lerobot/src/lerobot/policies/lawam/processor_lawam.py#L563)从数据集 FPS 取得 $f$。在 20 Hz 下，第 7 项是 0.35 秒，完成 8 个控制周期用时 0.40 秒。换为 25 Hz 且仍取 8 步，第 7 项改为 0.28 秒。若意图维持 0.40 秒的控制周期总长，应配成 10 步，此时图像目标在 $9/25=0.36$ 秒，可对照[数据集偏移案例](../../../lerobot/tests/policies/lawam/test_lawam.py#L661)。
+> [!NOTE] 引导系数与占位特征
+> 当 `flow_cfg_guidance_scale` 取值不等于 1 时，每步积分还要计算第二路速度。该分支只将 $\widehat Y$ 替换为可学习的占位特征，保留当前图像与语言条件。两路速度之差反映替换子目标对动作的影响。默认训练丢弃概率 `flow_cfg_drop_prob=0`，调整引导系数前应核对检查点训练时占位特征是否获得过监督（[flowmatching_expert.py#L623](../../../lerobot/src/lerobot/policies/lawam/vlas/flowmatching_expert.py#L623)）。
 
-**流匹配时间**告诉模型当前动作混入多少噪声。默认每条轨迹[抽同一个时间](../../../lerobot/src/lerobot/policies/lawam/vlas/flowmatching_expert.py#L330)，令 $b\sim\mathrm{Beta}(1.5,1)$：
+### 4.2 动作裁剪与执行队列
 
-$$
-\tau=0.999(1-b),\qquad x_\tau=(1-\tau)\epsilon+\tau a,\qquad v^\star=a-\epsilon.
-$$
+流匹配动作头先按有效步数截取 `[B,8,32]`，外层策略的 `predict_action_chunk` 再按机器人动作维度裁至 `[B,8,7]`。单步接口 `select_action` 在队列为空时预测整块，将前 `n_action_steps` 步入队，每个控制周期返回一步。若在 20 Hz 下执行全部 8 步，策略每 0.40 秒才根据新观测更新一次视觉子目标（[modeling_lawam.py#L294](../../../lerobot/src/lerobot/policies/lawam/modeling_lawam.py#L294)）。
 
-推理时[起始噪声](../../../lerobot/src/lerobot/policies/lawam/vlas/flowmatching_expert.py#L580)也按 `[B,50,32]` 准备，有效时间以外的部分清零。10 步 Euler 积分每次加 $0.1\hat v$ 并重新清零无效位置。默认引导系数为 1，每步算一次。若改用其他系数，第二路[仅把预测图换成可学习的占位特征](../../../lerobot/src/lerobot/policies/lawam/vlas/flowmatching_expert.py#L623)，保留当前图和语言；两路速度之差表示子目标带来的变化。默认训练丢弃概率为 0，改变引导系数前应核对检查点怎样训练了占位特征。
+> [!WARNING] LIBERO 夹爪命令的两次阈值判断
+> LIBERO 配方先在归一化空间将夹爪分量按 `>=0.5` 映射为 1 或 0，再对动作反归一化。此后，夹爪值严格大于 `0.5` 时输出 `+1`，否则输出 `-1`。两次比较对等号的处理不同，且阈值分属两个数值空间，迁移夹爪量纲时需分别核对（[processor_lawam.py#L597](../../../lerobot/src/lerobot/policies/lawam/processor_lawam.py#L597)）。
 
-流头先返回 `[B,8,32]`，[策略包装器](../../../lerobot/src/lerobot/policies/lawam/modeling_lawam.py#L294)再裁到 `[B,8,7]`，`select_action` 按 `n_action_steps` 排队。LIBERO 配方[在反归一化前后分别处理夹爪](../../../lerobot/src/lerobot/policies/lawam/processor_lawam.py#L597)：先以 `>=0.5` 映射到 0 或 1，再用反归一化后的值与 `0.5` 做严格大于比较，产生 `-1/+1` 命令。换夹爪量纲时应重新核对这两个比较所在的空间。
+## 5. 实现细节、局限与实验对照
 
-## 从论文复现到本地检查点
+### 5.1 论文与发布检查点的差异
 
-[论文架构与物理时间附录](https://arxiv.org/abs/2606.15768)和发布权重有两处值得单独记录。论文把逆动力学编码器、解码器都写成 24 层；[本地配置](../../../lerobot/src/lerobot/policies/lawam/configuration_lawam.py#L87)与上面的 LIBERO 检查点均为编码器 24 层、解码器 12 层。重建权重结构时按检查点选层数。论文式 (6) 按 $T=\operatorname{round}(\Delta f)$ 对齐不同频率，时间标号从 1 开始；本地的有效长度显式配置，时间标号从 0 开始。迁移数据时需分别对齐动作长度、图像末帧和物理时间编码。
+复现 [LaWAM 论文](https://arxiv.org/abs/2606.15768)时，网络层数应与待加载的检查点一致，训练目标则需按训练阶段区分。跨帧率迁移还涉及动作步数、目标图像的末帧偏移和动作的物理时间编码。即使两段轨迹的总时长相同，采用不同的时间编号起点也会使同一步对应的时刻相差一个采样周期。
 
-论文第一阶段还使用状态预测辅助项与 KL 正则。[本地 LAM 类保留状态预测头](../../../lerobot/src/lerobot/policies/lawam/lam_core/core/lam_model.py#L99)，策略微调的[总损失](../../../lerobot/src/lerobot/policies/lawam/vlas/lawam.py#L716)只组合动作、未来特征和潜在动作蒸馏三项。研究第一阶段的训练配方可查[上游 LaWAM](https://github.com/RLinf/LaWAM)。若部署目标是完全跳过未来表示的生成，可对照 [[algorithms/world/jepa|VLA-JEPA 的训练辅助目标]]；LaWAM 的取舍是多保留一次解码，让动作专家在每次去噪时都看得到预测的空间变化。
+| 对照项 | 论文 | LeRobot 0.7.2 与 LIBERO SFT 检查点 |
+|---|---|---|
+| 世界模型层数 | 逆动力学编码器与解码器均为 24 层 | 编码器 24 层、解码器 12 层（[configuration_lawam.py#L87](../../../lerobot/src/lerobot/policies/lawam/configuration_lawam.py#L87)） |
+| 物理时间 | 式 (6) 按目标时长 $\Delta$ 和频率 $f$ 计算 $T=\operatorname{round}(\Delta f)$，从 1 开始编号 | 显式配置有效动作步数，从 0 开始编号 |
+| 训练目标 | 第一阶段还使用状态预测辅助项与 KL 正则，训练配方见[上游 LaWAM](https://github.com/RLinf/LaWAM) | LAM 保留状态预测头，策略微调仅组合动作速度、未来特征与潜在动作蒸馏三项损失（[lam_model.py#L99](../../../lerobot/src/lerobot/policies/lawam/lam_core/core/lam_model.py#L99)，[lawam.py#L716](../../../lerobot/src/lerobot/policies/lawam/vlas/lawam.py#L716)） |
+
+### 5.2 张量规模与计算开销
+
+以批大小 $B=1$、语义序列长度 $L=256$ 为例，一幅预测特征图有 $256\times768$ 个标量，恰好与一幅 RGB 图像的 $3\times256^2=196{,}608$ 个标量相同。虽然潜在动作只有 32 维，动作专家实际读取的是解码后的整幅特征图。下表统一按 FP32 估算各张量的存储量。
+
+| 张量 | 形状或计算方式 | 存储量 |
+|---|---|---:|
+| 潜在动作 | `[1,32]` | 128 字节 |
+| 单幅预测特征图 | `[256,768]` | 0.75 MiB |
+| 单份条件序列 | `[768,768]` | $(512+256)\times768\times4\,\mathrm{B}=2.25\,\mathrm{MiB}$ |
+| 动作训练中重复两次的条件序列 | `repeated_diffusion_steps=2` | 4.5 MiB |
+| 原始示范动作 | `[8,7]` | 224 字节 |
+| 补齐后的动作 | `[50,32]` | 6,400 字节 |
+
+训练时，共享编码阶段先提取主视角视频特征，蒸馏教师又在 `get_latent_action` 中对视频编码一次。动作训练默认沿批维度重复两份条件、示范和掩码，分别采样噪声与流匹配时间。即使只有 8 个有效动作步，输入投影和大部分隐藏张量仍按 50 个动作 token 分配（[lawam.py#L679](../../../lerobot/src/lerobot/policies/lawam/vlas/lawam.py#L679)）。
+
+推理时省去逆动力学教师，只预测一个未来时刻并复用一次解码的结果。与 [[algorithms/world/longwam|Long-WAM]] 对未来视频进行多步去噪相比，LaWAM 的重复计算集中在动作专家。单幅子目标也限制了可表达的路径信息：积木从障碍物两侧绕行都可能到达盒口，仅凭终点特征图难以区分中途经过的路线。
+
+### 5.3 视觉子目标的消融对照
+
+评估视觉子目标时，可以分别考察教师监督对预测质量的影响、动作损失的反向传播路径，以及动作专家对预测特征的依赖。前两项改变训练信号，第三项直接改变动作专家读取的视觉内容。以默认配置为基准，每次改变一个开关，可得到以下对照（[lawam.py#L579](../../../lerobot/src/lerobot/policies/lawam/vlas/lawam.py#L579)）：
+
+| 配置变化 | 训练信号的变化 | 动作专家读取的视觉条件 |
+|---|---|---|
+| `enable_loss_distill=false` | 跳过逆动力学教师与蒸馏损失，保留未来特征监督 | 当前特征与预测子目标 |
+| `detach_future_feature=false` | 允许动作速度误差经子目标回传至解码器及其输入 | 当前特征与预测子目标 |
+| `future_prediction=false` | 令 $\widehat Y=X$，未来特征损失置零 | 两份当前特征，视觉序列仍有 512 个 token |
+
+若目标是考察推理时子目标本身的作用，可固定模型权重、当前观测与初始噪声，比较使用预测特征和重复当前特征时生成的动作块。若部署时希望完全省去未来表示的生成，可对比阅读 [[algorithms/world/jepa|VLA-JEPA 的训练辅助目标]]。LaWAM 在每次重规划时保留一次解码，使动作专家在各步积分中都能利用预测的空间变化。
