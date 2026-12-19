@@ -2,48 +2,75 @@
 
 [[../index|书架]] · [[architecture/index|架构书]] · [[architecture/atlas|按注册名查源码]]
 
-同一条示范可以训练动作回归器、生成模型、进度估计器，或作为经验进入强化学习。区分它们的第一步，是写出学习时可用的信息和执行时可用的信息。再看误差如何归约，哪些参数因此改变，下一次真实观测何时有机会纠偏。
+同一批机器人示范既可用于行为克隆、条件生成与离散词元预测，也可结合阶段进度估计做样本加权，或作为经验进入强化学习与潜空间规划。分析这些算法时，可沿四个维度拆分：部署时可用的观测条件、训练时优化的目标与归约方式、推理时必须执行的计算路径，以及触发下一次闭环决策的时机。
 
-## 七卷目录
+## 全书目录（九卷与附录，共 56 章）
 
-| 卷 | 章节 | 主要问题 |
+| 分卷 | 章节数 | 核心内容 |
 |---|---:|---|
-| 一　[[algorithms/foundations/index\|基础与范式演进]] | 7 | 为什么同一批示范可以对应不同目标？怎样比较算法？ |
-| 二　[[algorithms/imitation/index\|模仿学习]] | 5 | 动作块、条件潜变量、扩散、量化和人工纠错分别解决什么问题？ |
-| 三　[[algorithms/vla/index\|视觉、语言与动作]] | 16 | 大模型的图文表示怎样变成连续控制或可解码的动作词元？ |
-| 四　[[algorithms/world/index\|世界模型与视频动作模型]] | 8 | 预测未来能给动作学习提供什么？推理时哪些视频计算仍须执行？ |
-| 五　[[algorithms/rl/index\|强化学习与规划]] | 4 | 如何用历史交互、自举价值和候选轨迹选择动作？ |
-| 六　[[algorithms/reward/index\|奖励与数据质量]] | 5 | 如何估计事件、进度、成功，再将信号送回策略学习？ |
-| 七　[[algorithms/training/index\|数据、优化与控制方法]] | 14 | 采样、坐标、视觉、数值、时序和评测如何改变最终结果？ |
+| 第一卷　[[algorithms/foundations/index\|算法底座]] | 4 | 训练风险与损失归约、五种动作表示、扩散与流匹配统一视角、多模态注意力与 KV 缓存 |
+| 第二卷　[[algorithms/imitation/index\|模仿学习]] | 5 | 条件变分动作块（ACT）、条件扩散（Diffusion Policy）、残差码本（VQ-BeT）、多任务 DiT 与 DAgger |
+| 第三卷　[[algorithms/vla/index\|视觉语言动作模型（VLA）]] | 16 | 双专家流匹配、动作分词、跨本体适配，以及语言推理与动作生成的联合训练 |
+| 第四卷　[[algorithms/world/index\|世界模型与视频动作模型]] | 8 | 表征预测、视频辅助监督、潜在动作子目标、长历史记忆与视频-动作联合建模 |
+| 第五卷　[[algorithms/rl/index\|强化学习与潜空间规划]] | 4 | 潜空间模型预测控制（TD-MPC）、最大熵连续-离散策略（SAC）、经验回放与人工介入强化学习（HIL-SERL） |
+| 第六卷　[[algorithms/reward/index\|奖励建模与数据加权]] | 5 | 成功分类器、阶段对齐进度（SARM）、前缀似然进度（TOPReward）、轨迹比较（RoboMeter）与进度加权（RA-BC） |
+| 第七卷　[[algorithms/training/index\|数据、优化与微调]] | 6 | 锚点采样与流式池、归一化统计、视觉预处理、动作参考系、混合精度优化与冻结/LoRA 适配 |
+| 第八卷　[[algorithms/control/index\|推理调度与真机控制]] | 5 | 实时动作分块（RTC）、异步队列调度、分层语言规划、运动学逆解与真机底层控制 |
+| 第九卷　[[algorithms/evaluation/index\|实验设计与评测]] | 2 | 可控对比实验设计、闭环成功率统计、Wilson 置信区间与配对检验 |
+| 附录　[[algorithms/appendix/index\|演进时间线]] | 1 | 2011—2026 年研究进展与 LeRobot 工程接入双时间线 |
 
-每卷都有独立目录和阅读顺序。分卷按问题组织，例如 TD-MPC 放在规划卷，VLA-JEPA 放在世界模型卷，DAgger 放在模仿学习卷。实际选择策略时可对照 [[architecture/atlas|31 个策略注册名]]；其中两个 Cosmos 3 变体合读一章。RTC、RA-BC 和 DAgger 分别改变生成或执行、样本贡献、数据收集。
+各卷按算法问题组织，例如 TD-MPC 归入强化学习与潜空间规划卷，VLA-JEPA 归入世界模型卷，DAgger 归入模仿学习卷。实际查验策略注册名与实现入口时，可对照 [[architecture/atlas|31 个策略注册名]]（其中两个 Cosmos 3 变体合为一章）。
 
-## 沿时间与研究问题阅读
+## 策略范式总览
 
-1. **示范之外，策略会去哪里？**　从 [[algorithms/imitation/dagger|DAgger]] 看状态分布，再看 [[algorithms/rl/hil|HIL-SERL]] 与 [[algorithms/reward/weighting|RA-BC]] 如何利用不同反馈。
-2. **能否直接预测一段运动？**　从 [[algorithms/imitation/act|ACT]] 的并行查询到 [[algorithms/imitation/diffusion|条件去噪]]、[[algorithms/imitation/vqbet|局部码本]] 和 [[algorithms/imitation/multitask|多任务 DiT]]。
-3. **图文先验怎样进入控制？**　从 [[algorithms/vla/pi0|π0]] 读到 [[algorithms/vla/pi05|π0.5]]，再比较 [[algorithms/vla/fast|FAST]] 和 [[algorithms/vla/nat|NAT]] 的生成顺序。
-4. **未来视觉要预测到什么程度？**　对照 [[algorithms/world/jepa|表征预测]]、[[algorithms/world/fastwam|训练期视频监督]]、[[algorithms/world/praxis|逐步读取视频层]] 与 [[algorithms/rl/tdmpc|为规划服务的潜状态]]。
-5. **怎样让新动作及时接上旧动作？**　对照 [[algorithms/control/rtc|实时分块]]、[[algorithms/control/scheduling|队列与插值]] 和 [[algorithms/control/planning|语言子任务切换]]。
+“采用 Transformer”“属于 VLA”与“预测未来视频”分别描述网络结构、输入模态与预测目标，三者可同时成立。比较不同算法时，宜剥离模型名称，按学习目标、推理开销与核心假设对照：
 
-精确年月与工程提交见 [[algorithms/appendix/timeline|双时间线]]。希望快速建立横向认识，可以先读 [[algorithms/index|范式对照]]，再从差异最大的两列选择专章。
+| 范式路线 | 训练时的核心目标 | 单次决策的计算过程 | 适用前提与核心假设 |
+|---|---|---|---|
+| [[algorithms/imitation/act\|ACT]] | 动作块重建与条件潜变量 KL 正则 | 单次并行解码，随后队列执行或时间集成 | 局部连续运动可由固定时间查询与共享潜变量概括 |
+| [[algorithms/imitation/diffusion\|Diffusion Policy]] | 观测条件下的轨迹去噪 | 多步迭代去噪并截取可执行片段 | 不同初始噪声可覆盖同一观测下的多条可行路径 |
+| [[algorithms/imitation/vqbet\|VQ-BeT]] | 残差码本重建、离散分类与连续残差 | 选择离散动作码并叠加连续偏移 | 示范中存在可复用的局部动作模式 |
+| [[algorithms/imitation/multitask\|Multi-Task DiT]] | 语言条件下的扩散或流匹配目标 | 按训练目标选用对应采样器与积分步 | 语言条件能够区分同一场景中的不同操作目标 |
+| 连续 VLA（如 [[algorithms/vla/pi0\|π0]]） | 图文条件下的动作速度场或端点误差（部分含语言损失） | 预填充图文前缀，多步迭代动作专家 | 预训练图文表征可与高精度连续控制协同迁移 |
+| 离散 VLA（如 [[algorithms/vla/fast\|π0-FAST]]、[[algorithms/vla/nat\|NAT-VLA]]） | 动作 token 的自回归条件概率 | 逐词解码并反变换为连续动作 | 离散压缩可在有限词元长度内保留关键接触事件 |
+| 世界与视频动作模型（如 [[algorithms/world/fastwam\|Fast-WAM]]） | 视觉未来表征/视频与动作的联合或分支目标 | 视依赖关系仅编码当前帧或同步生成未来潜视频 | 未来视觉预测提供的动力学约束可改善动作泛化 |
+| [[algorithms/rl/tdmpc\|TD-MPC]] | 潜状态动力学一致性、奖励与价值回归 | 潜空间展开候选动作序列并按回报排序 | 短期潜动力学与末端价值可可靠区分候选轨迹 |
+| [[algorithms/rl/sac\|SAC]] | 最大熵软价值、策略与自动温度调节 | 从连续高斯分布采样，可选拼接离散夹爪头 | 离策略经验重用与熵探索可带来长期回报提升 |
 
-## 常用符号与容易混淆的术语
+上述路线在源码层面存在重要交汇：Multi-Task DiT 在同一 DiT 主干上支持扩散与流匹配两类目标（[modeling_multi_task_dit.py#L101](../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L101)）；TD-MPC 可配置直接执行策略或进入潜空间规划（[modeling_tdmpc.py#L125](../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L125)）；Gaussian Actor 将动作与对数概率返回给独立算法层完成更新（[modeling_gaussian_actor.py#L113](../../lerobot/src/lerobot/policies/gaussian_actor/modeling_gaussian_actor.py#L113)）。
 
-各论文沿用自己的符号，具体定义以章节为准。下表适合跨卷阅读时查阅。
+## 按研究问题与排查目标阅读
 
-| 名称 | 在本书中的含义 | 需要一起核对的量 |
+1. **状态分布偏移与人类反馈**：从 [[algorithms/imitation/dagger|DAgger]] 的在线纠错采集出发，对照 [[algorithms/rl/hil|HIL-SERL]] 的强化学习接入与 [[algorithms/reward/weighting|RA-BC]] 的离线进度加权。
+2. **动作块的多模态表示**：顺读 [[algorithms/imitation/act|ACT]]、[[algorithms/imitation/diffusion|Diffusion Policy]]、[[algorithms/imitation/vqbet|VQ-BeT]] 与 [[algorithms/imitation/multitask|Multi-Task DiT]]。
+3. **图文先验与动作接口**：以 [[algorithms/vla/pi0|π0]] 和 [[algorithms/vla/pi05|π0.5]] 掌握连续双专家范式，再对照 [[algorithms/vla/fast|π0-FAST]] 与 [[algorithms/vla/nat|NAT-VLA]] 的频域/时域离散化权衡。
+4. **未来视觉的监督与计算边界**：在 [[algorithms/world/index|世界模型卷]] 中辨析 [[algorithms/world/jepa|表征预测]]、[[algorithms/world/fastwam|训练期视频监督]]、[[algorithms/world/lawam|截断梯度子目标]] 与 [[algorithms/world/praxis|逐层视频读取]]。
+5. **低延迟与动作块衔接**：结合 [[algorithms/control/rtc|实时动作分块]]、[[algorithms/control/scheduling|异步调度与插值]] 与 [[algorithms/control/planning|分层语言规划]]。
+
+## 常见异常的对照实验入口
+
+| 观察到的现象 | 优先设计的对照实验 | 可区分的根因 |
 |---|---|---|
-| 观测 $o_t$、状态 $s_t$ | 相机、关节、环境字段，或模型内部状态 | 量纲、顺序、生成时刻、可见历史 |
-| 动作 $a_t$、动作块 $A$ | 单条目标与按时间排列的多条目标 | 是位置、速度还是增量，参考值来自哪一帧 |
-| 批量 $B$、长度 $H$、宽度 $D$ | 常见动作形状为 `[B,H,D]` | 时间填充和无效关节分别掩码 |
-| 预测长度、执行长度 | 一次生成多少、打算取其中多少步 | 是否含过去的动作、实际消费到第几步 |
-| 锚点 | 数据窗口起始参照，或恢复相对动作的状态 | 该章使用的是行号、时刻还是位姿 |
-| 前缀 | 已知指令与图像、已生成词元，或将执行的旧动作 | 是否可缓存、是否受梯度更新、何时失效 |
-| 流时间、控制时间 | 从噪声到样本的数值路径，以及外界的物理时刻 | 积分方向、步长、FPS 和等待延迟 |
-| 微批、更新、回合 | 一次前后向、一轮参数更新和一次连续交互 | 梯度累积、跳过更新和重置边界 |
-| 奖励、进度、价值 | 即时反馈、任务推进程度和未来回报估计 | 输出单位、折扣、终止和计算窗口 |
+| 单步预测准确，整段轨迹逐渐漂移 | 固定权重，仅调节执行长度与重观测频率 | 增量误差累积与闭环反馈延迟 |
+| 更改语言指令后仍执行原目标 | 固定图像并配对两条冲突指令，检查实际提示与有效 token | 任务分布捷径与条件管线损坏 |
+| 离线重建良好，迁移到新机体即失败 | 按名称核对状态/动作顺序、单位、坐标系与掩码，再测编解码 | 具身映射错误与策略泛化不足 |
+| 离线回放正常，轻微扰动即失效 | 分别统计正常起点与受扰/纠错起点的成功率 | 示范覆盖不足与恢复能力缺陷 |
+| 预测视频清晰但控制精度差 | 固定动作损失尺度，分离视频辅助梯度与前向条件依赖 | 视觉生成质量与可控表征信息 |
 
-## 怎样复核一个结论
+详细的变量控制、独立试验单位与统计检验方法见 [[algorithms/evaluation/research|可控策略比较]] 与 [[algorithms/evaluation/metrics|评测指标]]。
 
-先固定数据身份和处理器，再对照输入、掩码、损失分母和动作队列。举例：[[algorithms/foundations/objectives|全 1 权重为什么仍改变损失]]解释了 2.6 和 5 从哪里来；[[architecture/journeys|架构案例]]把同一例子追到评分表、训练器和恢复点。最后用 [[algorithms/evaluation/research|实验设计]] 与 [[algorithms/evaluation/metrics|评测指标]] 分开验证离线误差、闭环成功和实际延迟。
+## 常用符号与术语约定
+
+各模型专章遵循自身论文章节符号并在章首明确定义；跨卷阅读时可参照下表核对易混概念：
+
+| 术语与符号 | 在本书中的含义 | 核对要点 |
+|---|---|---|
+| 观测 $o_t$、状态 $s_t$ | 相机图像、本体关节与环境字段，或模型内部潜状态 | 量纲、字段顺序、采样时刻与历史长度 |
+| 动作 $a_t$、动作块 $A$ | 单步控制命令与按时间排列的动作序列 | 绝对位置、相对锚点还是逐步增量 |
+| 批大小 $B$、长度 $H$、维度 $D$ | 常见动作张量形状为 `[B, H, D]` | 时间补齐掩码与无效动作维度掩码须区分 |
+| 预测长度、执行长度 | 单次规划步数与实际入队消费步数 | 是否含历史步、实际消费到哪一列 |
+| 锚点 | 数据窗口采样起点，或恢复相对动作的参考状态 | 对应帧号、时刻还是末端位姿 |
+| 前缀 | 已知图文提示、已生成 token，或已承诺执行的旧动作 | 是否可缓存、是否截断梯度、何时失效 |
+| 流时间、控制时间 | 从噪声到数据的数值积分进度，与外界物理时刻 | 噪声所在端点（0 或 1）、积分方向与控制频率 |
+| 微批、更新步、回合 | 单次前后向、梯度累积后的一次参数更新与一次完整交互 | 梯度累积步数、跳过更新与回合重置边界 |
+| 奖励、进度、价值 | 即时反馈标量、任务完成比例与折扣未来回报估计 | 数值尺度、折扣因子、终止掩码与时间窗口 |

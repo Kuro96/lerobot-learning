@@ -1,23 +1,23 @@
-# 第五卷 · 强化学习与规划
+# 第五卷 · 强化学习与潜空间规划
 
-[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/world/index|上一卷：世界模型]] · [[algorithms/reward/index|下一卷：奖励]]
+[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/world/index|上一卷：世界模型]] · [[algorithms/reward/index|下一卷：奖励建模]]
 
-同一条动作记录，监督学习可以直接用它做标签。用它估计长期收益时，还要知道这一步得到多少奖励、走到哪个状态、是否结束、动作来自策略还是人工干预。先看 [[architecture/reinforcement|采集端和训练端之间传什么]]，再读更新规则。
+监督学习直接将示范动作作为拟合目标；当策略需要优化长期累计回报时，每条交互转移还必须完整携带状态 $s_t$、实际执行动作 $a_t$、即时奖励 $r_t$、真实后继状态 $s_{t+1}$ 与终止标志 $d_t$，并在存在人工介入时区分动作来源。建议先结合 [[architecture/reinforcement|采集端与学习端通信协议]] 厘清数据流，再读本卷各章。
 
-1. [[algorithms/rl/tdmpc|TD-MPC 与 FOWM]]　学习潜状态、奖励和价值，展开候选动作序列，用短期预测接上末端估值。区分训练自举和规划估值。
-2. [[algorithms/rl/sac|高斯策略与 SAC]]　最大熵目标、重参数化、双价值估计、温度以及离散夹爪分支。
-3. [[algorithms/rl/replay|经验回放]]　环形缓冲、相邻状态、采样比例和人工样本来源如何进入目标。
-4. [[algorithms/rl/hil|HIL-SERL]]　人工介入、成功信号、终止与超时、在线更新和离线示范怎样协作。
+## 章节目录
 
-## 一次更新里的四个检查点
+1. [[algorithms/rl/tdmpc|TD-MPC]]　潜空间动力学、奖励与价值联合学习，区分训练期基于真实后继的自举与规划期基于潜展开的候选估值。
+2. [[algorithms/rl/sac|高斯策略与 SAC]]　最大熵目标、重参数化采样、双 critic 估值、自动温度调节以及独立 Double DQN 离散夹爪分支。
+3. [[algorithms/rl/replay|经验回放]]　环形缓冲布局、相邻状态索引、离线/在线混合采样比例与人工介入样本的权重构造。
+4. [[algorithms/rl/hil|HIL-SERL]]　成功分类器、离线示范、在线人工接管、终止与超时区分，以及采集-训练异步协作。
 
-| 要追踪的量 | 可造成偏差的条件 |
+## 一次强化学习更新的四处核对点
+
+| 关键量 | 容易引入系统性偏差的条件 |
 |---|---|
-| $a_t$ | 机器提出动作后被人工替换，回放仍使用机器的原始提议 |
-| $s_{t+1}$ | 只保留介入帧，又用下一条存储记录代替真实后继 |
-| $r_t$ | 夹爪成本另存一列，更新时使用的批次未携带该列 |
-| 末端自举 | 把外部时限和任务已结束的转移使用同一掩码 |
+| 动作 $a_t$ | 策略提议动作被人工接管替换，但写入回放的仍是原始提议动作 |
+| 后继状态 $s_{t+1}$ | 过滤仅保留人工介入帧后，误将缓冲中下一条物理记录当作真实后继 |
+| 奖励 $r_t$ | 夹爪惩罚保存在辅助字典中，部分更新批次因未加载该字典而丢失惩罚项 |
+| 终止与超时掩码 | 将外部步数截断（超时）与任务真正终止混用同一 `done` 掩码，破坏末端自举 |
 
-这些检查必须结合具体代码路径。`tdmpc` 的学习与规划入口位于策略实现，`gaussian_actor` 的策略分布和 `sac` 的更新规则则由不同对象持有。对照 [[architecture/atlas|注册名与工厂]] 和 [[architecture/contracts|两种过渡数据]]。
-
-若人工接管之后只重新训练模仿策略，参见 [[algorithms/imitation/dagger|DAgger]]。若通过得分改变示范权重，转到 [[algorithms/reward/weighting|RA-BC]]。
+在 LeRobot 0.7.2 的实现分工中，`tdmpc` 的学习与规划入口位于策略类内部，而 `gaussian_actor` 仅持有策略分布与在线离散头，critic、目标网络与温度更新归属 `SACAlgorithm`（参见 [[architecture/atlas|注册名与工厂]] 与 [[architecture/contracts|两种过渡数据]]）。若人工接管仅用于补充模仿学习数据或按进度重加权，可对照 [[algorithms/imitation/dagger|DAgger]] 与 [[algorithms/reward/weighting|RA-BC]]。

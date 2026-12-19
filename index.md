@@ -8,7 +8,7 @@
 
 - **[[overview|入门：从机器人数据到真机部署]]**　用八节建立第一张全局图，认识数据、策略、训练与执行。
 - **[[architecture/index|第一册 · LeRobot 架构书]]**　32 章。从系统边界出发，读到扩展、故障定位与源码地图。
-- **[[algorithms/index|第二册 · LeRobot 算法书]]**　七卷 59 章。从训练目标读到模仿学习、视觉语言动作模型、世界模型、强化学习、奖励与控制方法。
+- **[[algorithms/index|第二册 · LeRobot 算法书]]**　九卷与附录共 56 章。从算法底座读到模仿学习、视觉语言动作模型、世界模型、强化学习、奖励建模、训练优化、真机控制与实验评测。
 - **[[architecture/atlas|按名字查实现]]**　29 个一级 Python 子目录、23 个命令入口、31 个策略注册名、4 个奖励模型。
 - **[[algorithms/appendix/timeline|按时间查演进]]**　并排阅读研究问题的演进和 LeRobot 的接入、重构与修正。
 
@@ -42,7 +42,7 @@
 
 ## 使用这组笔记
 
-用 Obsidian 打开 `lerobot-learning/` 整个目录，从本页进入。章节顶部提供书架、所属目录与顺读入口；文中的横向链接连接相同问题的其他解法。按文件名查找时，`algorithms/vla/lingbot` 与 `algorithms/world/lingbot` 分别指 LingBot-VLA 2.0 和 LingBot-VA。
+用 Obsidian 打开 `lerobot-learning/` 整个目录，从本页进入。章节顶部提供书架、所属目录与顺读入口；文中的横向链接连接相同问题的其他解法。按文件名查找时，`algorithms/vla/lingbot_vla2` 与 `algorithms/world/lingbot_va` 分别指 LingBot-VLA 2.0 和 LingBot-VA。
 
 源码基线为 [LeRobot 0.7.2 · 7b8becc3678ce997f3ed942d2f46db538642b266](https://github.com/huggingface/lerobot/tree/7b8becc3678ce997f3ed942d2f46db538642b266)，阅读日期为 2026-12-19。论文与技术报告用来解释研究动机，当前行为按该版本的实现分支说明。章节中的手算例子和建议实验都与论文报告的结果分开。
 

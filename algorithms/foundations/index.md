@@ -1,23 +1,20 @@
-# 第一卷 · 基础与范式演进
+# 第一卷 · 算法底座
 
 [[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/imitation/index|下一卷：模仿学习]]
 
-第一遍阅读从同一条示范出发，分别改变标签表示、损失和生成过程。第二遍带着一个具体模型回来，核对它的时间方向、输入可见性和归约方式。
+本卷提炼全书后续模型反复复用的四项数学与计算底座：训练风险与归约分母、动作轨迹表示、连续生成（扩散与流匹配），以及多模态注意力与 KV 缓存。初次阅读建议按序通读以建立统一分析框架；阅读具体模型专章时，也可随时回到本卷核对归约方式、流时间方向与注意力可见性。
 
-## 七章顺读
+## 章节目录
 
-1. [[algorithms/appendix/timeline|两条时间线]]　从 2011 年 DAgger 到视频动作模型。将研究发表和仓库接入时间分开，查找一次接口变化的工程原因。
-2. [[algorithms/foundations/objectives|训练究竟在平均什么]]　从条件均值、条件中位数推到有效元素、逐样本归约和重要性加权。
-3. [[algorithms/foundations/representations|一条抓取轨迹的五种表示]]　同一段腕关节和夹爪运动，分别看绝对量、差分、码本、频谱和流式解码。
-4. [[algorithms/foundations/flow|流匹配的两种时间方向]]　用同一对端点手算训练目标、速度与 Euler 更新。
-5. [[algorithms/foundations/attention|多模态注意力]]　从五个位置的可见性矩阵，推到位置编码、双专家、缓存与条件归一化。
-6. [[algorithms/index|范式对照]]　用条件、监督、部署计算和反馈时机比较模型；分辨梯度隔离和前向依赖。
-7. [[algorithms/evaluation/research|一次可解释的策略比较]]　安排受扰起点、配对初始状态和可复算的指标，分离恢复能力与抵达概率。
+1. [[algorithms/foundations/objectives|训练目标与损失归约]]　从期望风险与多模态回归出发，推导有效元素平均与逐样本平均的本质差异（全书关于全 1 权重改变损失的唯一主讲章），并分析回合长度覆盖、样本加权与重采样。
+2. [[algorithms/foundations/representations|动作轨迹的五种表示]]　以同一段含平滑关节与突变夹爪的抓取轨迹为主线，比较坐标选择、整块连续预测、残差码本、频域压缩（FAST）与流式神经量化（NAT）的重建精度与交付延迟。
+3. [[algorithms/foundations/flow|流匹配与连续生成]]　衔接扩散去噪与条件流匹配，对比 LeRobot 中 `NOISE_AT_ONE` 与 `NOISE_AT_ZERO` 两种时间约定、显式 Euler 误差来源及前缀条件引导。
+4. [[algorithms/foundations/attention|多模态注意力与 KV 缓存]]　从分块可见性矩阵出发，推导加法偏置、有效位置编号与 RoPE、双专家注意力共享、前缀缓存复用的充要条件与条件归一化。
 
-## 三个可以手算的问题
+## 核心问题速览
 
-- 两个样本各有 8 个与 2 个有效元素，误差为 1 与 9。为什么两条合法归约分别得到 2.6 与 5？再沿 [[architecture/training|训练器]] 查看哪条调用选中了哪个分母。
-- 一个动作专家以 $t=1$ 表示噪声。另一模型以 $t=0$ 表示噪声。若共用相同 Euler 循环，哪些量需要同时变换？对读 [[algorithms/vla/pi0|π0]] 和 [[algorithms/vla/evo1|Evo-1]]。
-- 一个未来视频分支可以接收动作梯度，但部署时可以移除；另一个分支切断动作梯度，部署时仍须运行。沿 [[algorithms/world/fastwam|Fast-WAM]] 与 [[algorithms/world/lawam|LaWAM]] 画出具体信息路径。
+- **损失归约分母**：两样本分别有 8 个与 2 个有效元素、均值误差为 1 与 9 时，全批有效元素平均得 2.6，逐样本平均得 5（详见 [[algorithms/foundations/objectives|第 1 章]] 与 [[architecture/training|训练循环]]）。
+- **流时间坐标变换**：当两个模型分别以 $t=1$ 和 $t=0$ 表示纯噪声并共享积分器时，插值权重、目标速度符号、时间条件与步长方向必须同步变换（对比 [[algorithms/vla/pi0|π0]] 与 [[algorithms/vla/evo1|Evo-1]]）。
+- **前向依赖与梯度隔离**：未来分支在训练期接收梯度但在部署期可剪除，与切断动作梯度但前向仍须运行，对应不同的计算图结构（详见 [[algorithms/world/index|世界模型卷]] 的统一推导）。
 
-进入 [[algorithms/imitation/index|模仿学习卷]] 时，先固定示范，再改变动作预测方法。
+进入 [[algorithms/imitation/index|第二卷：模仿学习]] 后，将在固定示范数据的前提下，依次考察动作块回归、扩散、离散码本、多任务语言调制与在线纠错采集。
