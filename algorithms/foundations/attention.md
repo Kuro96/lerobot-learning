@@ -1,6 +1,6 @@
 # 多模态注意力：哪些信息可见，哪些计算可以缓存
 
-[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/foundations/index|基础卷]] · [[algorithms/foundations/comparisons|下一章：范式对照]]
+[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/foundations/index|基础卷]] · [[algorithms/index|下一章：范式对照]]
 
 把相机图像、语言、机器人状态和一段加噪动作接在一起，最关键的设计是决定每一行查询能看见哪些键。这个选择同时决定监督信息会不会泄漏，以及去噪的下一步能否复用前缀计算。
 
@@ -61,7 +61,7 @@ $$
 - 反向中，动作损失的梯度能否沿键和值进入语言主干？
 - 优化器是否包含这些参数，它们是否被冻结？
 
-前缀在前向中看不到后缀，动作损失仍可通过读取前缀的路径影响主干。只有结合参数冻结、梯度截断和优化器参数组，才能判断训练时哪些知识会改变。参见 [[algorithms/vla/fineart|FineART-VLA]] 与 [[algorithms/methods/adaptation|参数适配]]。
+前缀在前向中看不到后缀，动作损失仍可通过读取前缀的路径影响主干。只有结合参数冻结、梯度截断和优化器参数组，才能判断训练时哪些知识会改变。参见 [[algorithms/vla/fineart|FineART-VLA]] 与 [[algorithms/training/adaptation|参数适配]]。
 
 ## 5. 为什么可以只算一次前缀
 

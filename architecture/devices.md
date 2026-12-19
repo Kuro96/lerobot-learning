@@ -73,7 +73,7 @@ Damiao 和 Robstride 的 `Goal_Position` 接受度数。`Kp`、`Kd` 写入驱动
 | [Damiao.sync_read_all_states](../../lerobot/src/lerobot/motors/damiao/damiao.py#L667) | 向选定电机发刷新请求，按 `recv_id` 收集反馈，更新位置、速度、力矩等缓存。缺回复时警告并返回该电机上次状态的副本。 |
 | [Robstride._batch_refresh](../../lerobot/src/lerobot/motors/robstride/robstride.py#L924) | 上次反馈距今短于 [20 ms](../../lerobot/src/lerobot/motors/robstride/tables.py#L121) 时跳过主动查询；其余通过 `CAN_CMD_CLEAR_FAULT` 请求状态，再处理到达的消息。丢包也沿用缓存。 |
 
-因此 100 Hz 的读取循环里，一对相邻读数完全相同可能源于缓存。20 ms 决定何时再发查询；连续丢包时，返回值可以更旧。两条总线的 [Damiao 校准写入](../../lerobot/src/lerobot/motors/damiao/damiao.py#L746) 和 [Robstride 校准写入](../../lerobot/src/lerobot/motors/robstride/robstride.py#L949) 均以本地缓存为主，零位操作另有入口。串口的“硬件寄存器逐项比对”不能直接套到这两种驱动上。控制器如何使用反馈、选择增益和保持目标，见 [[algorithms/methods/control|真机控制与限幅]]。
+因此 100 Hz 的读取循环里，一对相邻读数完全相同可能源于缓存。20 ms 决定何时再发查询；连续丢包时，返回值可以更旧。两条总线的 [Damiao 校准写入](../../lerobot/src/lerobot/motors/damiao/damiao.py#L746) 和 [Robstride 校准写入](../../lerobot/src/lerobot/motors/robstride/robstride.py#L949) 均以本地缓存为主，零位操作另有入口。串口的“硬件寄存器逐项比对”不能直接套到这两种驱动上。控制器如何使用反馈、选择增益和保持目标，见 [[algorithms/control/control|真机控制与限幅]]。
 
 [Damiao 量程表](../../lerobot/src/lerobot/motors/damiao/tables.py#L98)还能解释为什么同一段总线录制换型号解读后，位置看似正常，速度却异常。DM4310 与 DM4340 的位置上限都是 12.5 rad；速度上限分别是 30 和 8 rad/s，力矩上限分别是 10 和 28 N·m。若速度码对应正向半量程，两套配置还原的速度约为 15 和 4 rad/s。对照 [OpenArm 主臂的映射](../../lerobot/src/lerobot/teleoperators/openarm_leader/config_openarm_leader.py#L46)，同一条总线上肩部、肘部、腕部就会出现多种型号。
 

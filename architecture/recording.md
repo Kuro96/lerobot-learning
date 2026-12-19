@@ -83,4 +83,4 @@ flowchart TD
 
 回到开头的 40° 目标。如果回放起始肘角是 20°，同样的 5° 限幅将给出 25°。保存目标让驱动可以按当前状态重新限幅，也意味着起点、单位、限幅配置和节拍共同决定轨迹。通用回放虽读了观测，恒等步骤并不会比较示范状态与实测状态来纠偏。
 
-若表里是 `ee.x` 等末端字段，SO 驱动只收集以 `.pos` 结尾的键。此时应沿[手机回放示例](../../lerobot/examples/phone_to_so100/replay.py#L56)追踪：它显式恢复 `InverseKinematicsEEToJoints`，首帧由观测初始化，之后用上次解作为初猜。要判断相同末端路径为什么出现不同关节轨迹，接着看 [[algorithms/methods/kinematics|运动学、旋转与逆解]]。定位目标被改写的步骤，见 [[algorithms/methods/control|真机控制与限幅]]。
+若表里是 `ee.x` 等末端字段，SO 驱动只收集以 `.pos` 结尾的键。此时应沿[手机回放示例](../../lerobot/examples/phone_to_so100/replay.py#L56)追踪：它显式恢复 `InverseKinematicsEEToJoints`，首帧由观测初始化，之后用上次解作为初猜。要判断相同末端路径为什么出现不同关节轨迹，接着看 [[algorithms/control/kinematics|运动学、旋转与逆解]]。定位目标被改写的步骤，见 [[algorithms/control/control|真机控制与限幅]]。

@@ -77,7 +77,7 @@ flowchart LR
 
 ### 3. 在共享边界验证完整输出
 
-[predict_chunk](../../lerobot/src/lerobot/inference/prediction.py#L132) 接受预处理后的批次。普通模式直接 `predict_action_chunk(prepared)`；RTC 先验证并重建模型坐标的前缀，调用时另带延迟与前缀。guided 的上下文允许内部开启梯度，原因见 [[algorithms/methods/rtc|RTC 的速度修正]]。
+[predict_chunk](../../lerobot/src/lerobot/inference/prediction.py#L132) 接受预处理后的批次。普通模式直接 `predict_action_chunk(prepared)`；RTC 先验证并重建模型坐标的前缀，调用时另带延迟与前缀。guided 的上下文允许内部开启梯度，原因见 [[algorithms/control/rtc|RTC 的速度修正]]。
 
 | 位置 | 示例形状 | 约束 |
 |---|---|---|
@@ -109,7 +109,7 @@ flowchart LR
 
 开启编译后，[本地预热次数](../../lerobot/src/lerobot/inference/rtc.py#L155) 在启用 RTC 时至少为三，覆盖无前缀、有前缀零延迟、有前缀正延迟的调用。预热结果供下一次预热使用，跳过正式合并；完成时 [重置策略及动作处理器](../../lerobot/src/lerobot/inference/rtc.py#L625)，把请求时限从启动预算切回正常预算，再置 `ready`。就绪时队列仍可能为空。控制线程应分别检查 `ready`、`failed` 和 `dispatch_allowed()`。
 
-默认本地预算为启动 120 秒、动作请求 10 秒、观测年龄 5 秒、语言 120 秒、动作耗尽宽限 1 秒。没有保持能力时，[本地引擎将宽限归零](../../lerobot/src/lerobot/inference/rtc.py#L183)，仍能做普通动作推理。`HoldState` [从首次请求时刻计时](../../lerobot/src/lerobot/inference/execution.py#L78)，每周期重复请求不会续期；指令等待升级为语言等待可沿用原确认和起点。模型异常或超时触发 [锁定故障](../../lerobot/src/lerobot/inference/execution.py#L329)，后续 `activate()` 无法清除。缓冲区耗尽的限时恢复规则与延迟推导见 [[algorithms/methods/scheduling|动作调度]]。
+默认本地预算为启动 120 秒、动作请求 10 秒、观测年龄 5 秒、语言 120 秒、动作耗尽宽限 1 秒。没有保持能力时，[本地引擎将宽限归零](../../lerobot/src/lerobot/inference/rtc.py#L183)，仍能做普通动作推理。`HoldState` [从首次请求时刻计时](../../lerobot/src/lerobot/inference/execution.py#L78)，每周期重复请求不会续期；指令等待升级为语言等待可沿用原确认和起点。模型异常或超时触发 [锁定故障](../../lerobot/src/lerobot/inference/execution.py#L329)，后续 `activate()` 无法清除。缓冲区耗尽的限时恢复规则与延迟推导见 [[algorithms/control/scheduling|动作调度]]。
 
 ## 文本请求与动作为何分开
 

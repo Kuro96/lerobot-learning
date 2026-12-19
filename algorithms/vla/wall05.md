@@ -46,7 +46,7 @@ $$
 
 ## 8 维观测、7 维动作，模型为什么读到 26 个整数
 
-模型要求状态和动作的**内部宽度**都为 26。配置允许真实特征分别取不超过 26 的宽度，二者可以不同。`WallOSS05Config.validate_features` 还会检查映射的相机键、状态和动作特征；输入缺少默认的腕部视角时，需要明确调整 `camera_key_mapping`。[配置约束](../../../lerobot/src/lerobot/policies/wall_oss_05/configuration_wall_oss_05.py#L120) · [[algorithms/methods/normalization|归一化与统计量]]
+模型要求状态和动作的**内部宽度**都为 26。配置允许真实特征分别取不超过 26 的宽度，二者可以不同。`WallOSS05Config.validate_features` 还会检查映射的相机键、状态和动作特征；输入缺少默认的腕部视角时，需要明确调整 `camera_key_mapping`。[配置约束](../../../lerobot/src/lerobot/policies/wall_oss_05/configuration_wall_oss_05.py#L120) · [[algorithms/training/normalization|归一化与统计量]]
 
 沿[处理器工厂](../../../lerobot/src/lerobot/policies/wall_oss_05/processor_wall_oss_05.py#L592)追踪一批状态 `[B,8]`、动作 `[B,32,7]` 的样本：
 

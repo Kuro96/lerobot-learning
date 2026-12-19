@@ -1,5 +1,5 @@
 # FLUX.3 Action：为什么下一步要从上一条命令算起
-[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/world/index|世界模型卷]] · [[algorithms/world/lingbot|下一章：LingBot-VA]]
+[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/world/index|世界模型卷]] · [[algorithms/world/lingbot_va|下一章：LingBot-VA]]
 
 设机器人上一条关节命令是 30°，测量值刚到 28°，策略预测的下一步增量为 2°。应该发 30° 还是 32°？在 FLUX.3 Action 的 `history + delta` 路径中，答案是 **32°**。因为监督信号来自相邻两条命令的差，传感器测量值是另一路条件。即使把历史长度缩成 1，上一条命令也仍然有用。
 
@@ -34,7 +34,7 @@ z=\operatorname{clip}\left(2\frac{y-l}{s}-1,-6,6\right),\qquad
 \hat y=l+\frac{s}{2}(\hat z+1).
 $$
 
-裁剪上限 6 是类默认值。若命令差的分位数为 $[-4^\circ,4^\circ]$，$2^\circ$ 对应 $z=0.5$；若误用绝对关节角的 $[-90^\circ,90^\circ]$，同一个模型输出会被还原成 $45^\circ$。这解释了为什么[创建历史处理器](../../../lerobot/src/lerobot/policies/flux3/processor_flux3.py#L105)要求保存的动作、状态分位数或显式 `normalization_stats`，且通用归一化映射须为 `IDENTITY`。进一步可对照 [[algorithms/methods/normalization|分位数归一化]]。
+裁剪上限 6 是类默认值。若命令差的分位数为 $[-4^\circ,4^\circ]$，$2^\circ$ 对应 $z=0.5$；若误用绝对关节角的 $[-90^\circ,90^\circ]$，同一个模型输出会被还原成 $45^\circ$。这解释了为什么[创建历史处理器](../../../lerobot/src/lerobot/policies/flux3/processor_flux3.py#L105)要求保存的动作、状态分位数或显式 `normalization_stats`，且通用归一化映射须为 `IDENTITY`。进一步可对照 [[algorithms/training/normalization|分位数归一化]]。
 
 ## 队列里有动作时仍要运行处理器
 
@@ -163,4 +163,4 @@ $$
 
 ### 改变步数与改变权重
 
-报告的 *Split Guidance for Video and Action* 与蒸馏实验讨论了怎样减少推理次数。[上游发布说明](https://github.com/black-forest-labs/flux-action#flux-3-action)将基础、引导蒸馏和单步蒸馏列为不同权重包，并区分 BF16 与原生 FP8r。本地算法中的 `num_inference_steps` 只改变积分网格；要复用单步蒸馏得到的速度场，需匹配相应权重。这里的 `history + delta` 可同步逐步执行。`frame` 下的 `use_relative_actions` 以状态为参照，`select_action` 会拒绝这条执行路径，额外 RTC 参数也会触发异常。需要执行与重算重叠时，先对照 [[algorithms/methods/rtc|实时分块]]；需要检查跨块视觉记忆时，可比较 [[algorithms/world/lingbot|LingBot-VA 的缓存回写]]。
+报告的 *Split Guidance for Video and Action* 与蒸馏实验讨论了怎样减少推理次数。[上游发布说明](https://github.com/black-forest-labs/flux-action#flux-3-action)将基础、引导蒸馏和单步蒸馏列为不同权重包，并区分 BF16 与原生 FP8r。本地算法中的 `num_inference_steps` 只改变积分网格；要复用单步蒸馏得到的速度场，需匹配相应权重。这里的 `history + delta` 可同步逐步执行。`frame` 下的 `use_relative_actions` 以状态为参照，`select_action` 会拒绝这条执行路径，额外 RTC 参数也会触发异常。需要执行与重算重叠时，先对照 [[algorithms/control/rtc|实时分块]]；需要检查跨块视觉记忆时，可比较 [[algorithms/world/lingbot_va|LingBot-VA 的缓存回写]]。

@@ -96,7 +96,7 @@ FastWAM 为此[选择 `MoTLayer`](../../lerobot/src/lerobot/policies/fastwam/mod
 2. **绑定参数。** 训练器在分片之前创建优化器，`prepare` 同时接收模型和优化器，将参数组重新绑定到分布式张量。已有优化器矩的恢复由后续 DCP 处理。把矩先读到普通参数上，再只替换参数组，原来的状态键仍指向旧对象，见 [分片优化器加载](../../lerobot/src/lerobot/distributed/checkpoint.py#L220)。
 3. **累积。** [`GradientAccumulationConfig`](../../lerobot/src/lerobot/configs/accelerator.py#L264)设置 `num_steps`，固定 `sync_with_dataloader=False`。默认允许在窗口中间推迟梯度同步。`sync_each_batch=True` 可以提高梯度通信频率，适合比较保存未同步梯度的显存代价与通信开销。优化器、裁剪、EMA 的判断仍以更新边界为准。前向所需参数的 all-gather 与梯度同步是两件事。
 4. **裁剪和缩放。** [完整参数列表](../../lerobot/src/lerobot/scripts/lerobot_train.py#L265)交给 `accelerator.clip_grad_norm_`，以便走全局范数路径。设一个副本的两片梯度范数各为 3、4，则全局范数为 5。阈值 2.5 时两片均需乘约 0.5；若分别按本地范数裁剪，会改变梯度方向。把 HSDP 的两份副本一并求平方和又会多出 $\sqrt{2}$ 倍。
-5. **一致决定是否更新。** fp16 下若某一片含无穷大，所有进程要共同跳过更新，否则复制的权重或不同分片的优化器步数会失配。DDP 的归约传播异常梯度，分片路径还要归约溢出标志，HSDP 同时涉及两个方向。可对照 [三个拓扑下的溢出案例](../../lerobot/tests/distributed/test_multigpu_training.py#L738)。具体缩放公式和调度时机见 [[algorithms/methods/optimization|优化方法]]。
+5. **一致决定是否更新。** fp16 下若某一片含无穷大，所有进程要共同跳过更新，否则复制的权重或不同分片的优化器步数会失配。DDP 的归约传播异常梯度，分片路径还要归约溢出标志，HSDP 同时涉及两个方向。可对照 [三个拓扑下的溢出案例](../../lerobot/tests/distributed/test_multigpu_training.py#L738)。具体缩放公式和调度时机见 [[algorithms/training/optimization|优化方法]]。
 
 ## 哪些代码可以只让主进程执行
 

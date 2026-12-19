@@ -1,5 +1,5 @@
 # 真机控制：目标、反馈与控制周期
-[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/methods/index|方法卷]] · [[algorithms/methods/rtc|下一章：实时分块]]
+[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/training/index|方法卷]] · [[algorithms/control/rtc|下一章：实时分块]]
 
 策略每秒给 30 个目标，电机每秒收到多少条命令？SO 的从臂在调用 `send_action()` 时写位置；YAM 让独立线程追踪最近的目标；Unitree G1 还可以让另一个策略结合实时姿态生成下肢或全身命令。判断一台机器人会如何响应，先找**命令由谁生成、用什么反馈更新、输入停更时谁接手**。
 
@@ -163,4 +163,4 @@ G1 真机有两段不同的插值。[复位](../../../lerobot/src/lerobot/robots
 
 [位置保持](../../../lerobot/src/lerobot/rollout/robot_wrapper.py#L139)在首次命令前取最近观测缓存中完整且有限的位置值，之后重发上次驱动返回的目标，包括夹爪。若 YAM 还在追踪远处目标，重发它仍然允许机械臂继续靠近目标，也刷新了目标超时计时。SONIC 保持的是潜变量，内层仍按不断更新的历史解码；LeKiwi 还有速度键，停车要明确发送零速度。
 
-在人工接管时，[平滑交接助手](../../../lerobot/src/lerobot/common/control_utils.py#L191)通过反馈特征和扭矩接口识别可驱动主臂。可驱动时让[主臂靠近给定姿态](../../../lerobot/src/lerobot/common/control_utils.py#L221)，否则可使[从臂靠近操作者的目标](../../../lerobot/src/lerobot/common/control_utils.py#L246)。两者都按 $u_i=(1-i/n)u_0+(i/n)u_1$ 插值，$n=\max(\lfloor Tf\rfloor,1)$，含两个端点。两条路径都阻塞调用线程；主臂对齐期间只给主臂发反馈，若从臂依靠同一线程刷新命令，就可能触发自身的超时保护。完整的切换路径见 [[architecture/rollout|策略执行与接管]]，双臂目标的生成见 [[algorithms/methods/kinematics|运动学与逆解]]，各类机器人对外的字段见 [[architecture/embodiment|机器人和遥操作器]]。
+在人工接管时，[平滑交接助手](../../../lerobot/src/lerobot/common/control_utils.py#L191)通过反馈特征和扭矩接口识别可驱动主臂。可驱动时让[主臂靠近给定姿态](../../../lerobot/src/lerobot/common/control_utils.py#L221)，否则可使[从臂靠近操作者的目标](../../../lerobot/src/lerobot/common/control_utils.py#L246)。两者都按 $u_i=(1-i/n)u_0+(i/n)u_1$ 插值，$n=\max(\lfloor Tf\rfloor,1)$，含两个端点。两条路径都阻塞调用线程；主臂对齐期间只给主臂发反馈，若从臂依靠同一线程刷新命令，就可能触发自身的超时保护。完整的切换路径见 [[architecture/rollout|策略执行与接管]]，双臂目标的生成见 [[algorithms/control/kinematics|运动学与逆解]]，各类机器人对外的字段见 [[architecture/embodiment|机器人和遥操作器]]。

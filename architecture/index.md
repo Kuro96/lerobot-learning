@@ -55,10 +55,10 @@
 
 | 想回答的问题 | 建立状态 | 消费或恢复 | 算法侧的解释 |
 |---|---|---|---|
-| 关节目标为何与读数不同 | [[architecture/embodiment\|机体]] | [[architecture/recording\|记录]] | [[algorithms/methods/control\|控制约束]] |
+| 关节目标为何与读数不同 | [[architecture/embodiment\|机体]] | [[architecture/recording\|记录]] | [[algorithms/control/control\|控制约束]] |
 | 时间窗为什么重复最后一帧 | [[architecture/reading\|读取器]] | [[architecture/training\|训练器]] | [[algorithms/foundations/objectives\|归约]] |
-| 换检查点后动作为何失真 | [[architecture/processors\|处理器状态]] | [[architecture/checkpoints\|加载]] | [[algorithms/methods/normalization\|尺度]] |
-| 谁还能拒绝旧动作 | [[architecture/inference\|引擎]] | [[architecture/rollout\|控制线程]] | [[algorithms/methods/rtc\|续写约束]] |
-| 评测数字从哪里来 | [[architecture/simulation\|环境]] | [[architecture/evaluation\|聚合]] | [[algorithms/methods/metrics\|统计解释]] |
+| 换检查点后动作为何失真 | [[architecture/processors\|处理器状态]] | [[architecture/checkpoints\|加载]] | [[algorithms/training/normalization\|尺度]] |
+| 谁还能拒绝旧动作 | [[architecture/inference\|引擎]] | [[architecture/rollout\|控制线程]] | [[algorithms/control/rtc\|续写约束]] |
+| 评测数字从哪里来 | [[architecture/simulation\|环境]] | [[architecture/evaluation\|聚合]] | [[algorithms/evaluation/metrics\|统计解释]] |
 
-下一册从 [[algorithms/foundations/timeline|范式演进]] 开始。已经熟悉代码时，可以直接带着一个 `type` 到 [[architecture/atlas|策略注册表]] 查找算法。
+下一册从 [[algorithms/appendix/timeline|范式演进]] 开始。已经熟悉代码时，可以直接带着一个 `type` 到 [[architecture/atlas|策略注册表]] 查找算法。

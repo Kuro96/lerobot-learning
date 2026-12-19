@@ -6,13 +6,13 @@
 
 ## 七章顺读
 
-1. [[algorithms/foundations/timeline|两条时间线]]　从 2011 年 DAgger 到视频动作模型。将研究发表和仓库接入时间分开，查找一次接口变化的工程原因。
+1. [[algorithms/appendix/timeline|两条时间线]]　从 2011 年 DAgger 到视频动作模型。将研究发表和仓库接入时间分开，查找一次接口变化的工程原因。
 2. [[algorithms/foundations/objectives|训练究竟在平均什么]]　从条件均值、条件中位数推到有效元素、逐样本归约和重要性加权。
 3. [[algorithms/foundations/representations|一条抓取轨迹的五种表示]]　同一段腕关节和夹爪运动，分别看绝对量、差分、码本、频谱和流式解码。
 4. [[algorithms/foundations/flow|流匹配的两种时间方向]]　用同一对端点手算训练目标、速度与 Euler 更新。
 5. [[algorithms/foundations/attention|多模态注意力]]　从五个位置的可见性矩阵，推到位置编码、双专家、缓存与条件归一化。
-6. [[algorithms/foundations/comparisons|范式对照]]　用条件、监督、部署计算和反馈时机比较模型；分辨梯度隔离和前向依赖。
-7. [[algorithms/foundations/research|一次可解释的策略比较]]　安排受扰起点、配对初始状态和可复算的指标，分离恢复能力与抵达概率。
+6. [[algorithms/index|范式对照]]　用条件、监督、部署计算和反馈时机比较模型；分辨梯度隔离和前向依赖。
+7. [[algorithms/evaluation/research|一次可解释的策略比较]]　安排受扰起点、配对初始状态和可复算的指标，分离恢复能力与抵达概率。
 
 ## 三个可以手算的问题
 

@@ -80,7 +80,7 @@ sequenceDiagram
 2. 内容回显工件、观测 ID、采集时间、任务及版本。`aligned` 还核对采集游标 `observation_cursor` 与预约游标 `cursor`，要求两者为整数。
 3. 普通块应返回 `[E,A]`，RTC 返回 `[P,A]` 和 `[P,A_model]`，均为 `float32`。机器人端重新绑定本地来源，再由 `ChunkRuntime.accept` 核对请求是否仍有效、时间是否过期、能否合并。
 
-例如从拍照到预约已经提交 1 步，往返又提交 2 步，长度为 6 的 aligned 块只余下标 3、4、5。服务端不需要知道电机在往返期间走到了哪里，只需回显原始锚点。精确合并与混合规则见 [[algorithms/methods/scheduling|动作调度]]。
+例如从拍照到预约已经提交 1 步，往返又提交 2 步，长度为 6 的 aligned 块只余下标 3、4、5。服务端不需要知道电机在往返期间走到了哪里，只需回显原始锚点。精确合并与混合规则见 [[algorithms/control/scheduling|动作调度]]。
 
 ### 普通块首轮正常，第二轮却报 `Invalid continuation`
 

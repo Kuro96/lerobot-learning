@@ -78,4 +78,4 @@ flowchart TD
 4. **能否直接提供动作块？** [默认声明](../../lerobot/src/lerobot/policies/pretrained.py#L457) 要求单时刻观测、无历史采样、无时间集成和额外记忆。VLA-JEPA [区分训练用未来帧和推理用当前帧](../../lerobot/src/lerobot/policies/vla_jepa/modeling_vla_jepa.py#L418)。GR00T [进一步按原生预测长度裁剪](../../lerobot/src/lerobot/policies/groot/modeling_groot.py#L312)。
 5. **能否回答文字查询？** 文本输出与动作附带的可视化预测走不同接口。只覆盖 `generate_text` 而未声明 `supports_text_generation` 时，[类创建就会失败](../../lerobot/src/lerobot/policies/pretrained.py#L136)。查询不能修改动作队列或观测历史。
 
-按这些问题读一个新模型，可以在进入大段网络实现前先判断其训练、部署和恢复条件。全量映射见 [[architecture/atlas|策略注册表]]，机制比较见 [[algorithms/foundations/comparisons|跨算法比较]]。
+按这些问题读一个新模型，可以在进入大段网络实现前先判断其训练、部署和恢复条件。全量映射见 [[architecture/atlas|策略注册表]]，机制比较见 [[algorithms/index|跨算法比较]]。

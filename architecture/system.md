@@ -63,7 +63,7 @@ LeRobot 的多数功能在同一 Python 进程中组装。脚本选择配置、�
 
 以两关节手臂为例。硬件返回 `elbow.pos=30`、`gripper.pos=5`。若字段定义的 `names` 顺序是夹爪在前，写盘向量就是 `[5,30]`。[组帧函数](../../lerobot/src/lerobot/utils/feature_utils.py#L129) 按 `names` 枚举。模型侧 [PolicyFeature](../../lerobot/src/lerobot/configs/types.py#L42) 只保存类型与形状。此时从 `(2,)` 无法复原两个名字。
 
-这是一种有意的信息压缩：模型层可以只关心张量结构，部署层却需要回到具体执行器。可行的接口设计是把有序名字保留在能访问元数据的边界，并在进入模型前统一到训练顺序。把 `[5,30]` 原封不动解释成 `[elbow,gripper]` 会把两个目标互换。若后面还有分维归一化，错位会更早发生。参见 [[architecture/contracts|数据契约]] 和 [[algorithms/methods/actions|动作表示]]。
+这是一种有意的信息压缩：模型层可以只关心张量结构，部署层却需要回到具体执行器。可行的接口设计是把有序名字保留在能访问元数据的边界，并在进入模型前统一到训练顺序。把 `[5,30]` 原封不动解释成 `[elbow,gripper]` 会把两个目标互换。若后面还有分维归一化，错位会更早发生。参见 [[architecture/contracts|数据契约]] 和 [[algorithms/training/actions|动作表示]]。
 
 同样的压缩还发生在时间和语言上：
 

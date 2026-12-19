@@ -10,7 +10,7 @@
 - **[[architecture/index|第一册 · LeRobot 架构书]]**　32 章。从系统边界出发，读到扩展、故障定位与源码地图。
 - **[[algorithms/index|第二册 · LeRobot 算法书]]**　七卷 59 章。从训练目标读到模仿学习、视觉语言动作模型、世界模型、强化学习、奖励与控制方法。
 - **[[architecture/atlas|按名字查实现]]**　29 个一级 Python 子目录、23 个命令入口、31 个策略注册名、4 个奖励模型。
-- **[[algorithms/foundations/timeline|按时间查演进]]**　并排阅读研究问题的演进和 LeRobot 的接入、重构与修正。
+- **[[algorithms/appendix/timeline|按时间查演进]]**　并排阅读研究问题的演进和 LeRobot 的接入、重构与修正。
 
 ## 选一个问题，沿两本书交叉阅读
 
@@ -22,23 +22,23 @@
 
 ### 02　模型在回放里正常，真机会抓空
 
-[[architecture/journeys|从抓取失败回查]] → [[architecture/recording|标签来源]] → [[algorithms/methods/actions|相对动作的锚点]] → [[algorithms/methods/scheduling|排队与插值]] → [[architecture/telemetry|新鲜反馈]]。
+[[architecture/journeys|从抓取失败回查]] → [[architecture/recording|标签来源]] → [[algorithms/training/actions|相对动作的锚点]] → [[algorithms/control/scheduling|排队与插值]] → [[architecture/telemetry|新鲜反馈]]。
 
 先核对发生偏差的第一帧。把请求、接受的目标和实际读数分开，再判断问题属于数据、模型还是控制。
 
 ### 03　研究模型为什么从动作块走到视频预测
 
-[[algorithms/foundations/timeline|时间线]] → [[algorithms/foundations/representations|一条轨迹的五种表示]] → [[algorithms/vla/index|图文与动作如何交互]] → [[algorithms/world/index|预测未来的用途]] → [[algorithms/foundations/comparisons|哪些计算可以省略]]。
+[[algorithms/appendix/timeline|时间线]] → [[algorithms/foundations/representations|一条轨迹的五种表示]] → [[algorithms/vla/index|图文与动作如何交互]] → [[algorithms/world/index|预测未来的用途]] → [[algorithms/index|哪些计算可以省略]]。
 
 对每种模型画两张图：训练时梯度能到达哪些参数，部署时动作依赖哪些计算。两张图之间的差别往往解释了模型的运行成本。
 
 ### 04　准备接入一台机器人或一个新模型
 
-[[architecture/extensions|扩展设计]] → [[architecture/features|命名和维度]] → [[architecture/processors|变换与保存]] → [[architecture/policies|策略工厂]] → [[algorithms/methods/adaptation|微调参数]] → [[architecture/remote|服务协商]]。
+[[architecture/extensions|扩展设计]] → [[architecture/features|命名和维度]] → [[architecture/processors|变换与保存]] → [[architecture/policies|策略工厂]] → [[algorithms/training/adaptation|微调参数]] → [[architecture/remote|服务协商]]。
 
 ### 05　要把一次改进写成可复核的实验
 
-[[architecture/mixtures|数据划分]] → [[algorithms/methods/sampling|每帧出现的概率]] → [[algorithms/foundations/objectives|损失分母]] → [[algorithms/foundations/research|设计对照]] → [[algorithms/methods/metrics|复算成功率]] → [[architecture/checkpoints|恢复实验]]。
+[[architecture/mixtures|数据划分]] → [[algorithms/training/sampling|每帧出现的概率]] → [[algorithms/foundations/objectives|损失分母]] → [[algorithms/evaluation/research|设计对照]] → [[algorithms/evaluation/metrics|复算成功率]] → [[architecture/checkpoints|恢复实验]]。
 
 ## 使用这组笔记
 

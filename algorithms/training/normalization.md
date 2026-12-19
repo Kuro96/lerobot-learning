@@ -1,5 +1,5 @@
 # 统计量、归一化与图像增强
-[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/methods/index|方法卷]] · [[algorithms/methods/imaging|下一章：视觉输入]]
+[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/training/index|方法卷]] · [[algorithms/training/imaging|下一章：视觉输入]]
 
 模型为某个关节输出 `0.5`。若训练用了均值 10、标准差 4，反变换后是 12；若训练用 `[0,100]` 作为上下界，结果是 75。若这列学的是相对动作，还要加回预测时的关节读数。解释一个输出至少需要知道三件事：统计样本来自哪里、这一列用了哪种变换、反变换后的量属于哪个坐标系。
 
@@ -67,7 +67,7 @@ $$
 
 - 想保留回合统计的上下界，可沿用 `aggregate_feature_stats`。极少数回合也可能决定整个动作区间。
 - 想按全体原始样本估计分位数，[补充分位数脚本](../../../lerobot/src/lerobot/scripts/augment_dataset_quantile_stats.py#L173)为每个特征跨回合共享一个累加器，最后把图像计数设回帧数。它还会检查已有统计和 `overwrite`。
-- 学相对动作时，需要按窗口先减起点再估计分布。[重算入口](../../../lerobot/src/lerobot/datasets/dataset_tools.py#L1833)对动作单独处理，其余数值列按文件和回合聚合。当前[读取循环](../../../lerobot/src/lerobot/datasets/dataset_tools.py#L1856)筛掉图像和视频，再合回已有统计；重算普通数值列不会顺带刷新图像分布。窗口长度的影响见 [[algorithms/methods/actions|相对动作统计]]。
+- 学相对动作时，需要按窗口先减起点再估计分布。[重算入口](../../../lerobot/src/lerobot/datasets/dataset_tools.py#L1833)对动作单独处理，其余数值列按文件和回合聚合。当前[读取循环](../../../lerobot/src/lerobot/datasets/dataset_tools.py#L1856)筛掉图像和视频，再合回已有统计；重算普通数值列不会顺带刷新图像分布。窗口长度的影响见 [[algorithms/training/actions|相对动作统计]]。
 
 ## 从统计键到模型坐标
 

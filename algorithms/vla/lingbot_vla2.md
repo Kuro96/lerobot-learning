@@ -3,7 +3,7 @@
 
 一台机械臂有五个关节和一个夹爪。把它的六个数放进 55 维向量前六列，形状完全符合网络要求，模型却会把夹爪读成第六个臂关节。LingBot-VLA 2.0 通过三件事处理跨本体差异：固定各身体部位的列区间，按词元给动作专家分配计算，以及用训练时才能看到的未来画面监督当前表征。要定位一次错误抓取，需要把这三件事分开追踪。
 
-本章跟踪 `lingbot_vla_v2` 的连续动作块。另一个名称相近的模型见 [[algorithms/world/lingbot|LingBot-VA]]。下文把[本地新配置](../../../lerobot/src/lerobot/policies/lingbot_vla_v2/configuration_lingbot_vla_v2.py#L207)与[发布的 base 配置](https://huggingface.co/lerobot/lingbot_vla_v2_base/blob/32d0a32a881c351d28b6c970ab4ecbc119d29e79/config.json)分开：前者 `align_params={}`，后者保存了深度和视频蒸馏配方。两者的前缀长度和训练数据需求都不同。
+本章跟踪 `lingbot_vla_v2` 的连续动作块。另一个名称相近的模型见 [[algorithms/world/lingbot_va|LingBot-VA]]。下文把[本地新配置](../../../lerobot/src/lerobot/policies/lingbot_vla_v2/configuration_lingbot_vla_v2.py#L207)与[发布的 base 配置](https://huggingface.co/lerobot/lingbot_vla_v2_base/blob/32d0a32a881c351d28b6c970ab4ecbc119d29e79/config.json)分开：前者 `align_params={}`，后者保存了深度和视频蒸馏配方。两者的前缀长度和训练数据需求都不同。
 
 ## 状态和动作各有一次坐标变换
 
@@ -33,7 +33,7 @@
 
 [管线的顺序](../../../lerobot/src/lerobot/policies/lingbot_vla_v2/processor_lingbot_vla_v2.py#L351)是原始动作可选转相对量、原始特征归一化、槽映射；输出依次反向取列、反归一化、可选恢复绝对量。设某关节当前状态 1.2，目标 1.5，开启相对动作，其差值均值 0.1、标准差 0.2，则进入动作槽的数约为 $(1.5-1.2-0.1)/0.2=1$。反向取回 1，经 $1\times0.2+0.1+1.2$ 还原为 1.5。若按关节名排除夹爪，它保留绝对量；须核对数据里的名称和 `relative_exclude_joints`。原始状态和动作列序不同的机器人还要确认做差时每列已配对，后续的槽映射来不及修复做错的差。
 
-默认新配置采用 `MEAN_STD`；[本地说明](../../../lerobot/docs/source/lingbot_vla_v2.mdx#L121)指出 RoboTwin 检查点用分位数。恢复处理器时，[加载函数](../../../lerobot/src/lerobot/policies/lingbot_vla_v2/processor_lingbot_vla_v2.py#L428)把当前配置中的映射片段、图像尺寸与像素预算、文本长度覆盖到已保存的管线，再合并显式覆盖。相机顺序仍要和保存的图像步骤对应。关于相对动作的状态引用，参见 [[algorithms/methods/actions|动作表示]]。
+默认新配置采用 `MEAN_STD`；[本地说明](../../../lerobot/docs/source/lingbot_vla_v2.mdx#L121)指出 RoboTwin 检查点用分位数。恢复处理器时，[加载函数](../../../lerobot/src/lerobot/policies/lingbot_vla_v2/processor_lingbot_vla_v2.py#L428)把当前配置中的映射片段、图像尺寸与像素预算、文本长度覆盖到已保存的管线，再合并显式覆盖。相机顺序仍要和保存的图像步骤对应。关于相对动作的状态引用，参见 [[algorithms/training/actions|动作表示]]。
 
 ## 两条流如何在同一层相遇
 
@@ -123,7 +123,7 @@ $$
 
 ## 未来画面究竟去了哪里
 
-这里的深度目标经过两次编码。先从单目图像恢复点图和尺度，再把图像与估计深度一起编码。焦距消元、光轴偏移、视频时间坐标和预热帧的计算见 [[algorithms/methods/teachers|视觉蒸馏]]。
+这里的深度目标经过两次编码。先从单目图像恢复点图和尺度，再把图像与估计深度一起编码。焦距消元、光轴偏移、视频时间坐标和预热帧的计算见 [[algorithms/vla/lingbot_vla2|视觉蒸馏]]。
 
 技术报告的双查询蒸馏希望当前观测能支持对未来几何和运动特征的预测。使用上面链接的 base 配置时，可以从三条路径查清未来信息的去向。
 

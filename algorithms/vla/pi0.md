@@ -20,7 +20,7 @@
 
 以批大小 $B=2$、双相机（每路 256 个视觉 token）、状态维度 8、动作维度 $D=7$ 为例，一次训练调用依次经过四步数据变换：
 
-1. **文本与数值预处理**：处理器先为任务指令补齐换行符并用 PaliGemma 分词器编码（默认右补齐至 48 个 token），随后对状态和动作做均值-标准差归一化（[processor_pi0.py#L127](../../../lerobot/src/lerobot/policies/pi0/processor_pi0.py#L127)）。若开启相对动作，预处理先以当前状态为参考转换指定关节再归一化，后处理按相反顺序反归一化并还原为绝对目标（坐标与参照时刻见 [[algorithms/methods/actions|动作表示]]）。
+1. **文本与数值预处理**：处理器先为任务指令补齐换行符并用 PaliGemma 分词器编码（默认右补齐至 48 个 token），随后对状态和动作做均值-标准差归一化（[processor_pi0.py#L127](../../../lerobot/src/lerobot/policies/pi0/processor_pi0.py#L127)）。若开启相对动作，预处理先以当前状态为参考转换指定关节再归一化，后处理按相反顺序反归一化并还原为绝对目标（坐标与参照时刻见 [[algorithms/training/actions|动作表示]]）。
 2. **多相机图像规范化**：图像预处理按配置顺序收集可用相机，经等比缩放、居中补边后，以 $2I-1$ 将 `[0, 1]` 像素线性映射到 `[-1, 1]`（[modeling_pi0.py#L996](../../../lerobot/src/lerobot/policies/pi0/modeling_pi0.py#L996)）。缺失相机在末尾追加全 `-1` 图像与 `False` 掩码，若全部相机缺失则报错。需注意原始 0–255 像素若仅转浮点而不除以 255，会破坏亮度分布。
 3. **维度补齐与采样准备**：策略层将状态补零至 `[2, 32]`、动作补零至 `[2, 50, 32]`，按补齐后形状采样标准高斯噪声，并为每条样本抽取一个流时间标量（[modeling_pi0.py#L1131](../../../lerobot/src/lerobot/policies/pi0/modeling_pi0.py#L1131)）。底层补齐工具默认保留超宽输入（[vla_utils.py#L116](../../../lerobot/src/lerobot/policies/common/vla_utils.py#L116)），因此若机器人关节数超过 32 而投影层仍为 32 维，异常将在后续矩阵乘法处抛出。
 4. **联合前向与误差输出**：底层网络构造带噪动作、前后缀嵌入、二维注意力掩码与位置编号，执行联合前向后截取末尾 50 个动作位置投影回 32 维，返回 `[2, 50, 32]` 的逐元素误差交由策略层按掩码归约（[modeling_pi0.py#L607](../../../lerobot/src/lerobot/policies/pi0/modeling_pi0.py#L607)）。
@@ -141,7 +141,7 @@ sample_actions(图像, 文本, 状态):
 
 ### 4.2 动作队列与重规划节拍
 
-与多数动作块策略一致，`predict_action_chunk` 返回整块 `[B, H, D]`（[modeling_pi0.py#L1089](../../../lerobot/src/lerobot/policies/pi0/modeling_pi0.py#L1089)），而 `select_action` 仅在队列为空时触发规划、每次弹出单步 `[B, D]`（[modeling_pi0.py#L1072](../../../lerobot/src/lerobot/policies/pi0/modeling_pi0.py#L1072)），回合切换前需调用 `reset()` 清空队列（[modeling_pi0.py#L973](../../../lerobot/src/lerobot/policies/pi0/modeling_pi0.py#L973)）。在动态场景中，一旦队列尚有未执行步骤，新观测无法即时修正轨迹；应优先依据可接受的反馈延迟设定 $K$，若需在执行旧块的同时异步计算新块，则应配合整块接口与 [[algorithms/methods/rtc|实时动作分块（RTC）]]。
+与多数动作块策略一致，`predict_action_chunk` 返回整块 `[B, H, D]`（[modeling_pi0.py#L1089](../../../lerobot/src/lerobot/policies/pi0/modeling_pi0.py#L1089)），而 `select_action` 仅在队列为空时触发规划、每次弹出单步 `[B, D]`（[modeling_pi0.py#L1072](../../../lerobot/src/lerobot/policies/pi0/modeling_pi0.py#L1072)），回合切换前需调用 `reset()` 清空队列（[modeling_pi0.py#L973](../../../lerobot/src/lerobot/policies/pi0/modeling_pi0.py#L973)）。在动态场景中，一旦队列尚有未执行步骤，新观测无法即时修正轨迹；应优先依据可接受的反馈延迟设定 $K$，若需在执行旧块的同时异步计算新块，则应配合整块接口与 [[algorithms/control/rtc|实时动作分块（RTC）]]。
 
 ## 5. 实现细节、局限与实验对照
 

@@ -139,7 +139,7 @@ $\operatorname{sg}$ 保留输入数值，反传导数为零。假设三个原始
 
 这里有两个会改变实际监督量的边界：
 
-1. [`_prepare_actions`](../../../lerobot/src/lerobot/policies/lawam/processor_lawam.py#L424)按输入张量的实际长度和宽度标记有效区，未合并数据集的 `pad.time.action`。如果回合末尾已经用重复值补满 8 步，重复部分仍落在有效区内。采样策略见 [[algorithms/methods/sampling|时间窗与采样]]。
+1. [`_prepare_actions`](../../../lerobot/src/lerobot/policies/lawam/processor_lawam.py#L424)按输入张量的实际长度和宽度标记有效区，未合并数据集的 `pad.time.action`。如果回合末尾已经用重复值补满 8 步，重复部分仍落在有效区内。采样策略见 [[algorithms/training/sampling|时间窗与采样]]。
 2. [速度损失](../../../lerobot/src/lerobot/policies/lawam/vlas/flowmatching_expert.py#L524)另乘 `embodiment_id != 0`。编号 0 对动作损失的分子和分母都无贡献，仍可参与未来特征和蒸馏监督。LIBERO 示例使用 25；编号还决定[按机器人类别选择的动作投影](../../../lerobot/src/lerobot/policies/lawam/vlas/flowmatching_expert.py#L69)。
 
 **物理时间**告诉模型第 $i$ 个动作对应何时。[`build_time_grid`](../../../lerobot/src/lerobot/policies/lawam/vlas/flowmatching_expert.py#L45)取 $t_i=i/f$，从 0 编号；[训练处理器](../../../lerobot/src/lerobot/policies/lawam/processor_lawam.py#L563)从数据集 FPS 取得 $f$。在 20 Hz 下，第 7 项是 0.35 秒，完成 8 个控制周期用时 0.40 秒。换为 25 Hz 且仍取 8 步，第 7 项改为 0.28 秒。若意图维持 0.40 秒的控制周期总长，应配成 10 步，此时图像目标在 $9/25=0.36$ 秒，可对照[数据集偏移案例](../../../lerobot/tests/policies/lawam/test_lawam.py#L661)。

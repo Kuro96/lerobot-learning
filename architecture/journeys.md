@@ -28,7 +28,7 @@ sequenceDiagram
 
 基类的 [record_sent_action](../../lerobot/src/lerobot/robots/robot.py#L54) 默认为假，SO 在这条录制路径下的标签为 50。像 [Asimov](../../lerobot/src/lerobot/robots/asimov/asimov.py#L79) 这样选择返回命令的驱动会记录 `sent_action`。[选择位置](../../lerobot/src/lerobot/scripts/lerobot_record.py#L333)位于发送之后、写帧之前。下一帧回读的位置取决于机械响应，可能仍然只有 32。
 
-这三种量支持三个不同的问题：操作者想去哪、驱动接受了什么、设备实际到了哪。若要预测操作者的目标，标签 50 有意义。若要学习基于当前位置的局部增量，将 50 减 30 得到 20，而驱动当次实际允许的增量只有 5。把该策略部署到限制更宽的设备上，就会改变一步的位移。详见 [[architecture/recording|采集]]、[[algorithms/methods/control|控制约束]]、[[architecture/telemetry|反馈与回看]]。
+这三种量支持三个不同的问题：操作者想去哪、驱动接受了什么、设备实际到了哪。若要预测操作者的目标，标签 50 有意义。若要学习基于当前位置的局部增量，将 50 减 30 得到 20，而驱动当次实际允许的增量只有 5。把该策略部署到限制更宽的设备上，就会改变一步的位移。详见 [[architecture/recording|采集]]、[[algorithms/control/control|控制约束]]、[[architecture/telemetry|反馈与回看]]。
 
 ### 从一帧走到一次 ACT 更新
 
@@ -64,7 +64,7 @@ sequenceDiagram
 | 全 1 权重 | $(1+9)/2$ | 5 | 仅改成逐样本归约 |
 | 示例权重 `[0.5,1.5]` | $(0.5+13.5)/2$ | 7 | 在同一归约上改变样本贡献 |
 
-若只比较第一行和第三行，两个变化同时发生。第二行能分离出归约的作用。真正的 [[algorithms/reward/weighting|RA-BC]] 还有进度差分、边界和全数据集尺度，分别由 [[architecture/rewards|评分链路]] 与 [[algorithms/methods/sampling|采样分布]] 决定。
+若只比较第一行和第三行，两个变化同时发生。第二行能分离出归约的作用。真正的 [[algorithms/reward/weighting|RA-BC]] 还有进度差分、边界和全数据集尺度，分别由 [[architecture/rewards|评分链路]] 与 [[algorithms/training/sampling|采样分布]] 决定。
 
 ### 更新步数相同，恢复后为什么会分叉
 
@@ -80,7 +80,7 @@ sequenceDiagram
 
 **检查处理器恢复。** 以 Fast-WAM 为例。[新建路径](../../lerobot/src/lerobot/policies/fastwam/processor_fastwam.py#L107)先算相对量，再归一化；输出先反归一化，再用同一个相对动作步骤缓存的状态恢复绝对值。旧版检查点可能缺少这个步骤。[专用恢复路径](../../lerobot/src/lerobot/policies/fastwam/processor_fastwam.py#L155)暂存相关覆盖项；若缺少相对步骤且本次没有启用该覆盖，就沿用原处理器。启用时才成对插入。[训练脚本](../../lerobot/src/lerobot/scripts/lerobot_train.py#L681)构造这项覆盖。只比较两份模型配置，容易漏掉实际执行的步骤不同。
 
-**检查锚点。** 第一条动作恢复为 $10+1=11$。若第二步回读 11 时刷新锚点，旧块的第二条就变成 $11+3=14$。正确目标仍是 13。[本地策略绑定](../../lerobot/src/lerobot/rollout/context.py#L654)针对队列消费固定锚点。异步生成新块则要将旧块的未执行绝对目标改写到新参考下：$13-11=2$。同一份数值 `3` 无法同时表示这两种参考。详细推导见 [[algorithms/methods/actions|动作参考系]] 与 [[algorithms/methods/rtc|实时分块]]。
+**检查锚点。** 第一条动作恢复为 $10+1=11$。若第二步回读 11 时刷新锚点，旧块的第二条就变成 $11+3=14$。正确目标仍是 13。[本地策略绑定](../../lerobot/src/lerobot/rollout/context.py#L654)针对队列消费固定锚点。异步生成新块则要将旧块的未执行绝对目标改写到新参考下：$13-11=2$。同一份数值 `3` 无法同时表示这两种参考。详细推导见 [[algorithms/training/actions|动作参考系]] 与 [[algorithms/control/rtc|实时分块]]。
 
 **检查发送。** [推理分派](../../lerobot/src/lerobot/inference/dispatch.py#L88)在取动作前和读取插值目标前检查发送许可。转成有名字的动作、经过机器人处理器后，[最终提交](../../lerobot/src/lerobot/inference/dispatch.py#L107)还会再次检查。被拒时清空插值器，按能力保持姿态并通知引擎。`record_dispatch()` 在发送函数返回后才执行。模型已算出的目标、留在队列的目标和到达驱动的目标要分别统计。
 
@@ -119,7 +119,7 @@ X-VLA 判断是否严格大于 0.5。[Fast-WAM 的切换函数](../../lerobot/sr
 
 ### 最后核对成绩
 
-[评测循环](../../lerobot/src/lerobot/scripts/lerobot_eval.py#L336)按上述顺序步进，累积结束状态。[评测归约](../../lerobot/src/lerobot/scripts/lerobot_eval.py#L645)取首个结束索引 $d$，保留 $t\le d+1$。若一条回合第 2 列已结束，另一条仍在运行，第一条第 3 列也会被保留。要查一次意外成功，可以直接列出 `terminated`、`truncated`、`is_success` 和奖励的逐步序列，再比较回合边界与聚合结果。完整推演见 [[architecture/evaluation|仿真评测]] 和 [[algorithms/methods/metrics|指标再计算]]。
+[评测循环](../../lerobot/src/lerobot/scripts/lerobot_eval.py#L336)按上述顺序步进，累积结束状态。[评测归约](../../lerobot/src/lerobot/scripts/lerobot_eval.py#L645)取首个结束索引 $d$，保留 $t\le d+1$。若一条回合第 2 列已结束，另一条仍在运行，第一条第 3 列也会被保留。要查一次意外成功，可以直接列出 `terminated`、`truncated`、`is_success` 和奖励的逐步序列，再比较回合边界与聚合结果。完整推演见 [[architecture/evaluation|仿真评测]] 和 [[algorithms/evaluation/metrics|指标再计算]]。
 
 ## 把一次故障缩到一层
 

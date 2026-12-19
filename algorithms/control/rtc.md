@@ -1,9 +1,9 @@
 # 实时动作分块：让新轨迹接上正在执行的动作
-[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/methods/index|方法卷]] · [[algorithms/methods/scheduling|下一章：动作调度]]
+[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/training/index|方法卷]] · [[algorithms/control/scheduling|下一章：动作调度]]
 
 机器人正从杯子左侧绕过去。此时拍照，模型用 80 ms 算出新轨迹，控制器在这段时间里又提交了四个动作。即使新轨迹从照片里的姿态出发完全可行，它也可能选择从右侧绕行。直接跳过新轨迹的前四步，只校正了时间，两个方案在第五步仍会分叉。
 
-Real-Time Chunking（RTC）把**等待期间预计会执行的旧动作**交给模型，让它在生成新轨迹时就看到这段约束。这个问题有两个层次：模型怎样利用前缀，本章推导；动作实际走了几步、返回结果从哪一行开始播，见 [[algorithms/methods/scheduling|延迟估计、队列合并与插值]]。
+Real-Time Chunking（RTC）把**等待期间预计会执行的旧动作**交给模型，让它在生成新轨迹时就看到这段约束。这个问题有两个层次：模型怎样利用前缀，本章推导；动作实际走了几步、返回结果从哪一行开始播，见 [[algorithms/control/scheduling|延迟估计、队列合并与插值]]。
 
 ## 一张时间表，两种前缀
 

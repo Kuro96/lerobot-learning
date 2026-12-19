@@ -1,5 +1,5 @@
 # 用进度增量给行为克隆加权：RA-BC
-[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/reward/index|奖励卷]] · [[algorithms/methods/index|下一卷：数据、优化与控制方法]]
+[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/reward/index|奖励卷]] · [[algorithms/training/index|下一卷：数据、优化与控制方法]]
 
 假定示范中有两段同样长的动作：第一段把布料从 20% 整理到 40%，第二段在 90% 附近犹豫，最后又滑回 85%。若直接按当前进度加权，第二段会得到更多训练份额。[SARM 论文提出的 RA-BC](https://arxiv.org/abs/2509.25358)关注动作段带来的进度变化。LeRobot 预先给数据集打分，训练时按全局帧号取差值，最后把一个标量乘到一整个动作块的损失上。
 
@@ -99,4 +99,4 @@ $\bar w\approx0.5$。全部入批时，普通逐样本平均损失为 2.5，加�
 
 把物体移开以便重新抓取，短窗口内进度可能下降，长窗口却能看到恢复。反过来，窗口过长时，停顿与随后的成功会共享满权。选择 $H$ 时应同时核对策略预测范围、帧率、奖励模型实际时间分辨率。对负增量样本，建议抽看回退、避障、重抓各占多少，再决定是否保留这条规则。由于输入是固定演示与离线分数，推理阶段直接运行学到的策略，不需要为每个候选动作查询奖励。
 
-跨版本复现实验时，[旧配置迁移](../../../lerobot/src/lerobot/configs/train.py#L95)会去掉 `progress_path`、`head_mode` 等旧字段。[历史进度文件转换示例](../../../lerobot/examples/dataset/convert_rabc_progress_to_scores.py#L122)按回合和帧排序、核对全局索引，补齐信号描述后写出命名分数。分数的发布、合并与追加回合语义见 [[architecture/rewards|奖励模型与评分表]]，采样分布本身见 [[algorithms/methods/sampling|数据采样]]。
+跨版本复现实验时，[旧配置迁移](../../../lerobot/src/lerobot/configs/train.py#L95)会去掉 `progress_path`、`head_mode` 等旧字段。[历史进度文件转换示例](../../../lerobot/examples/dataset/convert_rabc_progress_to_scores.py#L122)按回合和帧排序、核对全局索引，补齐信号描述后写出命名分数。分数的发布、合并与追加回合语义见 [[architecture/rewards|奖励模型与评分表]]，采样分布本身见 [[algorithms/training/sampling|数据采样]]。

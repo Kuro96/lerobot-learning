@@ -1,5 +1,5 @@
 # 从采样概率到梯度：一帧演示究竟占多大权重
-[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/methods/index|方法卷]] · [[algorithms/methods/normalization|下一章：统计与归一化]]
+[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/training/index|方法卷]] · [[algorithms/training/normalization|下一章：统计与归一化]]
 
 两条轨迹分别有 100 帧和 10 帧。若每条各抽一次，再从中均匀选帧，短轨迹的每帧比长轨迹的每帧容易出现十倍。若把 110 帧打乱，每帧机会相同，长轨迹却贡献约 91% 的锚点。若每个锚点还要监督未来 50 步动作，末端那几帧又可能在几十个不同的窗口里反复出现。
 

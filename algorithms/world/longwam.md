@@ -121,4 +121,4 @@ CoD 要求 `imagine_sigma=0`，每个推理步在相同时间标记下联合预�
 
 直接调用 `predict_action_chunk` 同样会记录一帧。同一时刻再调 `select_action` 将重复写入；两个入口应选择一个来推进时钟。[`_observe` 与 `reset`](../../../lerobot/src/lerobot/policies/longwam/modeling_longwam.py#L88)在指令 token 或掩码变动时清除整批历史、动作和文本缓存。换回合即使指令相同，也要主动重置。批内某一路任务变化也会触发整批重置，安排并行环境时应考虑这个粒度。
 
-对需要区分运动方向或任务阶段的任务，先选择按目标历史长度训练的检查点，再确认控制周期和每次决策的耗时。论文的上下文实验分别训练不同窗口的模型；在同一个检查点上单改 `past_obs_steps` 会同时改变位置分布与计算预算。若偏差集中在动作块交接处，可结合 [[algorithms/methods/scheduling|动作调度]] 检查观测与执行时间，再用[历史淘汰案例](../../../lerobot/tests/policies/longwam/test_longwam.py#L392)中的帧序列对照采样结果。
+对需要区分运动方向或任务阶段的任务，先选择按目标历史长度训练的检查点，再确认控制周期和每次决策的耗时。论文的上下文实验分别训练不同窗口的模型；在同一个检查点上单改 `past_obs_steps` 会同时改变位置分布与计算预算。若偏差集中在动作块交接处，可结合 [[algorithms/control/scheduling|动作调度]] 检查观测与执行时间，再用[历史淘汰案例](../../../lerobot/tests/policies/longwam/test_longwam.py#L392)中的帧序列对照采样结果。

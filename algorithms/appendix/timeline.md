@@ -123,6 +123,6 @@
 
 **表示的演进。** 从单步动作到轨迹、频谱、神经 token 和视觉子目标。选取同一条有突变的夹爪轨迹，分别检查编码后的时间定位误差。可以对照 [ACT 的时间偏移](../../../lerobot/src/lerobot/policies/act/configuration_act.py#L173)、[FAST 的动作窗口](../../../lerobot/src/lerobot/scripts/lerobot_train_tokenizer.py#L246)与 [NAT 的可解码前缀](../../../lerobot/src/lerobot/policies/nat_vla/nat_tokenizer.py#L84)。见 [[algorithms/foundations/representations|动作表示]]。
 
-**学习信号的演进。** 从只拟合专家动作，扩展到预测未来、估计进度、学习价值和收集自身失败。可以从[样本加权的训练入口](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L237)和[构造特征蒸馏目标的入口](../../../lerobot/src/lerobot/policies/lingbot_vla_v2/modeling_lingbot_vla_v2.py#L2231)分别追踪标量权重和额外目标怎样改变梯度。见 [[algorithms/foundations/comparisons|机制对照]]。
+**学习信号的演进。** 从只拟合专家动作，扩展到预测未来、估计进度、学习价值和收集自身失败。可以从[样本加权的训练入口](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L237)和[构造特征蒸馏目标的入口](../../../lerobot/src/lerobot/policies/lingbot_vla_v2/modeling_lingbot_vla_v2.py#L2231)分别追踪标量权重和额外目标怎样改变梯度。见 [[algorithms/index|机制对照]]。
 
-**执行的演进。** 从消费固定队列，到时间集成、异步重叠、训练期条件和流式 token。比较它们时固定观测频率、动作更新频率与最大可接受偏差，分别看首步延迟和持续运行的尾延迟。见 [[algorithms/methods/rtc|实时动作块]] 和 [[architecture/inference|推理引擎]]。
+**执行的演进。** 从消费固定队列，到时间集成、异步重叠、训练期条件和流式 token。比较它们时固定观测频率、动作更新频率与最大可接受偏差，分别看首步延迟和持续运行的尾延迟。见 [[algorithms/control/rtc|实时动作块]] 和 [[architecture/inference|推理引擎]]。

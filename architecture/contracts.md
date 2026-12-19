@@ -22,7 +22,7 @@
 
 [build_dataset_frame](../../lerobot/src/lerobot/utils/feature_utils.py#L111) 遍历数据规格，跳过系统字段，选择指定前缀。对一维 `float32`，按 `names` 逐个取值并组成向量。对图像或视频，按键移去对应的图像前缀去找硬件帧。默认一帧还会带有 [timestamp、frame_index、episode_index、index、task_index](../../lerobot/src/lerobot/utils/constants.py#L112)。
 
-设状态顺序为 `[elbow,gripper]`，动作顺序为 `[gripper,elbow]`。二者都长 2，直接执行 `action-state` 就会跨关节相减。正确变换必须先按物理维度配对，还要指定哪些维度保持绝对值。后面即使能完美反归一化，也修复不了先前的错配。详见 [[algorithms/methods/actions|相对动作的参考系]]。
+设状态顺序为 `[elbow,gripper]`，动作顺序为 `[gripper,elbow]`。二者都长 2，直接执行 `action-state` 就会跨关节相减。正确变换必须先按物理维度配对，还要指定哪些维度保持绝对值。后面即使能完美反归一化，也修复不了先前的错配。详见 [[algorithms/training/actions|相对动作的参考系]]。
 
 ## 2. 规格何时丢失物理信息
 

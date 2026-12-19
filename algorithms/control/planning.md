@@ -1,6 +1,6 @@
 # 分层控制：把视觉语言回答变成一次有效的子任务切换
 
-[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/methods/index|方法卷]] · [[algorithms/methods/metrics|下一章：评测指标]]
+[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/training/index|方法卷]] · [[algorithms/evaluation/metrics|下一章：评测指标]]
 
 “把桌面收拾干净”可以包含发现物体、接近、抓取、移动和松开。低层控制器每几十毫秒需要一个动作，高层规划器则可能花数秒判断物体是否已经拿稳。系统要保证低层收到的每条新指令都对应当前目标，并且真正有机会执行。
 

@@ -23,7 +23,7 @@
 - 四段工作合计 34 ms，仍有 16 ms 供这一组等待。计时器按累计截止时间等待，晚到的第一段可以消耗后一段的余量。
 - 如果四段耗时改为 `[22,10,10,10]` ms，合计 52 ms，整组超过策略预算。
 
-[源码](../../lerobot/src/lerobot/utils/cycle_timer.py#L375)分别计数 `slot_overruns` 与 `groups_over`。第一组可能包含两次相邻推理和设备初始化，退出整组稳态判断，但各 tick 仍进入工作时间统计。组判断使用实际工作总和；[实际命令频率](../../lerobot/src/lerobot/utils/cycle_timer.py#L449)用已统计的 tick 数除以时间跨度。因此调度等待过长也可能造成实际频率偏低。队列无新目标时另记 `starved_tick`，见 [[algorithms/methods/scheduling|动作调度]]。
+[源码](../../lerobot/src/lerobot/utils/cycle_timer.py#L375)分别计数 `slot_overruns` 与 `groups_over`。第一组可能包含两次相邻推理和设备初始化，退出整组稳态判断，但各 tick 仍进入工作时间统计。组判断使用实际工作总和；[实际命令频率](../../lerobot/src/lerobot/utils/cycle_timer.py#L449)用已统计的 tick 数除以时间跨度。因此调度等待过长也可能造成实际频率偏低。队列无新目标时另记 `starved_tick`，见 [[algorithms/control/scheduling|动作调度]]。
 
 ### 采集和自主执行分别把哪个动作交给图表
 
@@ -52,7 +52,7 @@
 3. [_confirm_torque](../../lerobot/src/lerobot/robots/metal_follower/mit_bus.py#L406)要求每轮每台电机都有比基准更新的反馈，且使能状态与目标一致。任何一台未满足就把连续计数清零。失能判断把故障也视为没有使能。
 4. [disable_torque](../../lerobot/src/lerobot/robots/metal_follower/mit_bus.py#L261)收到确认后才清本地标记。超时会留下待处理状态。
 
-这个协议确认的是控制状态。要判断关节是否抵达目标，还要将随后有效的实测位置与目标按时间对齐，并结合 [[algorithms/methods/control|控制器与机械响应]] 解释误差。
+这个协议确认的是控制状态。要判断关节是否抵达目标，还要将随后有效的实测位置与目标按时间对齐，并结合 [[algorithms/control/control|控制器与机械响应]] 解释误差。
 
 **诊断命令也可能驱动硬件。** [lerobot-setup-can 的探测](../../lerobot/src/lerobot/scripts/lerobot_setup_can.py#L123)向指定 ID 发使能帧，收集响应后发失能帧。[测速循环](../../lerobot/src/lerobot/scripts/lerobot_setup_can.py#L248)重复发送使能帧，循环后关闭总线，在这条测速路径末尾没有对应的失能发送。它把 `recv` 得到的任一消息计作一次成功，以成功样本的平均延迟估算频率。总线上存在其他发言者时，输出值可能包含其他设备的消息。真机诊断前应按设备的使能风险安排支撑和停机措施。
 
@@ -60,7 +60,7 @@
 
 实时 Rerun 将 `front` 记为 `observation.front`。模型可能使用 `observation.images.front`。[相机匹配](../../lerobot/src/lerobot/utils/rerun_visualization.py#L162)尝试原名和两种规范前缀，从已记录的图像尺寸中找对应画面。Foxglove 则[规范化主题名](../../lerobot/src/lerobot/utils/foxglove_visualization.py#L123)，图像如 `/observation/images/front`，标量按观测与动作聚合。由于名字里的点会替换为下划线，`arm.left` 与 `arm_left` 可能映到同一主题。
 
-两条路径的策略预测都取**批次第一个环境**。对 640×480 的图像，比例框 `[0.25,0.1,0.75,0.6]` 转为 `[160,48,480,288]`。见 [Rerun 比例到像素](../../lerobot/src/lerobot/utils/rerun_visualization.py#L202)和 [Foxglove 标注](../../lerobot/src/lerobot/utils/foxglove_visualization.py#L303)。空检测列表会清框。相机没找到时跳过框，这与明确返回空列表的效果不同。如果模型在补边画面上输出比例，先在模型侧还原到对应相机的坐标，计算方式见 [[algorithms/methods/imaging|几何重采样]]。
+两条路径的策略预测都取**批次第一个环境**。对 640×480 的图像，比例框 `[0.25,0.1,0.75,0.6]` 转为 `[160,48,480,288]`。见 [Rerun 比例到像素](../../lerobot/src/lerobot/utils/rerun_visualization.py#L202)和 [Foxglove 标注](../../lerobot/src/lerobot/utils/foxglove_visualization.py#L303)。空检测列表会清框。相机没找到时跳过框，这与明确返回空列表的效果不同。如果模型在补边画面上输出比例，先在模型侧还原到对应相机的坐标，计算方式见 [[algorithms/training/imaging|几何重采样]]。
 
 **深度对比度的陷阱。** [实时 Foxglove 图像函数](../../lerobot/src/lerobot/utils/foxglove_visualization.py#L245)把非 `uint8` 单通道视为深度。默认将输入范围线性映射到显示上限，浮点为 1，整数为 10000。没有固定范围时，使用该帧的最小和最大值。若同一物体距离为 1 m，两帧范围分别是 `[0,2]` 和 `[0,4]`，它在显示值中从 0.5 变成 0.25。[数据集回看](../../lerobot/src/lerobot/utils/foxglove_visualization.py#L593)显式传入 `raw_depth_values=True`，跳过这步。Rerun 实时路径则[依据单通道帧类型选择每米单位数](../../lerobot/src/lerobot/utils/rerun_visualization.py#L143)。
 
@@ -74,7 +74,7 @@
 
 ## 五、为什么 RTC 调试记录有时少了几步
 
-[RTC Tracker](../../lerobot/src/lerobot/policies/rtc/debug_tracker.py#L164)用去噪时间四舍五入到六位小数作为字典键。相同键更新已有记录，只覆盖本次传入的非空字段。超过容量则删除最先插入的键。这样同一时间的原始速度、修正项和最终结果可以在不同调用中补齐。若跨多次采样复用同一个跟踪器且未重置，同一时间网格也会合并记录。这里的时间是 [[algorithms/methods/rtc|采样器中的时间参数]]。
+[RTC Tracker](../../lerobot/src/lerobot/policies/rtc/debug_tracker.py#L164)用去噪时间四舍五入到六位小数作为字典键。相同键更新已有记录，只覆盖本次传入的非空字段。超过容量则删除最先插入的键。这样同一时间的原始速度、修正项和最终结果可以在不同调用中补齐。若跨多次采样复用同一个跟踪器且未重置，同一时间网格也会合并记录。这里的时间是 [[algorithms/control/rtc|采样器中的时间参数]]。
 
 把某次记录交给[轨迹绘图函数](../../lerobot/src/lerobot/policies/rtc/debug_visualizer.py#L65)后，三维输入只取批次第一个样本，横轴从 `start_from` 开始连续编号，曲线数量取动作维数和可用子图数量的较小值。要对齐两块预测，应按它们各自对应的实际起始动作编号设置横轴。图上这条轴表达动作位置，与跟踪器用来合并记录的去噪时间是两个量。
 

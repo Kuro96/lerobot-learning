@@ -55,7 +55,7 @@ flowchart LR
 
 1. 第 0 步 `rename_observations` 的初始映射为空。第 1 步把两行一维向量分别加上批次轴，得到 `[1,2]`，任务变为 `["提起"]`。
 2. 第 2 步迁移设备。第 3 步把批次中唯一一行的状态变成 `[1, 0.5]`，动作目标变成 `[1, -1]`。ACT 训练用的动作块还有时间轴，统计量仍沿末轴广播。
-3. 推理时，若策略给这一行预测 `[0.5, -1]`，后处理先算 `[0.5×4+10, -1×2+5] = [12, 3]`，再移到 CPU。同步引擎随后去掉大小为 1 的批次轴。相关的数值边界见 [[algorithms/methods/normalization|统计量和归一化]]。
+3. 推理时，若策略给这一行预测 `[0.5, -1]`，后处理先算 `[0.5×4+10, -1×2+5] = [12, 3]`，再移到 CPU。同步引擎随后去掉大小为 1 的批次轴。相关的数值边界见 [[algorithms/training/normalization|统计量和归一化]]。
 
 训练循环在[取到批次后](../../lerobot/src/lerobot/scripts/lerobot_train.py#L854)把预处理结果送进模型计算损失。在线的 [`SyncInferenceEngine.get_action`](../../lerobot/src/lerobot/inference/sync.py#L121) 则先准备观测、执行预处理，再调用 `select_action`。[`policy_output_to_transition`](../../lerobot/src/lerobot/processor/converters.py#L359) 接受裸张量，也接受带 `prediction` 的策略输出。引擎抽出动作单独后处理，有额外预测时再把它与动作打包。若直接把整份策略输出交给标准后处理器，张量类型检查会在入口失败。
 
@@ -97,6 +97,6 @@ flowchart LR
 
 ## 恢复之后还要接回运行状态
 
-[通用成对加载器](../../lerobot/src/lerobot/processor/factory.py#L209) 为两侧分别指定批次和动作转换器，随后把后处理器中尚未连接的 `AbsoluteActionsProcessorStep` 指回预处理器的 `RelativeActionsProcessorStep`。独立加载两个 JSON 时，默认转换器都面向批次，跨对象的引用也需要调用者补上。同步执行动作块还要由[部署入口](../../lerobot/src/lerobot/rollout/context.py#L654)绑定策略队列，才能在整块执行期间保留同一参考状态。推导见 [[algorithms/methods/actions|动作坐标和参考状态]]。
+[通用成对加载器](../../lerobot/src/lerobot/processor/factory.py#L209) 为两侧分别指定批次和动作转换器，随后把后处理器中尚未连接的 `AbsoluteActionsProcessorStep` 指回预处理器的 `RelativeActionsProcessorStep`。独立加载两个 JSON 时，默认转换器都面向批次，跨对象的引用也需要调用者补上。同步执行动作块还要由[部署入口](../../lerobot/src/lerobot/rollout/context.py#L654)绑定策略队列，才能在整块执行期间保留同一参考状态。推导见 [[algorithms/training/actions|动作坐标和参考状态]]。
 
 这种状态决定了并发边界。[观测步骤](../../lerobot/src/lerobot/processor/pipeline.py#L2004)把当前 transition 存在实例上并浅复制字典；[流水线切片](../../lerobot/src/lerobot/processor/pipeline.py#L1720)也会复用步骤对象。若循环 A 在预处理后暂停，循环 B 用同一个相对动作步骤写入另一台机器人的状态，A 的后处理就可能用错参考值。独立控制循环应分别构造处理器对，或把依赖同一状态的调用串行执行。切换回合时可参照[同步引擎的 `reset`](../../lerobot/src/lerobot/inference/sync.py#L85)，同时清理策略和前后处理器；[流水线的 `reset`](../../lerobot/src/lerobot/processor/pipeline.py#L1836)只会逐步调用各步骤自己的重置逻辑。

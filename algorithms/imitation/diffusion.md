@@ -194,7 +194,7 @@ conditional_sample(B, global_cond, noise=None):
 > [!WARNING] 干净样本的裁剪范围与动作归一化
 > 默认的 `clip_sample_range=1` 与状态和动作的 `MIN_MAX` 变换配套。若某关节的示范范围为 $[10,50]$ 度，第 3 节算得的归一化动作 0.35 经逆变换后对应 $10+(1.35/2)\times40=37$ 度（[normalize_processor.py#L367](../../../lerobot/src/lerobot/processor/normalize_processor.py#L367)）。
 >
-> 若将动作改为按均值和标准差归一化，却仍将估计的干净样本裁剪到 $[-1,1]$，裁剪边界就对应均值两侧各一个标准差。此时，偏离均值超过一个标准差的夹爪开合命令可能被截断，导致实际开合幅度不足（详见 [[algorithms/methods/normalization|归一化与逆变换]]）。
+> 若将动作改为按均值和标准差归一化，却仍将估计的干净样本裁剪到 $[-1,1]$，裁剪边界就对应均值两侧各一个标准差。此时，偏离均值超过一个标准差的夹爪开合命令可能被截断，导致实际开合幅度不足（详见 [[algorithms/training/normalization|归一化与逆变换]]）。
 
 ### 4.2 观测缓存、动作队列与重规划
 

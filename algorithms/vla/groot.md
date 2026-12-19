@@ -3,7 +3,7 @@
 
 假设一个 LIBERO 检查点的动作头生成 40 步，每步 132 个数，`libero_sim` 的 `delta_indices` 长度是 16，环境接收 7 维动作，策略配置仍是 `chunk_size=n_action_steps=40`。一次预测会返回 `[B,16,7]`，同步队列只取前 8 步。第 7 维若是解码后的夹爪值 0.8，默认送给环境的是 −1。要解释这四次变化，得沿着同一条数据流追踪**机体编号、有效位置、统计量和执行时刻**。
 
-[GR00T N1 白皮书](https://arxiv.org/abs/2503.14734)给出视觉语言推理与连续运动生成分工的思路。[N1.7 模型卡](https://huggingface.co/nvidia/GR00T-N1.7-3B)对应本章这一代权重。LeRobot 0.7.2 在仓库内实现 `GR00TN17`、Qwen3-VL 包装和动作头；整条调用见 [`forward` 与 `get_action`](../../../lerobot/src/lerobot/policies/groot/groot_n1_7.py#L895)。理解动作的坐标和时间基准可先读 [[algorithms/methods/actions|动作表示]]。
+[GR00T N1 白皮书](https://arxiv.org/abs/2503.14734)给出视觉语言推理与连续运动生成分工的思路。[N1.7 模型卡](https://huggingface.co/nvidia/GR00T-N1.7-3B)对应本章这一代权重。LeRobot 0.7.2 在仓库内实现 `GR00TN17`、Qwen3-VL 包装和动作头；整条调用见 [`forward` 与 `get_action`](../../../lerobot/src/lerobot/policies/groot/groot_n1_7.py#L895)。理解动作的坐标和时间基准可先读 [[algorithms/training/actions|动作表示]]。
 
 ## 两份配置分别决定什么
 
@@ -83,7 +83,7 @@ $$
 2. [执行长度](../../../lerobot/src/lerobot/policies/groot/configuration_groot.py#L188)在读到 `libero_sim` 的检查点长度后再限制为至多 8，`select_action` 入队 8 步并逐次弹出。若只给出机体名而读不到 `delta_indices`，这里没有 8 步上界。
 3. 原生解码器按检查点组序反归一化；`action_decode_transform=auto` 对 `libero_sim` 启用[标量夹爪变换](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L2244) $g'=-\operatorname{sign}(2g-1)$。所以 $0.2,0.5,0.8$ 分别得到 $+1,0,-1$。若上层已转换，显式 `none` 可关掉这一步。
 
-接入 [[algorithms/methods/rtc|实时分块]] 时，上一块尾部可以初始化本块前缀。冻结长度取延迟步数并夹到重叠长度内；冻结段速度乘 0，过渡段按 $(1-e^{-rs})/(1-e^{-r})$ 逐步放开，默认 $r=6$。包装器把跨批次、跨通道均为零的尾行当作补齐移除，真实全零尾动作也会被截掉。[前缀构造](../../../lerobot/src/lerobot/policies/groot/modeling_groot.py#L408) · [速度权重](../../../lerobot/src/lerobot/policies/groot/groot_n1_7.py#L675)
+接入 [[algorithms/control/rtc|实时分块]] 时，上一块尾部可以初始化本块前缀。冻结长度取延迟步数并夹到重叠长度内；冻结段速度乘 0，过渡段按 $(1-e^{-rs})/(1-e^{-r})$ 逐步放开，默认 $r=6$。包装器把跨批次、跨通道均为零的尾行当作补齐移除，真实全零尾动作也会被截掉。[前缀构造](../../../lerobot/src/lerobot/policies/groot/modeling_groot.py#L408) · [速度权重](../../../lerobot/src/lerobot/policies/groot/groot_n1_7.py#L675)
 
 ## 反例：相对动作逐步解码会换掉参考点
 

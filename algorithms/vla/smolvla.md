@@ -134,4 +134,4 @@ $$
 
 [select_action](../../../lerobot/src/lerobot/policies/smolvla/modeling_smolvla.py#L270) 在队列为空时才同步规划，取前 `n_action_steps` 步入队。论文的异步控制另有客户端与策略服务器：当剩余动作比例低于阈值时提前请求新块，并按关节空间相似度过滤近似重复观测。这里有一个可以手算的调度下界。设控制周期为 $\Delta$，从发送观测到下一块可用耗时为 $\ell$，需要至少预留 $\lceil\ell/\Delta\rceil$ 步。以 30 Hz、假设端到端延迟 0.18 秒为例，要预留 6 步；50 步块中相当于 12%。若按严格小于阈值才触发，还要留出跨过阈值那一步和延迟波动的余量。
 
-本地要重叠规划与执行，可沿 [RTCInferenceEngine](../../../lerobot/src/lerobot/inference/rtc.py#L108) 追踪整块请求与队列调度；[采样入口](../../../lerobot/src/lerobot/policies/smolvla/modeling_smolvla.py#L811)将上一块余量、推理延迟和执行窗口传给积分器。[[algorithms/methods/rtc|实时动作分块]]解释怎样约束两块交界，[[architecture/inference|推理架构]]解释队列由谁持有。若动作块内部已经平滑、每逢队列耗尽却停一下，优先检查请求时刻和端到端延迟；若同一块里夹爪就提前闭合，则应回到相机视角、状态映射、示范时序和动作专家。
+本地要重叠规划与执行，可沿 [RTCInferenceEngine](../../../lerobot/src/lerobot/inference/rtc.py#L108) 追踪整块请求与队列调度；[采样入口](../../../lerobot/src/lerobot/policies/smolvla/modeling_smolvla.py#L811)将上一块余量、推理延迟和执行窗口传给积分器。[[algorithms/control/rtc|实时动作分块]]解释怎样约束两块交界，[[architecture/inference|推理架构]]解释队列由谁持有。若动作块内部已经平滑、每逢队列耗尽却停一下，优先检查请求时刻和端到端延迟；若同一块里夹爪就提前闭合，则应回到相机视角、状态映射、示范时序和动作专家。

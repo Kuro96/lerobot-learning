@@ -113,8 +113,8 @@ $$
 t_i=i/N,\qquad X_{i+1}=X_i+\hat v_\theta(X_i,C,\lfloor999t_i\rfloor)/N,\quad i=0,\ldots,N-1.
 $$
 
-若上例沿途速度恰好恒为 0.8，每轮增加 0.025，32 轮后从 $-0.6$ 到 $0.2$。实际推理每轮重新查询网络。第一轮索引 0，最后一轮 967，终点不再额外求值。若启用实时分块，须经 [predict_action_chunk](../../../lerobot/src/lerobot/policies/evo1/modeling_evo1.py#L481) 传入延迟或上块余量；[共享积分器](../../../lerobot/src/lerobot/policies/common/flow_matching.py#L382) 为 RTC 换算时间和速度方向，详见 [[algorithms/methods/rtc|实时分块的引导过程]]。
+若上例沿途速度恰好恒为 0.8，每轮增加 0.025，32 轮后从 $-0.6$ 到 $0.2$。实际推理每轮重新查询网络。第一轮索引 0，最后一轮 967，终点不再额外求值。若启用实时分块，须经 [predict_action_chunk](../../../lerobot/src/lerobot/policies/evo1/modeling_evo1.py#L481) 传入延迟或上块余量；[共享积分器](../../../lerobot/src/lerobot/policies/common/flow_matching.py#L382) 为 RTC 换算时间和速度方向，详见 [[algorithms/control/rtc|实时分块的引导过程]]。
 
 普通 [select_action](../../../lerobot/src/lerobot/policies/evo1/modeling_evo1.py#L529) 把前 `n_action_steps` 个向量入队，逐次弹出，仍是补宽后的动作。[输出流水线](../../../lerobot/src/lerobot/policies/evo1/processor_evo1.py#L421) 先反归一化，再裁到 `postprocess_action_dim` 或动作特征宽度，随后可选 [夹爪二值化](../../../lerobot/src/lerobot/policies/evo1/processor_evo1.py#L172)。默认关闭；开启且沿用阈值时，第 7 维严格大于 0.5 返回 $-1$，恰为 0.5 返回 $+1$。阈值作用在反归一化后的单位上。
 
-[本地作者格式 LIBERO 示例](../../../lerobot/docs/source/evo1.mdx#L296) 用 14 步重规划、7 维裁剪和夹爪二值化；原生数据集示例还有不同的相机键。[重载处理器](../../../lerobot/src/lerobot/policies/evo1/processor_evo1.py#L326) 会重建批转换、补齐统计量并重设动作后处理。迁移已有模型时，若动作曲线合理却夹爪反向，优先核对动作空间和阈值两侧的取值；若方向和目标都错，再查图像顺序及任务截断。需要比较不同分块方案的重规划代价，可接着看 [[algorithms/methods/scheduling|推理与执行调度]]。
+[本地作者格式 LIBERO 示例](../../../lerobot/docs/source/evo1.mdx#L296) 用 14 步重规划、7 维裁剪和夹爪二值化；原生数据集示例还有不同的相机键。[重载处理器](../../../lerobot/src/lerobot/policies/evo1/processor_evo1.py#L326) 会重建批转换、补齐统计量并重设动作后处理。迁移已有模型时，若动作曲线合理却夹爪反向，优先核对动作空间和阈值两侧的取值；若方向和目标都错，再查图像顺序及任务截断。需要比较不同分块方案的重规划代价，可接着看 [[algorithms/control/scheduling|推理与执行调度]]。

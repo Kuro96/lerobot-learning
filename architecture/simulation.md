@@ -134,7 +134,7 @@ flowchart TD
 
 LIBERO 在[建立单行工厂](../../lerobot/src/lerobot/sim/integrations/libero.py#L455)时传入 `episode_index=i` 和 `n_envs=B`；[实例](../../lerobot/src/lerobot/sim/integrations/libero.py#L203)用前者初始化下标，后者作为步长。[每次 reset](../../lerobot/src/lerobot/sim/integrations/libero.py#L375)既给内部环境设种子，也按 $(i+bB)\bmod M$ 载入初态，然后下标加 $B$。默认再执行 10 步 `[0,0,0,0,0,0,-1]` 让物体稳定。这些步属于重置过程，外层计数从 0 开始。`hard_reset=False` 要求 `init_states=True`；[创建渲染器时的注释](../../lerobot/src/lerobot/sim/integrations/libero.py#L303)说明软重置会省掉重建，稳定过程却可能改变观测。对比实验应保持这两个开关一致。
 
-RoboCasa 在[工厂中绑定行号](../../lerobot/src/lerobot/sim/integrations/robocasa.py#L337)，[重置时再加一次](../../lerobot/src/lerobot/sim/integrations/robocasa.py#L274)。评测器已经按行递增种子，于是内层得到 $s_0+bB+2i$，相邻批可以出现相同的内层种子。RoboMME 的[工厂绑定](../../lerobot/src/lerobot/sim/integrations/robomme.py#L223)则固定了数据记录编号。若目标是比较覆盖了多少独立初态，应保留这些编号、批宽和重置规则，详见 [[algorithms/methods/metrics|初态配对与统计不确定性]]。
+RoboCasa 在[工厂中绑定行号](../../lerobot/src/lerobot/sim/integrations/robocasa.py#L337)，[重置时再加一次](../../lerobot/src/lerobot/sim/integrations/robocasa.py#L274)。评测器已经按行递增种子，于是内层得到 $s_0+bB+2i$，相邻批可以出现相同的内层种子。RoboMME 的[工厂绑定](../../lerobot/src/lerobot/sim/integrations/robomme.py#L223)则固定了数据记录编号。若目标是比较覆盖了多少独立初态，应保留这些编号、批宽和重置规则，详见 [[algorithms/evaluation/metrics|初态配对与统计不确定性]]。
 
 ## 一次步进如何保持批宽
 

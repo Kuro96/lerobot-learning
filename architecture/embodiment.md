@@ -85,7 +85,7 @@ YAM [只测夹爪两端](../../lerobot/src/lerobot/robots/yam_follower/yam_follo
 
 主臂侧，[BiSOLeader](../../lerobot/src/lerobot/teleoperators/bi_so_leader/bi_so_leader.py#L102) 同时提供双端扭矩开关和按侧回写；[BiOpenArmMini](../../lerobot/src/lerobot/teleoperators/bi_openarm_mini/bi_openarm_mini.py#L48) 固定子臂 `side` 并拆分反馈，但双臂包装类没有公开单臂的那对扭矩开关。[BiOpenArmLeader](../../lerobot/src/lerobot/teleoperators/bi_openarm_leader/bi_openarm_leader.py#L87) 和 [BiRebot102Leader](../../lerobot/src/lerobot/teleoperators/bi_rebot_102_leader/bi_rebot_102_leader.py#L77) 合并左右读数、反馈特征为空。因此判断可否自动对齐，要看传给[交接助手](../../lerobot/src/lerobot/common/control_utils.py#L191)的最外层对象。
 
-[BiYam](../../lerobot/src/lerobot/robots/bi_yam_follower/bi_yam_follower.py#L110) 和 [BiMetal](../../lerobot/src/lerobot/robots/bi_metal_follower/bi_metal_follower.py#L105) 改写连接流程：先开两条总线、完成必要的校准和相机连接，检查两臂初始位置后再启动控制器。两条线程共享故障事件。[BiMetalLeader](../../lerobot/src/lerobot/teleoperators/bi_metal_leader/bi_metal_leader.py#L40) 则复用一套浮动的双臂。两端如何停机以及保持力是否持续，见 [[algorithms/methods/control|真机控制与安全边界]]。
+[BiYam](../../lerobot/src/lerobot/robots/bi_yam_follower/bi_yam_follower.py#L110) 和 [BiMetal](../../lerobot/src/lerobot/robots/bi_metal_follower/bi_metal_follower.py#L105) 改写连接流程：先开两条总线、完成必要的校准和相机连接，检查两臂初始位置后再启动控制器。两条线程共享故障事件。[BiMetalLeader](../../lerobot/src/lerobot/teleoperators/bi_metal_leader/bi_metal_leader.py#L40) 则复用一套浮动的双臂。两端如何停机以及保持力是否持续，见 [[algorithms/control/control|真机控制与安全边界]]。
 
 ## 键盘、手柄和手机：原始输入由谁解释
 
@@ -104,7 +104,7 @@ YAM [只测夹爪两端](../../lerobot/src/lerobot/robots/yam_follower/yam_follo
 3. [默认处理器工厂](../../lerobot/src/lerobot/processor/factory.py#L68)把底盘映射插到已有步骤之前，把 [HoldUncommandedJointsProcessorStep](../../lerobot/src/lerobot/processor/hold_joints_processor.py#L36) 放在最后。缺少某个位置目标时，它记住**第一次缺失时**的实测值。若肩部先读到 20、后来因负载下垂到 18，仍命令 20。显式目标优先，之后再次缺失仍可能使用原缓存，直到 `reset()`。观测每轮都需要提供对应键。
 4. 若有反馈，[组合器按各设备的 `feedback_features` 筛选并去掉前缀](../../lerobot/src/lerobot/teleoperators/composite.py#L154)。任一设备仍连接就视作还有资源要清理，断开按连接逆序执行。这与双臂必须全部就绪的判断不同。
 
-[手机接口](../../lerobot/src/lerobot/teleoperators/phone/teleop_phone.py#L509)在 iOS、Android 实现之间分派，输出位置、旋转、使能和夹爪输入。手机示例把这些输入先转换为末端目标，再做逆解。另一个 [Isaac Teleop XR 示例](../../lerobot/examples/isaac_teleop_to_so101/common.py#L371) 在重新握紧时用实测关节正解重设位置参考，并重置限步与逆解状态；[方向参考](../../lerobot/examples/isaac_teleop_to_so101/isaac_teleop/clutch.py#L87)沿用上次命令。松开后返回 `None`，由[示例自己的采集循环](../../lerobot/examples/isaac_teleop_to_so101/record.py#L158)锁存保持姿态，保存的是关节动作。两套示例可得到完全不同的监督标签，具体坐标推导见 [[algorithms/methods/kinematics|运动学、旋转与逆解]]。
+[手机接口](../../lerobot/src/lerobot/teleoperators/phone/teleop_phone.py#L509)在 iOS、Android 实现之间分派，输出位置、旋转、使能和夹爪输入。手机示例把这些输入先转换为末端目标，再做逆解。另一个 [Isaac Teleop XR 示例](../../lerobot/examples/isaac_teleop_to_so101/common.py#L371) 在重新握紧时用实测关节正解重设位置参考，并重置限步与逆解状态；[方向参考](../../lerobot/examples/isaac_teleop_to_so101/isaac_teleop/clutch.py#L87)沿用上次命令。松开后返回 `None`，由[示例自己的采集循环](../../lerobot/examples/isaac_teleop_to_so101/record.py#L158)锁存保持姿态，保存的是关节动作。两套示例可得到完全不同的监督标签，具体坐标推导见 [[algorithms/control/kinematics|运动学、旋转与逆解]]。
 
 ## 移动平台：同样能转向，命令含义不同
 
@@ -136,7 +136,7 @@ YAM [只测夹爪两端](../../lerobot/src/lerobot/robots/yam_follower/yam_follo
 | [控制线程](../../lerobot/src/lerobot/robots/unitree_g1/unitree_g1.py#L340) | 复制输入字典，用最新底层状态运行 `run_step`。与复位共用控制锁，另用命令锁串行写底层消息。普通步行控制器负责腿和腰，SONIC 负责全身。 |
 | [外层 send_action](../../lerobot/src/lerobot/robots/unitree_g1/unitree_g1.py#L583) | 无控制器时直接发布；有控制器时合并共享输入，另外即时发送臂 `.q`。底层[复用命令消息](../../lerobot/src/lerobot/robots/unitree_g1/unitree_g1.py#L270)，只更新本次出现的活动关节。 |
 
-[动作声明](../../lerobot/src/lerobot/robots/unitree_g1/unitree_g1.py#L315) 随控制器而变。无控制器时是所有活动 `.q`；GR00T 或 Holosoma 时是臂 `.q` 加四个摇杆轴和 16 个按键，29 轴机身共 34 项，23 轴机身共 30 项；SONIC 用自己的 64 项 `motion_token.*.pos` 覆盖动作和低维观测声明。底层读取的原始字段仍可用于控制，写入数据集时才按声明筛选。控制器的历史拼接和解码见 [[algorithms/methods/control|三个 G1 控制器]]。
+[动作声明](../../lerobot/src/lerobot/robots/unitree_g1/unitree_g1.py#L315) 随控制器而变。无控制器时是所有活动 `.q`；GR00T 或 Holosoma 时是臂 `.q` 加四个摇杆轴和 16 个按键，29 轴机身共 34 项，23 轴机身共 30 项；SONIC 用自己的 64 项 `motion_token.*.pos` 覆盖动作和低维观测声明。底层读取的原始字段仍可用于控制，写入数据集时才按声明筛选。控制器的历史拼接和解码见 [[algorithms/control/control|三个 G1 控制器]]。
 
 [G1 遥操作器](../../lerobot/src/lerobot/teleoperators/unitree_g1/unitree_g1.py#L131) 要求两侧外骨骼串口一起配置或一起留空。留空时只返回 20 项无线遥控数据。两侧启用时，[串口读取](../../lerobot/src/lerobot/teleoperators/unitree_g1/exo_serial.py#L43)取最近的有效 16 通道样本，一份样本同时供正逆解和摇杆使用。摇杆按[静止中心与半量程](../../lerobot/src/lerobot/teleoperators/unitree_g1/exo_serial.py#L149)归一化，缺样本沿用上次摇杆值。无线轴任一幅值超过 $10^{-3}$ 或有按键时，[优先选无线源](../../lerobot/src/lerobot/teleoperators/unitree_g1/unitree_g1.py#L234)。臂逆解默认按上次目标和实际间隔限速 2 rad/s，间隔上限 0.1 s；相隔 20 ms 时每轴最多改 0.04 rad，第一轮没有旧目标。
 

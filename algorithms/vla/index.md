@@ -23,7 +23,7 @@
 9. [[algorithms/vla/groot|GR00T N1.7]]　从原生 40×132 动作到指定机体的命令，逐项核对掩码与解码顺序。
 10. [[algorithms/vla/xvla|X-VLA]]　软提示、域专用投影、控制表示与环境适配。
 11. [[algorithms/vla/dm05|DM0.5]]　逐层读取视觉语言上下文，动作预填怎样影响掩码与损失。
-12. [[algorithms/vla/lingbot|LingBot-VLA 2.0]]　共享的 55 维槽位、双流注意力、混合专家和双查询蒸馏。
+12. [[algorithms/vla/lingbot_vla2|LingBot-VLA 2.0]]　共享的 55 维槽位、双流注意力、混合专家和双查询蒸馏。
 
 ## 四　语言反馈怎样参与动作
 
@@ -38,8 +38,8 @@
 |---|---|---|
 | 对照 π0 与 π0.5 | 状态数值、离散化范围、记忆窗口和生成步数 | [[algorithms/foundations/flow\|流匹配]] |
 | 对照 FAST 与 NAT | 同一动作轨迹、采集频率、动作宽度和首步交付条件 | [[algorithms/foundations/representations\|表示误差]] |
-| 对照 GR00T、X-VLA 与 LingBot | 关节名、机体编号、有效掩码与反变换顺序 | [[algorithms/methods/adaptation\|适配]] |
+| 对照 GR00T、X-VLA 与 LingBot | 关节名、机体编号、有效掩码与反变换顺序 | [[algorithms/training/adaptation\|适配]] |
 | 对照 EO-1、FineART 与 G0.5 | 完整消息、目标消息索引、部署时还能看到的提示 | [[architecture/language\|消息与模板]] |
-| 对照视觉教师和显式未来视频 | 当前与未来图像的使用位置、梯度流向、部署耗时 | [[algorithms/methods/teachers\|视觉蒸馏]] |
+| 对照视觉教师和显式未来视频 | 当前与未来图像的使用位置、梯度流向、部署耗时 | [[algorithms/vla/lingbot_vla2\|视觉蒸馏]] |
 
-模型能回答问题、能生成动作、能接受后台查询是三个独立条件。沿 [[architecture/inference|推理引擎]] 和 [[algorithms/methods/planning|分层规划]] 查看答案何时才会改变物理执行。
+模型能回答问题、能生成动作、能接受后台查询是三个独立条件。沿 [[architecture/inference|推理引擎]] 和 [[algorithms/control/planning|分层规划]] 查看答案何时才会改变物理执行。

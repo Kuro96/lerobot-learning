@@ -29,7 +29,7 @@ flowchart TD
 
 **运行设备先于数据，数据先于模型。** [脚本初始化](../../lerobot/src/lerobot/scripts/lerobot_train.py#L545)解析进程拓扑、设置种子、cuDNN 和 TF32，然后由主进程先构造数据集，其余进程在屏障之后构造各自的实例。共享缓存时可以复用下载结果；进程持有各自的读取器。策略分支把 `ds_meta` 和 `rename_map` 交给 `make_policy`；[奖励分支](../../lerobot/src/lerobot/scripts/lerobot_train.py#L598)把统计量和元数据交给 `make_reward_model`，再检查 `is_trainable`，零样本推理模型在此停止。奖励训练还会拒绝 PEFT。
 
-**参数集合先于优化器，优化器先于分片。** [装配 PEFT](../../lerobot/src/lerobot/scripts/lerobot_train.py#L625)后，策略已经具有实际要训练的参数。[优化器工厂](../../lerobot/src/lerobot/optim/factory.py#L41)据此建立参数组，再与模型一道交给 `accelerator.prepare`。先建优化器再注入适配器，会让新增矩阵没有对应的更新位置。FSDP2 又要求能把这些组映射到分片后的参数；EMA 则在 `prepare` 后才克隆可训练参数。细节见 [[architecture/distributed|数据并行与 FSDP2]] 和 [[algorithms/methods/adaptation|冻结与微调]]。
+**参数集合先于优化器，优化器先于分片。** [装配 PEFT](../../lerobot/src/lerobot/scripts/lerobot_train.py#L625)后，策略已经具有实际要训练的参数。[优化器工厂](../../lerobot/src/lerobot/optim/factory.py#L41)据此建立参数组，再与模型一道交给 `accelerator.prepare`。先建优化器再注入适配器，会让新增矩阵没有对应的更新位置。FSDP2 又要求能把这些组映射到分片后的参数；EMA 则在 `prepare` 后才克隆可训练参数。细节见 [[architecture/distributed|数据并行与 FSDP2]] 和 [[algorithms/training/adaptation|冻结与微调]]。
 
 **续训把对象构造分成两段。** [第一阶段](../../lerobot/src/lerobot/scripts/lerobot_train.py#L717)先还原已经消费的微批数，才能定位采样器。第二阶段在模型与优化器均已准备好后装入分片状态。普通完整权重在模型工厂里已经加载；含 DCP 的续训分支将权重加载推迟到第二阶段。最后才从解包后的模型读取配置并创建样本权重计算器。具体文件及恢复边界见 [[architecture/checkpoints|检查点与重现]]。
 
@@ -113,7 +113,7 @@ $$
 
 脚本每轮都调用准备后的 `optimizer.step()` 和 `zero_grad()`，累积期间由包装器抑制实际操作。`grad_clip_norm>0` 且 `sync_gradients` 为真时才裁剪，传入完整 `policy.parameters()`。进程内可选的 `lock` 只围住 `step()`；正常主循环没有传入这个锁。分布式同步由并行引擎管理。
 
-[`optimizer_step_was_skipped`](../../lerobot/src/lerobot/scripts/lerobot_train.py#L278)只在同步点刷新，因此代码把该值与 `sync_gradients` 一起判断。每个微批都会推进已配置的调度器；只有同步并成功更新，才解包模型、执行可选的 `update()`，再做 `ema.step()`。这使目标网络和 EMA 都跟随实际权重。若优化器的学习率恰好为零，更新仍可能被计为成功。更完整的数值过程见 [[algorithms/methods/optimization|优化器、精度与平均权重]]。
+[`optimizer_step_was_skipped`](../../lerobot/src/lerobot/scripts/lerobot_train.py#L278)只在同步点刷新，因此代码把该值与 `sync_gradients` 一起判断。每个微批都会推进已配置的调度器；只有同步并成功更新，才解包模型、执行可选的 `update()`，再做 `ema.step()`。这使目标网络和 EMA 都跟随实际权重。若优化器的学习率恰好为零，更新仍可能被计为成功。更完整的数值过程见 [[algorithms/training/optimization|优化器、精度与平均权重]]。
 
 [`sync_with_dataloader=False`](../../lerobot/src/lerobot/configs/accelerator.py#L286)使累积窗口可以跨越数据轮次。主循环按 `range(step, cfg.steps)` 停止，[末尾直接进入发布及清理](../../lerobot/src/lerobot/scripts/lerobot_train.py#L1017)。例如总共 11 个微批、每 3 批更新一次，最后 2 批会参与损失记录和调度，却没有第 4 次更新机会。若希望每一批都反映在最终权重中，规划总步数和存档频率时都要考虑 $K$。
 

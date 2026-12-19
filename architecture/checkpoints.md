@@ -61,7 +61,7 @@ FSDP2 将参数分布在多个进程，DDP 则各自持有完整副本。存储�
 
 [完整权重路径](../../lerobot/src/lerobot/distributed/checkpoint.py#L66)要求所有进程共同进入 `get_model_state_dict`，指定完整状态和 CPU 卸载，主进程拿到完整字典，其他进程拿到空字典。这样可以把文件交给普通模型加载器，代价是主进程需容纳完整状态。DCP 路径则调用 [`save_fsdp_model`](../../lerobot/src/lerobot/distributed/checkpoint.py#L161)，每个进程参与写入。双格式把这两条路径都走一遍；若再启用 EMA，模型保存阶段还会为平均权重再走一轮。
 
-PEFT 改变的是权重内容。完整格式下由 [`save_peft_adapter`](../../lerobot/src/lerobot/distributed/checkpoint.py#L89)保存 `adapter_config.json` 与 `adapter_model.safetensors`，分片时收集状态会忽略冻结参数。DCP 模型路径传 `adapter_only=is_peft_model(model)`，纯 DCP 还要[另存适配器配置](../../lerobot/src/lerobot/common/train_utils.py#L344)。两种格式都需要能重新取得基座，尤其要保留它的来源和版本。参见 [[algorithms/methods/adaptation|适配器加载与微调]]。
+PEFT 改变的是权重内容。完整格式下由 [`save_peft_adapter`](../../lerobot/src/lerobot/distributed/checkpoint.py#L89)保存 `adapter_config.json` 与 `adapter_model.safetensors`，分片时收集状态会忽略冻结参数。DCP 模型路径传 `adapter_only=is_peft_model(model)`，纯 DCP 还要[另存适配器配置](../../lerobot/src/lerobot/common/train_utils.py#L344)。两种格式都需要能重新取得基座，尤其要保留它的来源和版本。参见 [[algorithms/training/adaptation|适配器加载与微调]]。
 
 ### 一个完整权重文件会不会再次拆分
 
@@ -149,7 +149,7 @@ $$
 | 改累积数或精度 | 有旧记录且不同时告警 | 有效批量、更新频率、溢出与舍入路径可能改变 |
 | 旧文件缺少拓扑快照 | 跳过依赖快照的比对 | 需从 `optimizer_0/` 或普通优化器文件核对实际布局 |
 
-改变总训练步数还会影响依赖 `cfg.steps` 新建的学习率函数。[工厂](../../lerobot/src/lerobot/optim/factory.py#L41)先构造调度器，再[读入保存的状态](../../lerobot/src/lerobot/optim/schedulers.py#L186)。若曲线依赖新总长度，继续使用旧计数位置时，后续倍率可能随新长度改变。调整训练预算时可以先用 [[algorithms/methods/optimization|调度公式]] 算出恢复点前后的倍率。
+改变总训练步数还会影响依赖 `cfg.steps` 新建的学习率函数。[工厂](../../lerobot/src/lerobot/optim/factory.py#L41)先构造调度器，再[读入保存的状态](../../lerobot/src/lerobot/optim/schedulers.py#L186)。若曲线依赖新总长度，继续使用旧计数位置时，后续倍率可能随新长度改变。调整训练预算时可以先用 [[algorithms/training/optimization|调度公式]] 算出恢复点前后的倍率。
 
 ## 复现到哪一层
 

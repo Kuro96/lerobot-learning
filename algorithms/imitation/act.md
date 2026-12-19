@@ -24,7 +24,7 @@ $$
 | 相机图像列表 | 每路 $[B, 3, H, W]$ | 按配置顺序传入列表；默认均值-标准差归一化 |
 
 > [!WARNING] 两处易忽略的数据边界
-> 1. **目标命令与电机回读混用**：若录制数据时将电机当前位置回读误存为同帧动作标签，$a_t$ 会逼近输入状态 $q_t$。此时若部署设 $R=1$，策略极易在原地停滞。排查时应先对齐一次明显的夹爪开合事件，分清下发命令与传感回读（详见 [[algorithms/methods/actions|动作表示与时间对齐]]）。
+> 1. **目标命令与电机回读混用**：若录制数据时将电机当前位置回读误存为同帧动作标签，$a_t$ 会逼近输入状态 $q_t$。此时若部署设 $R=1$，策略极易在原地停滞。排查时应先对齐一次明显的夹爪开合事件，分清下发命令与传感回读（详见 [[algorithms/training/actions|动作表示与时间对齐]]）。
 > 2. **纯图像批次的隐含依赖**：配置校验仅要求提供图像或环境状态之一（[configuration_act.py#L164](../../../lerobot/src/lerobot/policies/act/configuration_act.py#L164)），但模型内部在构造训练掩码与放置零潜变量张量时均直接读取 `batch[OBS_STATE].device`（[modeling_act.py#L439](../../../lerobot/src/lerobot/policies/act/modeling_act.py#L439)，[modeling_act.py#L466](../../../lerobot/src/lerobot/policies/act/modeling_act.py#L466)）。若输入批次缺少 `observation.state`，前向会触发键错误。
 
 ## 2. 模型结构与信息流

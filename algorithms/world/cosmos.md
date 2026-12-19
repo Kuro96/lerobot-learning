@@ -69,7 +69,7 @@ $$
 | 生成中的视频 V | 全部 | 全部 | 全部 |
 | 生成中的动作 A | 全部 | 全部 | 全部 |
 
-所以第 4 个动作和第 1 个未来潜在帧共享时间坐标，仍可读到更远的预测。时间对齐提供位置线索，注意力掩码决定可见性。即使首帧一直保持干净，首帧的隐藏状态也能读未来带噪 token。每次网络调用结束时，[拆开生成序列](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L1257)，视频经 `llm2vae` 还原网格，动作经 `llm2action` 还原到 64 通道。想比较“视频先生成，动作再读取”的因果约束，可接读 [[algorithms/world/lingbot|LingBot-VA 的分块注意力]]。
+所以第 4 个动作和第 1 个未来潜在帧共享时间坐标，仍可读到更远的预测。时间对齐提供位置线索，注意力掩码决定可见性。即使首帧一直保持干净，首帧的隐藏状态也能读未来带噪 token。每次网络调用结束时，[拆开生成序列](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L1257)，视频经 `llm2vae` 还原网格，动作经 `llm2action` 还原到 64 通道。想比较“视频先生成，动作再读取”的因果约束，可接读 [[algorithms/world/lingbot_va|LingBot-VA 的分块注意力]]。
 
 ## 目标函数的分母里藏着条件帧
 
@@ -106,7 +106,7 @@ $$
 1. [生成函数](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L589)每步以同一积分时间调用网络，同时得到两路速度。启用文本引导时，在 `guidance_interval` 的严格开区间内再用空提示词计算一次，两路均取 $v_\varnothing+w(v_{\rm text}-v_\varnothing)$。训练时的[空提示词替换](../../../lerobot/src/lerobot/policies/cosmos3/processor_cosmos3.py#L538)默认概率为 0.1。
 2. 将条件行与动作填充列速度清零。[两个 UniPC 实例](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L871)分别维护积分历史，沿同一时间表更新视频和动作。默认从 0.999 到 0 构造网格，用 `sampling_shift=5` 偏移。训练启用独立动作噪声后，推理这里仍共享时间表。
 3. [策略裁回真实宽度](../../../lerobot/src/lerobot/policies/cosmos3/modeling_cosmos3.py#L269)，得到 `[B,16,10]`。`select_action` 只把前 `n_action_steps` 行放入队列，取空后才读新观测重采样。20 Hz 执行满 16 步覆盖 0.8 秒。`save_predicted_video` 控制保留潜变量用于解码，关闭保存仍要计算视频速度。
-4. 策略后处理先反归一化。[LIBERO 环境处理器](../../../lerobot/src/lerobot/policies/cosmos3/processor_cosmos3.py#L697)再把 6 维旋转当作矩阵前两列，以叉积补第三列、SVD 投影到旋转群并转为轴角；夹爪按 $\operatorname{clip}(1-2g,-1,1)$ 转换。10 维训练标签至此才成为 7 维环境指令。旋转表示对照见 [[algorithms/methods/actions|动作表示]]。
+4. 策略后处理先反归一化。[LIBERO 环境处理器](../../../lerobot/src/lerobot/policies/cosmos3/processor_cosmos3.py#L697)再把 6 维旋转当作矩阵前两列，以叉积补第三列、SVD 投影到旋转群并转为轴角；夹爪按 $\operatorname{clip}(1-2g,-1,1)$ 转换。10 维训练标签至此才成为 7 维环境指令。旋转表示对照见 [[algorithms/training/actions|动作表示]]。
 
 ## 适用范围与报告中的实验
 

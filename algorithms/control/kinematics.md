@@ -1,5 +1,5 @@
 # 运动学与旋转：从手里的位姿到关节逆解
-[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/methods/index|方法卷]] · [[algorithms/methods/control|下一章：真机控制]]
+[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/training/index|方法卷]] · [[algorithms/control/control|下一章：真机控制]]
 
 让夹爪向前移动 2 cm，首先要确定“前”指手机、机器人基座还是夹爪自身的朝向。接着要决定哪几个关节承担这段位移、是否保持姿态、遇到够不到的目标怎么办。LeRobot 里有两条可对照的实现：SO 系列把工作分解成若干处理步骤和一个固定基座求解器，Unitree G1 把两只手放进同一个有界优化问题。
 
@@ -95,7 +95,7 @@ $$
 | [SO 主从臂末端采集](../../../lerobot/examples/so100_to_so100_EE/record.py#L80) | 主臂正解为动作，从臂正解为观测 | 末端边界检查和逆解都在下发管线；边界修改可能在动作标签之后发生。 |
 | [带人工干预的强化学习](../../../lerobot/src/lerobot/rl/gym_manipulator.py#L494) | 干预选择后的增量输入，按配置带离散夹爪 | 动作管线先转增量、逐步更新参考、限制目标、换算夹爪，再逆解。[AddIKSolutionStep](../../../lerobot/src/lerobot/robots/so_follower/robot_kinematic_processor.py#L386) 拷贝解到 `complementary_data`；参考步骤在 `use_ik_solution=True` 且该字段存在时优先使用它。 |
 
-这些变换发生在数据采集或执行阶段。用末端标签做监督学习时，策略可以直接预测七个量；发往关节驱动之前仍须恢复逆解步骤。旧资料中的 `ForwardKinematicsJointsToEE` 与 `InverseKinematicsRLStep` 在本地是[抛出迁移提示的入口](../../../lerobot/src/lerobot/robots/so_follower/robot_kinematic_processor.py#L552)，实际步骤按动作、观测和附加数据拆分。标签的选择见 [[architecture/recording|采集与回放]]，相对动作的训练变换见 [[algorithms/methods/actions|动作表示]]。
+这些变换发生在数据采集或执行阶段。用末端标签做监督学习时，策略可以直接预测七个量；发往关节驱动之前仍须恢复逆解步骤。旧资料中的 `ForwardKinematicsJointsToEE` 与 `InverseKinematicsRLStep` 在本地是[抛出迁移提示的入口](../../../lerobot/src/lerobot/robots/so_follower/robot_kinematic_processor.py#L552)，实际步骤按动作、观测和附加数据拆分。标签的选择见 [[architecture/recording|采集与回放]]，相对动作的训练变换见 [[algorithms/training/actions|动作表示]]。
 
 ## G1：从外骨骼的椭圆信号到两只手的联合优化
 
@@ -128,4 +128,4 @@ $$
 2. [求解失败分支](../../../lerobot/src/lerobot/robots/unitree_g1/g1_kinematics.py#L241) 会取调试解，先更新滑窗和 `init_data`，随后返回传入的当前关节和零力矩。因此一次失败也可能影响后续滑窗。成功时对滤波后的解用零速度、零加速度计算逆动力学前馈；外骨骼助手在 `self.q_g1, _ = ...` 处丢弃这项力矩。
 3. [冻结关节](../../../lerobot/src/lerobot/teleoperators/unitree_g1/exo_ik.py#L346) 是求解后恢复相应旧值，之后[遥操作器](../../../lerobot/src/lerobot/teleoperators/unitree_g1/unitree_g1.py#L253)再按时间限制变化量。两者都会改变优化结果。单独的 [solve_tau](../../../lerobot/src/lerobot/robots/unitree_g1/g1_kinematics.py#L270) 显式在电机顺序和模型顺序之间双向置换；外骨骼助手生成 `.q` 字典时直接枚举数组。换 URDF 后应逐名核对索引。
 
-如果关节看起来平滑而手的位置偏离预期，建议先将最终下发角度按相同模型做正解，分别比较优化前目标、滤波后位姿、限幅后位姿与实测位姿。前两者的差异定位几何和求解问题，后两者则引向 [[algorithms/methods/control|增益、前馈与控制周期]]。
+如果关节看起来平滑而手的位置偏离预期，建议先将最终下发角度按相同模型做正解，分别比较优化前目标、滤波后位姿、限幅后位姿与实测位姿。前两者的差异定位几何和求解问题，后两者则引向 [[algorithms/control/control|增益、前馈与控制周期]]。

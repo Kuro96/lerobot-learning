@@ -162,7 +162,7 @@ $$
 
 ## 运行时：语言更新和动作重规划是两次调用
 
-论文附录 A.4 比较总任务直控、周期生成子任务、人工指定子任务。三者共用连续专家。LeRobot 把更新节奏交给运行时，详见 [[algorithms/methods/planning|分层控制与子任务切换]]。默认配方按两次调用完成分层推理：
+论文附录 A.4 比较总任务直控、周期生成子任务、人工指定子任务。三者共用连续专家。LeRobot 把更新节奏交给运行时，详见 [[algorithms/control/planning|分层控制与子任务切换]]。默认配方按两次调用完成分层推理：
 
 1. **请求子任务。** [同步后端](../../../lerobot/src/lerobot/inference/sync.py#L161) 清理积压动作，给观测加查询类型与文本。[运行时渲染器](../../../lerobot/src/lerobot/processor/render_messages_processor.py#L231) 取 `next_subtask` 对应的目标之前的提示；`vqa` 则直接放入问题。`generate_text` 要求一条观测，`memory_scratchpad=true` 的组合回答需专用控制器。
 2. **生成语言。** [select_message](../../../lerobot/src/lerobot/policies/fineart_vla/modeling_fineart_vla.py#L1321) 首次运行完整图文前缀，从最后一个有效位置取 logits，以后复用缓存，每次仅送新 token。温度默认 0，取最大值，遇 EOS 或达到默认 128 个新 token 停止。采样前屏蔽计算出的 FAST 范围中低于 256000 的部分；`suppress_loc_tokens` 可额外屏蔽位置区间。这个选项默认关闭，空间问答需要这些 token。

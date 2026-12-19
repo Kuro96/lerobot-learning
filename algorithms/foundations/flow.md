@@ -68,8 +68,8 @@ $$
 
 推理的 `hard_prefix` 在[求速度前](../../../lerobot/src/lerobot/policies/common/flow_matching.py#L370)替换动作并修改条件时间，在[更新后](../../../lerobot/src/lerobot/policies/common/flow_matching.py#L410)再次覆盖。这样其他位置可以利用干净条件，同时前缀值保持不动。
 
-另一条路径用 `RTCProcessor` 在采样时引导。引导器使用噪声在 1 的约定。对于噪声在 0 的策略，公共积分器传入 `1-time`，进入引导函数前将原始速度取负，返回后再取负。调试记录也按引导器的统一方向输出。看日志时不能直接把记录的速度符号当作各个模型原始返回值。推导见 [[algorithms/methods/rtc|RTC]]。
+另一条路径用 `RTCProcessor` 在采样时引导。引导器使用噪声在 1 的约定。对于噪声在 0 的策略，公共积分器传入 `1-time`，进入引导函数前将原始速度取负，返回后再取负。调试记录也按引导器的统一方向输出。看日志时不能直接把记录的速度符号当作各个模型原始返回值。推导见 [[algorithms/control/rtc|RTC]]。
 
 ## 6. 怎样比较两套实现
 
-选择相同条件与干净动作，在中间时间构造同一个 $x$，先比较标签方向和实际模型时间。随后固定噪声，对照第一步速度、最后一步动作及反归一化后的物理值。若第一步一致而后面才分叉，排查时间表和缓存。若模型坐标一致、物理值不同，转到 [[algorithms/methods/normalization|归一化]]。若只有启用干净前缀时分叉，检查 [[algorithms/foundations/attention|逐位置条件与掩码]]。
+选择相同条件与干净动作，在中间时间构造同一个 $x$，先比较标签方向和实际模型时间。随后固定噪声，对照第一步速度、最后一步动作及反归一化后的物理值。若第一步一致而后面才分叉，排查时间表和缓存。若模型坐标一致、物理值不同，转到 [[algorithms/training/normalization|归一化]]。若只有启用干净前缀时分叉，检查 [[algorithms/foundations/attention|逐位置条件与掩码]]。

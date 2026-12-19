@@ -123,7 +123,7 @@ X_\tau=\tau A+[1-(1-\sigma)\tau]\epsilon,\qquad
 Y=\frac{dX_\tau}{d\tau}=A-(1-\sigma)\epsilon.
 $$
 
-起点 $X_0=\epsilon$，终点 $X_1=A+\sigma\epsilon$。默认 $\sigma=0$ 时终点为示教。若 $\sigma>0$，训练路径末端保留噪声；本地积分器直接返回终点，也没有使用扩散调度器的 `clip_sample`。动作尺度应结合 [[algorithms/methods/normalization|归一化与逆变换]] 检查。
+起点 $X_0=\epsilon$，终点 $X_1=A+\sigma\epsilon$。默认 $\sigma=0$ 时终点为示教。若 $\sigma>0$，训练路径末端保留噪声；本地积分器直接返回终点，也没有使用扩散调度器的 `clip_sample`。动作尺度应结合 [[algorithms/training/normalization|归一化与逆变换]] 检查。
 
 取一个标量 $A=0.7,\epsilon=-0.5,\sigma=0.1,\tau=0.4$。带噪输入为 $0.28+0.64(-0.5)=-0.04$，速度目标为 $0.7-0.9(-0.5)=1.15$。沿这一对端点的直线再走 $0.6$，得到 $-0.04+0.6\times1.15=0.65$，正是 $A+\sigma\epsilon$。单对端点的速度恒定，模型学的却是给定当前位置、时间和观测下的条件平均速度，多条示教对应的平均场一般会弯曲，因此仍需要数值积分。
 

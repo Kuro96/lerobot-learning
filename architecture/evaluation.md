@@ -3,7 +3,7 @@
 
 同一批里的两只机械臂，第一只执行两步后成功，第二只到第四步才超时。策略收到了几次观测？第一只贡献几个奖励、几帧视频、几个成功样本？回答这些问题，需要分别跟踪**每个环境的有效步数、整批推理的步数、最终纳入统计的回合数**。三者在 `lerobot-eval` 中有各自的计数器。
 
-本章沿 LeRobot 0.7.2 的评测脚本追踪这批数据。环境对象如何建出来，见 [[architecture/simulation|仿真环境与服务]]；要从回合记录重算成功率、判断两个分数的差距，见 [[algorithms/methods/metrics|评测指标与置信区间]]。
+本章沿 LeRobot 0.7.2 的评测脚本追踪这批数据。环境对象如何建出来，见 [[architecture/simulation|仿真环境与服务]]；要从回合记录重算成功率、判断两个分数的差距，见 [[algorithms/evaluation/metrics|评测指标与置信区间]]。
 
 ## 从哪个入口开始读
 
@@ -80,7 +80,7 @@ $$
 3. `env.reset(seed=seeds)` 整批重置。若启用回调，先采一帧初始画面。若录制数据集，另存一份原始观测。
 4. [绑定相对动作锚点](../../lerobot/src/lerobot/scripts/lerobot_eval.py#L287)，取 `env.call("_max_episode_steps")[0]`。若另设 `eval.max_episode_steps`，取两者较小值。远端环境在第一次 `reset` 时打开会话并[更新实际步数上限](../../lerobot/src/lerobot/env_server/client.py#L368)，因此这里的读取顺序很重要。
 
-相对动作锚点解释了为什么每步都运行预处理，却不能每步都更新所有缓存。[bind_relative_anchor](../../lerobot/src/lerobot/processor/relative_action_processor.py#L243)把首个已启用的相对动作处理步骤绑定到 `policy.count_queued_actions`。[缓存规则](../../lerobot/src/lerobot/processor/relative_action_processor.py#L144)在队列还有动作时保留预测时的状态。假设某关节的起点是 10，预测块是相对该起点的 `[+2,+3]`，执行第一步后读数为 12。第二步应还原为 $10+3=13$；每步重取锚点会发出 $12+3=15$。批内用 `[B,D]` 存锚点，所有行跟随同一动作队列更新。详见 [[algorithms/methods/actions|动作表示与相对动作]]。
+相对动作锚点解释了为什么每步都运行预处理，却不能每步都更新所有缓存。[bind_relative_anchor](../../lerobot/src/lerobot/processor/relative_action_processor.py#L243)把首个已启用的相对动作处理步骤绑定到 `policy.count_queued_actions`。[缓存规则](../../lerobot/src/lerobot/processor/relative_action_processor.py#L144)在队列还有动作时保留预测时的状态。假设某关节的起点是 10，预测块是相对该起点的 `[+2,+3]`，执行第一步后读数为 12。第二步应还原为 $10+3=13$；每步重取锚点会发出 $12+3=15$。批内用 `[B,D]` 存锚点，所有行跟随同一动作队列更新。详见 [[algorithms/training/actions|动作表示与相对动作]]。
 
 ## 一次 `step` 之前：两对处理器为何分开
 
@@ -150,7 +150,7 @@ $$
 | `success` | 真 | 假 | 成功标志乘掩码后沿时间取 `any`，中途出现过成功也会计入 |
 | `metrics.progress` | 1.0 | 0.3 | 直接按首次 `done` 下标取值，B 的峰值 0.5 不参与 |
 
-标准路径的冻结机制保护了本例的总奖励和成功标志。若外部向量环境在 A 结束后的下一列已经返回新回合的有效奖励，额外的一列就会进入总和。即使把掩码边界改为 `t <= done_indices`，用零乘掉无效列再取最大值，也会让提前结束且全负的回合得到 0。复算时可直接取截至首次结束、包含该步的切片。更多反例与复算公式见 [[algorithms/methods/metrics|评测指标与置信区间]]。
+标准路径的冻结机制保护了本例的总奖励和成功标志。若外部向量环境在 A 结束后的下一列已经返回新回合的有效奖励，额外的一列就会进入总和。即使把掩码边界改为 `t <= done_indices`，用零乘掉无效列再取最大值，也会让提前结束且全负的回合得到 0。复算时可直接取截至首次结束、包含该步的切片。更多反例与复算公式见 [[algorithms/evaluation/metrics|评测指标与置信区间]]。
 
 额外指标另有一层记忆：[向量环境逐键更新最近值](../../lerobot/src/lerobot/sim/local_vector_env.py#L429)，本回合尚未报告该键的行在[快照](../../lerobot/src/lerobot/sim/local_vector_env.py#L591)里补零。`rollout` 过滤 `metrics` 中以下划线开头的键，跨时间缺项也补零。直接接入原生环境若只在中间一步报告进度，终止步缺项，按 `done_indices` 取到的可能是 0；标准包装路径会保留此前最近值。需要区分“未测量”和“测量为 0”时，可由集成一并提供明确的有效性指标，键名避开下划线前缀。
 

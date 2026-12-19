@@ -104,4 +104,4 @@ $$
 
 [Li 等，Causal World Modeling for Robot Control，§3](https://arxiv.org/html/2601.21998#S3) 描述了双路 MoT、教师强制、带噪历史和异步执行。论文中的双路块有各自的 QKV；[上游公开权重表](https://github.com/Robbyant/lingbot-va#-model-download)标注的是共享骨干。本地 [action_mode 分支](../../../lerobot/src/lerobot/policies/lingbot_va/utils.py#L1046)切换输入输出头和时间嵌入，两种模式迭代同一份 `self.blocks`。训练需 `attn_mode=flex` 构造块因果掩码，推理用 `torch` 或 `flashattn`。本地 `select_action` 在队列耗尽时同步生成下一块，论文 [§3.4 的计算与执行重叠](https://arxiv.org/html/2601.21998#S3.SS4)需要额外的部署调度。
 
-这条路径适合依靠多块观测追踪物体状态、又能逐步回传相机画面的任务。如果控制端只能整块请求一次，优先确认谁负责送回块内帧。对照 [[algorithms/world/flux|FLUX.3 Action 的命令历史]]，两者都需要每步处理输入，LingBot-VA 据此重写注意力历史，FLUX.3 Action 则要据此恢复下一条绝对指令。同系列的视觉语言策略见 [[algorithms/vla/lingbot|LingBot-VLA 2.0]]。
+这条路径适合依靠多块观测追踪物体状态、又能逐步回传相机画面的任务。如果控制端只能整块请求一次，优先确认谁负责送回块内帧。对照 [[algorithms/world/flux|FLUX.3 Action 的命令历史]]，两者都需要每步处理输入，LingBot-VA 据此重写注意力历史，FLUX.3 Action 则要据此恢复下一条绝对指令。同系列的视觉语言策略见 [[algorithms/vla/lingbot_vla2|LingBot-VLA 2.0]]。

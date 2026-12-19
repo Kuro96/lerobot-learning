@@ -1,5 +1,5 @@
 # 动作表示：绝对目标、相对轨迹与逐步增量
-[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/methods/index|方法卷]] · [[algorithms/methods/optimization|下一章：优化与精度]]
+[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/training/index|方法卷]] · [[algorithms/training/optimization|下一章：优化与精度]]
 
 假设一个关节当前读数是 10，接下来三个控制周期的目标是 11、13、16。三种表示都只占三个数。给解码器的参照物不同，同一串数就会驱动出不同轨迹。
 
@@ -77,7 +77,7 @@ $$
 
 例如状态 `[10,11,13,16]`，目标 `[11,13,16,17]`，$H=2$。三个窗口分别得到 `[1,3]`、`[2,5]`、`[3,4]`，合并均值为 $18/6=3$。若改为 $H=1$，统计样本变成 `[1,2,3,1]`，均值 $7/4=1.75$。重叠窗口会重复计入中间目标，每次参考值可以不同。训练端即使允许回合末尾补齐，统计函数也只取完整窗口；全数据没有合法窗口时[抛出 `RuntimeError`](../../../lerobot/src/lerobot/datasets/compute_stats.py#L760)。
 
-重算入口默认排除 `gripper`，直接调用底层 `compute_relative_action_stats` 时 `exclude_joints=None` 会变为空列表。应使实际的关节顺序、名称匹配、窗口长度与训练一致。[写回操作](../../../lerobot/src/lerobot/datasets/dataset_tools.py#L1881)替换 `action` 的统计量，原始动作列仍是绝对目标。统计量如何合并见 [[algorithms/methods/normalization|归一化与反变换]]。
+重算入口默认排除 `gripper`，直接调用底层 `compute_relative_action_stats` 时 `exclude_joints=None` 会变为空列表。应使实际的关节顺序、名称匹配、窗口长度与训练一致。[写回操作](../../../lerobot/src/lerobot/datasets/dataset_tools.py#L1881)替换 `action` 的统计量，原始动作列仍是绝对目标。统计量如何合并见 [[algorithms/training/normalization|归一化与反变换]]。
 
 ### 三个长度分别控制什么
 
@@ -102,7 +102,7 @@ $$
 
 最后一列用同一段观测隔离参考值的影响。若错误命令真的被执行，后续观测还会跟着变。[现有队列用例](../../../lerobot/tests/policies/test_relative_actions.py#L419)验证了从空队列、队列非空到再次清空的状态变化。[评估循环](../../../lerobot/src/lerobot/scripts/lerobot_eval.py#L287)把整批环境和同一条动作队列绑定，假定各行同步补充动作块。
 
-[[algorithms/methods/rtc|实时动作分块]] 要解决的是另一时刻的问题：新一轮推理要在新状态下表达旧块余下的绝对目标。[推理端](../../../lerobot/src/lerobot/inference/prediction.py#L102)调用 [`reanchor_relative_rtc_prefix`](../../../lerobot/src/lerobot/policies/rtc/relative.py#L32)，拿绝对目标减当前原始状态，再按需归一化。旧目标 16 在起点 10 下偏移为 6；新状态 13 下，送回模型的偏移应为 3。旧块继续执行要保持原参考，新块吸收旧目标要换参考。
+[[algorithms/control/rtc|实时动作分块]] 要解决的是另一时刻的问题：新一轮推理要在新状态下表达旧块余下的绝对目标。[推理端](../../../lerobot/src/lerobot/inference/prediction.py#L102)调用 [`reanchor_relative_rtc_prefix`](../../../lerobot/src/lerobot/policies/rtc/relative.py#L32)，拿绝对目标减当前原始状态，再按需归一化。旧目标 16 在起点 10 下偏移为 6；新状态 13 下，送回模型的偏移应为 3。旧块继续执行要保持原参考，新块吸收旧目标要换参考。
 
 ## 末端坐标：相加还是乘变换矩阵
 
@@ -118,4 +118,4 @@ $$
 
 另一条路径在[强化学习环境的逆运动学分支](../../../lerobot/src/lerobot/rl/gym_manipulator.py#L503)。[张量拆分](../../../lerobot/src/lerobot/processor/delta_action_processor.py#L44)取单个动作的前三项为 `delta_x/y/z`，启用夹爪时再取第四项。[下一步](../../../lerobot/src/lerobot/processor/delta_action_processor.py#L96)先用原始平移的欧氏范数与 `noise_threshold` 严格比较，再乘 `position_scale`，角输入设为零。它无条件取 `gripper` 键，若上一步关闭夹爪且两步直接相连，此处会缺键。
 
-设平移输入 `(0.003,0.004,0)`，范数为 `0.005`，高于默认阈值 `0.001`。取 `position_scale=1`，假设 x、y 每单位步长分别为 0.1、0.2 米，[`EEReferenceAndDelta`](../../../lerobot/src/lerobot/robots/so_follower/robot_kinematic_processor.py#L119) 加到参考位置的是 `(0.0003,0.0008,0)` 米。这里直接给参考位置加平移，旋转按 $R_{\Delta}R_{\rm ref}$ 左乘。该环境关闭参考位姿锁定，优先用已有的逆解求当前位姿，否则用观测关节。后续边界与逆解见 [[algorithms/methods/kinematics|运动学]]。判断动作含义时，同时核对参考时刻、坐标轴方向、单位与执行器接口，才能从一个张量复原实际目标。
+设平移输入 `(0.003,0.004,0)`，范数为 `0.005`，高于默认阈值 `0.001`。取 `position_scale=1`，假设 x、y 每单位步长分别为 0.1、0.2 米，[`EEReferenceAndDelta`](../../../lerobot/src/lerobot/robots/so_follower/robot_kinematic_processor.py#L119) 加到参考位置的是 `(0.0003,0.0008,0)` 米。这里直接给参考位置加平移，旋转按 $R_{\Delta}R_{\rm ref}$ 左乘。该环境关闭参考位姿锁定，优先用已有的逆解求当前位姿，否则用观测关节。后续边界与逆解见 [[algorithms/control/kinematics|运动学]]。判断动作含义时，同时核对参考时刻、坐标轴方向、单位与执行器接口，才能从一个张量复原实际目标。

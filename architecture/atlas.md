@@ -18,18 +18,18 @@
 | [motors](../../lerobot/src/lerobot/motors/) | 13 | 总线、寄存器、量程、校准和反馈 | [[architecture/devices\|设备]] |
 | [robots](../../lerobot/src/lerobot/robots/) | 72 | 观测和执行器的具名分量、组合设备、仿真机器人 | [[architecture/embodiment\|机器人]] |
 | [teleoperators](../../lerobot/src/lerobot/teleoperators/) | 63 | 主臂、输入设备、组合遥操、反馈返回 | [[architecture/recording\|采集]] |
-| [model](../../lerobot/src/lerobot/model/) | 2 | 由机器人描述求末端位姿和关节逆解 | [[algorithms/methods/kinematics\|运动学]] |
-| [controllers](../../lerobot/src/lerobot/controllers/) | 5 | Unitree G1 的行走和全身控制 | [[algorithms/methods/control\|反馈控制]] |
+| [model](../../lerobot/src/lerobot/model/) | 2 | 由机器人描述求末端位姿和关节逆解 | [[algorithms/control/kinematics\|运动学]] |
+| [controllers](../../lerobot/src/lerobot/controllers/) | 5 | Unitree G1 的行走和全身控制 | [[algorithms/control/control\|反馈控制]] |
 | [datasets](../../lerobot/src/lerobot/datasets/) | 28 | 元数据、表格、视频、采样、合并、消息和评分 | [[architecture/storage\|存储]]、[[architecture/reading\|读取]] |
 | [streaming](../../lerobot/src/lerobot/streaming/) | 10 | 轨迹位置、字节区间、索引、缓存和预取 | [[architecture/streaming\|流式训练]] |
 | [annotations](../../lerobot/src/lerobot/annotations/) | 15 | 从轨迹生成持续语言标注和瞬时事件 | [[architecture/annotations\|标注]] |
 | [data_processing](../../lerobot/src/lerobot/data_processing/) | 3 | SARM 子任务区间和阶段时间比例 | [[algorithms/reward/sarm\|阶段奖励]] |
 | [processor](../../lerobot/src/lerobot/processor/) | 26 | 过渡数据、可序列化步骤、状态与动作变换 | [[architecture/processors\|处理器]] |
-| [transforms](../../lerobot/src/lerobot/transforms/) | 3 | 图像扰动、随机参数和批处理 | [[algorithms/methods/imaging\|图像算法]] |
+| [transforms](../../lerobot/src/lerobot/transforms/) | 3 | 图像扰动、随机参数和批处理 | [[algorithms/training/imaging\|图像算法]] |
 | [policies](../../lerobot/src/lerobot/policies/) | 249 | 模型配置、权重、动作、记忆与分块接口 | [[architecture/policies\|策略工厂]] |
 | [rewards](../../lerobot/src/lerobot/rewards/) | 26 | 奖励学习、预测和逐帧评分适配 | [[architecture/rewards\|奖励路径]] |
 | [rl](../../lerobot/src/lerobot/rl/) | 21 | 在线采集、经验、算法和权重传递 | [[architecture/reinforcement\|强化学习]] |
-| [optim](../../lerobot/src/lerobot/optim/) | 7 | 优化器、裁剪、梯度缩放、EMA 和学习率 | [[algorithms/methods/optimization\|优化]] |
+| [optim](../../lerobot/src/lerobot/optim/) | 7 | 优化器、裁剪、梯度缩放、EMA 和学习率 | [[algorithms/training/optimization\|优化]] |
 | [distributed](../../lerobot/src/lerobot/distributed/) | 5 | 并行维度、分片、通信与分布式保存 | [[architecture/distributed\|分布式]] |
 | [jobs](../../lerobot/src/lerobot/jobs/) | 4 | 远端作业的数据准备、配置与状态跟踪 | [[architecture/operations\|作业]] |
 | [envs](../../lerobot/src/lerobot/envs/) | 4 | 环境类型、任务选择和环境处理器 | [[architecture/simulation\|仿真]] |
@@ -54,12 +54,12 @@
 | [lerobot-setup-can](../../lerobot/src/lerobot/scripts/lerobot_setup_can.py#L339) | CAN 配置、主动探测与测速；探测可使能电机 | [[architecture/telemetry\|反馈确认]] |
 | [lerobot-setup-motors](../../lerobot/src/lerobot/scripts/lerobot_setup_motors.py) | 电机地址等初始配置 | [[architecture/devices\|总线]] |
 | [lerobot-calibrate](../../lerobot/src/lerobot/scripts/lerobot_calibrate.py) | 机体和遥操校准 | [[architecture/devices\|校准]] |
-| [lerobot-find-joint-limits](../../lerobot/src/lerobot/scripts/lerobot_find_joint_limits.py) | 关节与末端活动范围 | [[algorithms/methods/kinematics\|运动学]] |
+| [lerobot-find-joint-limits](../../lerobot/src/lerobot/scripts/lerobot_find_joint_limits.py) | 关节与末端活动范围 | [[algorithms/control/kinematics\|运动学]] |
 | [lerobot-teleoperate](../../lerobot/src/lerobot/scripts/lerobot_teleoperate.py) | 将主端输入映射到从端 | [[architecture/embodiment\|机体适配]] |
 | [lerobot-record](../../lerobot/src/lerobot/scripts/lerobot_record.py#L288) | 录制示范、保存回合 | [[architecture/recording\|采集]] |
 | [lerobot-replay](../../lerobot/src/lerobot/scripts/lerobot_replay.py) | 取数据集中的命令并发送给机器人 | [[architecture/recording\|回放]] |
 | [lerobot-dataset-viz](../../lerobot/src/lerobot/scripts/lerobot_dataset_viz.py#L193) | 浏览指定回合、动作与可选分数 | [[architecture/telemetry\|可视化]] |
-| [lerobot-imgtransform-viz](../../lerobot/src/lerobot/scripts/lerobot_imgtransform_viz.py#L112) | 用首路首帧导出单项与组合增强示例 | [[algorithms/methods/imaging\|视觉变换]] |
+| [lerobot-imgtransform-viz](../../lerobot/src/lerobot/scripts/lerobot_imgtransform_viz.py#L112) | 用首路首帧导出单项与组合增强示例 | [[algorithms/training/imaging\|视觉变换]] |
 | [lerobot-edit-dataset](../../lerobot/src/lerobot/scripts/lerobot_edit_dataset.py) | 修改、选择或重新组织轨迹与特征 | [[architecture/mixtures\|数据组织]] |
 | [lerobot-build-mp4-sidecar](../../lerobot/src/lerobot/scripts/lerobot_build_mp4_sidecar.py) | 为范围读取准备视频索引 | [[architecture/streaming\|范围读取]] |
 | [lerobot-annotate](../../lerobot/src/lerobot/scripts/lerobot_annotate.py#L73) | 生成语言标注 | [[architecture/annotations\|语言与阶段]] |
@@ -93,7 +93,7 @@
 | [`wall_x`](../../lerobot/src/lerobot/policies/wall_x/configuration_wall_x.py#L47) | [[algorithms/vla/wallx\|WALL-X]] | 同一序列的语言与动作掩码 |
 | [`wall_oss_05`](../../lerobot/src/lerobot/policies/wall_oss_05/configuration_wall_oss_05.py#L55) | [[algorithms/vla/wall05\|WALL-OSS 0.5]] | 端点预测与速度恢复 |
 | [`molmoact2`](../../lerobot/src/lerobot/policies/molmoact2/configuration_molmoact2.py#L278) | [[algorithms/vla/molmoact2\|MolmoAct2]] | 离散和连续模式如何选择 |
-| [`lingbot_vla_v2`](../../lerobot/src/lerobot/policies/lingbot_vla_v2/configuration_lingbot_vla_v2.py#L42) | [[algorithms/vla/lingbot\|LingBot-VLA 2.0]] | 共享槽位、稀疏专家与蒸馏 |
+| [`lingbot_vla_v2`](../../lerobot/src/lerobot/policies/lingbot_vla_v2/configuration_lingbot_vla_v2.py#L42) | [[algorithms/vla/lingbot_vla2\|LingBot-VLA 2.0]] | 共享槽位、稀疏专家与蒸馏 |
 | [`eo1`](../../lerobot/src/lerobot/policies/eo1/configuration_eo1.py#L72) | [[algorithms/vla/eo1\|EO-1]] | 交错消息和稀疏文字监督 |
 | [`nat_vla`](../../lerobot/src/lerobot/policies/nat_vla/configuration_nat_vla.py#L26) | [[algorithms/vla/nat\|NAT-VLA]] | 时间前缀与提前解码 |
 | [`evo1`](../../lerobot/src/lerobot/policies/evo1/configuration_evo1.py#L32) | [[algorithms/vla/evo1\|EVO1]] | 两阶段训练和跨时间池化 |
@@ -107,12 +107,12 @@
 | [`cosmos3_nano`](../../lerobot/src/lerobot/policies/cosmos3/configuration_cosmos3.py#L571) | [[algorithms/world/cosmos\|Cosmos3 Nano]] | 与 Edge 共享实现，按配置选择变体 |
 | [`cosmos3_edge`](../../lerobot/src/lerobot/policies/cosmos3/configuration_cosmos3.py#L580) | [[algorithms/world/cosmos\|Cosmos3 Edge]] | 对照两种注意力结构与时序 |
 | [`flux3`](../../lerobot/src/lerobot/policies/flux3/configuration_flux3.py#L45) | [[algorithms/world/flux\|FLUX.3 Action]] | 命令增量、历史快照与联合目标 |
-| [`lingbot_va`](../../lerobot/src/lerobot/policies/lingbot_va/configuration_lingbot_va.py#L35) | [[algorithms/world/lingbot\|LingBot-VA]] | 视频、动作缓存与真实观测回写 |
+| [`lingbot_va`](../../lerobot/src/lerobot/policies/lingbot_va/configuration_lingbot_va.py#L35) | [[algorithms/world/lingbot_va\|LingBot-VA]] | 视频、动作缓存与真实观测回写 |
 | [`praxis`](../../lerobot/src/lerobot/policies/praxis/configuration_praxis.py#L64) | [[algorithms/world/praxis\|Praxis-1]] | 视频中间层与动作专家 |
 | [`tdmpc`](../../lerobot/src/lerobot/policies/tdmpc/configuration_tdmpc.py#L23) | [[algorithms/rl/tdmpc\|TD-MPC]] | 潜空间展开、价值与规划 |
 | [`gaussian_actor`](../../lerobot/src/lerobot/policies/gaussian_actor/configuration_gaussian_actor.py#L84) | [[algorithms/rl/sac\|Gaussian Actor 和 SAC]] | 单步连续采样与可选离散动作 |
 
-`gaussian_actor` 选择策略，`sac` 选择更新规则。两者通过[强化学习算法工厂](../../lerobot/src/lerobot/rl/algorithms/factory.py#L62)接合。`policies/rtc` 提供[[algorithms/methods/rtc|实时分块]]，`rollout/strategies/dagger.py` 管理[[algorithms/imitation/dagger|接管式采集]]。这些机制能与多种模型组合。
+`gaussian_actor` 选择策略，`sac` 选择更新规则。两者通过[强化学习算法工厂](../../lerobot/src/lerobot/rl/algorithms/factory.py#L62)接合。`policies/rtc` 提供[[algorithms/control/rtc|实时分块]]，`rollout/strategies/dagger.py` 管理[[algorithms/imitation/dagger|接管式采集]]。这些机制能与多种模型组合。
 
 ## 奖励注册表与再利用
 

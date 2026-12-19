@@ -1,6 +1,6 @@
 # 第六卷 · 奖励与数据质量
 
-[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/rl/index|上一卷：强化学习]] · [[algorithms/methods/index|下一卷：通用方法]]
+[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/rl/index|上一卷：强化学习]] · [[algorithms/training/index|下一卷：通用方法]]
 
 把抓取过程停在手指接触杯子的瞬间。此时可以问：物体是否已经抓稳？任务完成了多少？接下来这段动作是否有帮助？三句问话分别需要事件、进度与进度变化。它们可能来自同一段视频，适用的监督和计算窗口各不相同。
 
@@ -25,6 +25,6 @@ flowchart LR
     R --> Q[价值更新]
 ```
 
-图中是可组合的典型路径。使用哪个分数列、是否能本地训练、如何恢复窗口边界，分别查 [[architecture/rewards|模型和评分器]]、[[architecture/annotations|标注与回合身份]]、[[algorithms/methods/sampling|权重算例]]。在当前实现中，分类器与 SARM 有训练前向，TOPReward 与 RoboMeter 用于推理。
+图中是可组合的典型路径。使用哪个分数列、是否能本地训练、如何恢复窗口边界，分别查 [[architecture/rewards|模型和评分器]]、[[architecture/annotations|标注与回合身份]]、[[algorithms/training/sampling|权重算例]]。在当前实现中，分类器与 SARM 有训练前向，TOPReward 与 RoboMeter 用于推理。
 
 若对照实验中全 1 权重已经改变了损失，先读 [[algorithms/foundations/objectives|样本平均与元素平均]]。若评分曲线和视频错开，先按 [[architecture/telemetry|回放时间轴]] 将回合编号、局部索引和图像时间对齐。

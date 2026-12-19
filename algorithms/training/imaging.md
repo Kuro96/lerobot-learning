@@ -1,6 +1,6 @@
 # 视觉输入的数值语义：深度量化、几何重采样与增强
 
-[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/methods/index|方法卷]] · [[algorithms/methods/teachers|下一章：视觉蒸馏]]
+[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/training/index|方法卷]] · [[algorithms/vla/lingbot_vla2|下一章：视觉蒸馏]]
 
 训练画面的形状完全相同，仍可能有三种几何差异：深度以米或毫米表示、补边在画面中央或单侧、相邻帧使用同一或不同的随机几何变换。它们分别改变空间尺度、像素位置与表观速度。
 
@@ -71,4 +71,4 @@ $$
 
 [分块处理](../../../lerobot/src/lerobot/transforms/transforms.py#L496) 先为整个批次采参数，再按块切分参数，降低中间张量峰值。噪声参数本身仍可能占用完整批次的内存。训练器的 [GPU 分支](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L138) 排除深度键，使用按进程偏移的种子，先增强再重命名和预处理。增强与模型各自使用随机流，便于区分数据变化与模型采样变化。
 
-相关章节：[[architecture/reading|图像与时间窗]]、[[algorithms/methods/normalization|尺度与反变换]]、[[algorithms/foundations/research|消融设计]]。
+相关章节：[[architecture/reading|图像与时间窗]]、[[algorithms/training/normalization|尺度与反变换]]、[[algorithms/evaluation/research|消融设计]]。

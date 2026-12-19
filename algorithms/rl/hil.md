@@ -55,7 +55,7 @@ flowchart TD
 3. `EEBoundsAndSafety` 先裁到工作空间，再[比较相邻目标位移](../../../lerobot/src/lerobot/robots/so_follower/robot_kinematic_processor.py#L233)。默认上限 0.05 米且 `raise_on_jump=True`，越限会抛错。`GripperVelocityToJoint` 把类别 $k$ 转成 $-(k-1)P_{\max}$，在这条链中速度因子为 1，加到末关节并[裁到位置范围](../../../lerobot/src/lerobot/robots/so_follower/robot_kinematic_processor.py#L439)。若当前位置为 25、上限 100，三个类别对应目标 100、25、0。
 4. [逆运动学](../../../lerobot/src/lerobot/robots/so_follower/robot_kinematic_processor.py#L330) 使用前一次解作为后续初值。最终动作改为电机顺序的关节目标；附加数据里仍保留平移与夹爪类别。抵达边界时，回放中的高层命令与实测位移可以不同，判断是否真的移动要看新观测。
 
-两个开关组合尤其容易误用。实机没有配置逆运动学时，动作链跳过上述转换，而 `RobotEnv.step` 仍按电机取值；末端四元组通常与关节目标宽度、单位都不匹配。启用逆运动学但设置 `use_gripper=False` 时，拆分步骤省略 `gripper`，下一步却[直接 pop 该键](../../../lerobot/src/lerobot/processor/delta_action_processor.py#L102)，会触发缺键错误。更多运动学细节见 [[algorithms/methods/kinematics|末端与关节之间的变换]]。
+两个开关组合尤其容易误用。实机没有配置逆运动学时，动作链跳过上述转换，而 `RobotEnv.step` 仍按电机取值；末端四元组通常与关节目标宽度、单位都不匹配。启用逆运动学但设置 `use_gripper=False` 时，拆分步骤省略 `gripper`，下一步却[直接 pop 该键](../../../lerobot/src/lerobot/processor/delta_action_processor.py#L102)，会触发缺键错误。更多运动学细节见 [[algorithms/control/kinematics|末端与关节之间的变换]]。
 
 **Gym-HIL。** [仿真处理链](../../../lerobot/src/lerobot/rl/gym_manipulator.py#L381) 把动作转为数组传给环境，环境返回后，`GymHILInfoAdapterStep` 把字符串 `is_intervention` 映射为事件枚举，`GymHILTeleopDataAdapterStep` 把 `info` 中的 `teleop_action`、`discrete_penalty` [复制到附加数据](../../../lerobot/src/lerobot/processor/hil_processor.py#L325)，再[转回张量](../../../lerobot/src/lerobot/processor/gym_action_processor.py#L95)。这时环境报告的执行动作可以覆盖步进前的建议。接入其他仿真器时，动作与事件必须来自同一步；只报告接管标志会让采集端仍可能保存原建议。
 

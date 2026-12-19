@@ -1,5 +1,5 @@
 # 从损失到权重：学习率、混合精度、随机舍入与 EMA
-[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/methods/index|方法卷]] · [[algorithms/methods/adaptation|下一章：冻结与适配]]
+[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/training/index|方法卷]] · [[algorithms/training/adaptation|下一章：冻结与适配]]
 
 假设一个权重当前为 1，优化器准备把它调小 $3\times10^{-6}$。若权重存储为 bfloat16，按最近值舍入后它还会是 1。再看一组梯度：若把损失放大 65,536 倍，原来正常的数值可能溢出，整个更新被跳过。两种情况下权重看起来都没动，但一次发生在写回，另一次发生在更新之前。提高损失缩放比例只会作用于其中一条路径。
 
@@ -215,7 +215,7 @@ x_t=(\theta_{t-1}+r_{t-1})(1-\eta\rho)-\eta d_t,\quad
 r_t=Q_{\rm bf16}(x_t-\theta_t).
 $$
 
-如从 1 减去 $3\times10^{-6}$，参数仍是 1 时，残差约为 $-3\times10^{-6}$，下次先把它加回来。Praxis 通过概率保留候选值的期望；这里通过额外状态积累舍入误差，残差自身也受存储精度约束。两种实现都保留了低精度权重，但对随机性、显存和检查点的要求不同。若要精确恢复该优化器，应把 `compensation` 与两个矩一同保留。模型各组件的精度和可训练范围见 [[algorithms/methods/adaptation|微调方法]]。
+如从 1 减去 $3\times10^{-6}$，参数仍是 1 时，残差约为 $-3\times10^{-6}$，下次先把它加回来。Praxis 通过概率保留候选值的期望；这里通过额外状态积累舍入误差，残差自身也受存储精度约束。两种实现都保留了低精度权重，但对随机性、显存和检查点的要求不同。若要精确恢复该优化器，应把 `compensation` 与两个矩一同保留。模型各组件的精度和可训练范围见 [[algorithms/training/adaptation|微调方法]]。
 
 ## EMA：推理时选择哪一段训练历史
 

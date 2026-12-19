@@ -160,7 +160,7 @@ $$
 
 ## 确定性具体覆盖哪一段
 
-`ExactCoveragePool` 用 `[seed,epoch]` 初始化随机流，对排过序的轨迹编号打乱，入池时再打乱该轨迹的局部帧号。默认 `remaining` 按未消费帧数抽轨迹；`round_robin` 每轮打乱当时驻留的轨迹，每条各出一帧，新入池的等下一轮。两种方式都从预先排列的数组末端移除帧，耗尽才换轨迹。概率差异和证明见 [[algorithms/methods/sampling|有限池里的无放回采样]]。
+`ExactCoveragePool` 用 `[seed,epoch]` 初始化随机流，对排过序的轨迹编号打乱，入池时再打乱该轨迹的局部帧号。默认 `remaining` 按未消费帧数抽轨迹；`round_robin` 每轮打乱当时驻留的轨迹，每条各出一帧，新入池的等下一轮。两种方式都从预先排列的数组末端移除帧，耗尽才换轨迹。概率差异和证明见 [[algorithms/training/sampling|有限池里的无放回采样]]。
 
 一次有限迭代覆盖本 worker 每个选中锚点一次。`repeat=True` 让每个 worker 在自己耗尽时独立开启下一轮，较短的分片可能在其他分片走完前再次出现。`shuffle=False` 在[_iter_once 的 epoch 选择](../../lerobot/src/lerobot/datasets/streaming_dataset.py#L503)中固定为 0，池内仍有[轨迹和帧号打乱](../../lerobot/src/lerobot/streaming/episode_pool.py#L85)，结果是每一轮重复同一套计划。训练工厂在 `cfg.seed=None` 时回到流式种子 42。
 

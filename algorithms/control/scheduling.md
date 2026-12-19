@@ -1,9 +1,9 @@
 # 动作调度：延迟估计、队列合并、重锚与插值
-[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/methods/index|方法卷]] · [[algorithms/methods/planning|下一章：分层控制]]
+[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/training/index|方法卷]] · [[algorithms/control/planning|下一章：分层控制]]
 
 一张照片拍下时，控制器已提交 12 个动作。工作线程开始预测时，游标到了 13；结果回来时，游标到了 15。新块应从第几行开始？在 LeRobot 中，答案可能是第 0、2 或 3 行。区别来自一件具体的事：**用哪一刻的动作进度解释新块的起点**。
 
-本章从机器人一侧读 [ChunkRuntime](../../../lerobot/src/lerobot/inference/execution.py#L143)。本地异步推理和远端推理共同使用它；模型怎样根据旧动作生成新块，见 [[algorithms/methods/rtc|实时动作分块]]。同步策略在 `select_action` 内部维护的播放队列另见 [[architecture/inference|推理引擎]]。
+本章从机器人一侧读 [ChunkRuntime](../../../lerobot/src/lerobot/inference/execution.py#L143)。本地异步推理和远端推理共同使用它；模型怎样根据旧动作生成新块，见 [[algorithms/control/rtc|实时动作分块]]。同步策略在 `select_action` 内部维护的播放队列另见 [[architecture/inference|推理引擎]]。
 
 ## 游标记录哪一个时刻
 
@@ -103,7 +103,7 @@ $$
 
 [预处理器](../../../lerobot/src/lerobot/processor/relative_action_processor.py#L125) 根据关节名生成掩码，排除列保留原值。[重锚函数](../../../lerobot/src/lerobot/policies/rtc/relative.py#L32) 使用当前缓存的原始状态，把整段绝对目标改写为相对动作，有归一化步骤时再调用它。每一行都相对同一观测；若把第二行改成相对第一行的增量 3°，条件就变了。追踪历史状态输入时还要核对 [时间索引](../../../lerobot/src/lerobot/processor/relative_action_processor.py#L59)：对 `[B,T_obs,A]` 的状态，通用转换函数取第 0 帧作为当前值。
 
-[共享预测层](../../../lerobot/src/lerobot/inference/prediction.py#L96) 在重锚后才重复末行或截断。通用相对 RTC 要求模型坐标与规范坐标同宽、同长度，且当前状态已缓存。若模型多出若干填充列，单凭绝对目标无法知道这些列该如何映射，需要显式适配。普通绝对动作则可保留较宽的模型前缀。参见 [[algorithms/methods/actions|动作表示]] 与 [[algorithms/methods/normalization|归一化]]。
+[共享预测层](../../../lerobot/src/lerobot/inference/prediction.py#L96) 在重锚后才重复末行或截断。通用相对 RTC 要求模型坐标与规范坐标同宽、同长度，且当前状态已缓存。若模型多出若干填充列，单凭绝对目标无法知道这些列该如何映射，需要显式适配。普通绝对动作则可保留较宽的模型前缀。参见 [[algorithms/training/actions|动作表示]] 与 [[algorithms/training/normalization|归一化]]。
 
 ## 插值与等待：一次提交可以跨多个电机周期
 

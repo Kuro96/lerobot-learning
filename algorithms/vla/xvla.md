@@ -63,7 +63,7 @@ $$
 \mathcal L=500(E^p_1+E^p_2)+10(E^r_1+E^r_2)+\tfrac12(C_1+C_2).
 $$
 
-若两臂每个位置分量误差均为 0.01，旋转分量误差均为 0.1，两夹爪 logits 均为 0，则损失为 $0.1+0.2+\ln 2\approx0.9931$。位置单位若从米改为毫米而保持同一倍率，位置平方项将放大一百万倍。夹爪采用二元交叉熵时还应检查归一化后的标签是否在 $[0,1]$ 内。不同控制器的旋转和夹爪约定见 [[algorithms/methods/actions|动作表示]]。
+若两臂每个位置分量误差均为 0.01，旋转分量误差均为 0.1，两夹爪 logits 均为 0，则损失为 $0.1+0.2+\ln 2\approx0.9931$。位置单位若从米改为毫米而保持同一倍率，位置平方项将放大一百万倍。夹爪采用二元交叉熵时还应检查归一化后的标签是否在 $[0,1]$ 内。不同控制器的旋转和夹爪约定见 [[algorithms/training/actions|动作表示]]。
 
 | `action_mode` | 模型宽度 → 返回宽度 | 训练与推理的关键差异 |
 |---|---|---|
@@ -96,7 +96,7 @@ $$
 
 **看实际处理器。** 本地 `XVLAConfig` 默认块长 32、分词长度 64、状态宽度 32，通用归一化映射为 `IDENTITY`。作为对照，[公开基础模型配置](https://huggingface.co/lerobot/xvla-base/blob/cdb7964e4fe842935d671bfab5a5ebe00a96648c/config.json)列出块长 30、状态上限 20、动作 `MEAN_STD` 和分词上限 1024；其[保存的预处理器](https://huggingface.co/lerobot/xvla-base/blob/cdb7964e4fe842935d671bfab5a5ebe00a96648c/policy_preprocessor.json)却按 50 分词。若按配置重新构造并填到 1024，光文本就会超过 512 的位置表。复现时应把权重和处理器固定到同一修订，跟踪最终 `input_ids.shape`。
 
-**看参数名。** [冻结开关](../../../lerobot/src/lerobot/policies/xvla/modeling_xvla.py#L127)默认允许训练视觉、语言、策略层和提示。关闭 `train_policy_transformer` 会冻结其中除提示外的策略参数；`freeze_vision_encoder` 控制视觉塔，`freeze_language_encoder` 同时控制语言编码器和共享词嵌入，视觉语言投影还需单独核对。[专用 AdamW](../../../lerobot/src/lerobot/optim/optimizers.py#L188)按名称中是否含 `vlm`、`soft_prompt` 分组。基础学习率 $10^{-4}$ 下，`vlm` 组初始化为 $10^{-5}$，连 `transformer.vlm_proj` 也匹配；提示按倍率设置，其他参数用基础值。更多训练取舍见 [[algorithms/methods/adaptation|参数适配]]。
+**看参数名。** [冻结开关](../../../lerobot/src/lerobot/policies/xvla/modeling_xvla.py#L127)默认允许训练视觉、语言、策略层和提示。关闭 `train_policy_transformer` 会冻结其中除提示外的策略参数；`freeze_vision_encoder` 控制视觉塔，`freeze_language_encoder` 同时控制语言编码器和共享词嵌入，视觉语言投影还需单独核对。[专用 AdamW](../../../lerobot/src/lerobot/optim/optimizers.py#L188)按名称中是否含 `vlm`、`soft_prompt` 分组。基础学习率 $10^{-4}$ 下，`vlm` 组初始化为 $10^{-5}$，连 `transformer.vlm_proj` 也匹配；提示按倍率设置，其他参数用基础值。更多训练取舍见 [[algorithms/training/adaptation|参数适配]]。
 
 **看权重布局和环境。** [`xvla` 额外依赖](../../../lerobot/pyproject.toml#L249)引入 Transformers；本地使用原生 Florence-2，需同时有视觉和文字配置。[旧版配置翻译](../../../lerobot/src/lerobot/policies/xvla/configuration_xvla.py#L170)与[旧权重迁移](../../../lerobot/src/lerobot/policies/xvla/modeling_xvla.py#L536)会处理旧键名、转置图像投影、补共享词嵌入，最终调用 `strict=True` 加载。切换动作宽度或域表大小时，相应权重也须匹配。
 

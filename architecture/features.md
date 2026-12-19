@@ -87,7 +87,7 @@
 | `pad.time.action` | `[3]` | `[2,3]` |
 | `task` | 单条字符串 | 长度 2 的字符串列表 |
 
-[表格窗口](../../lerobot/src/lerobot/datasets/dataset_reader.py#L426)按查询顺序堆叠，即使显式偏移只有 `[0]` 也产生长度为 1 的窗口。该读取器的[视频路径](../../lerobot/src/lerobot/datasets/dataset_reader.py#L452)会对第 0 轴执行 `squeeze(0)`，只有一帧时会去掉这一轴。因此单帧模型接入新数据时，要分别核对表格列和视频列。多帧相机一般得到 `[B,T,C,H,W]`。图像增强按样本共享历史帧参数的机制见 [[algorithms/methods/normalization|图像增强与尺度]]。
+[表格窗口](../../lerobot/src/lerobot/datasets/dataset_reader.py#L426)按查询顺序堆叠，即使显式偏移只有 `[0]` 也产生长度为 1 的窗口。该读取器的[视频路径](../../lerobot/src/lerobot/datasets/dataset_reader.py#L452)会对第 0 轴执行 `squeeze(0)`，只有一帧时会去掉这一轴。因此单帧模型接入新数据时，要分别核对表格列和视频列。多帧相机一般得到 `[B,T,C,H,W]`。图像增强按样本共享历史帧参数的机制见 [[algorithms/training/normalization|图像增强与尺度]]。
 
 ### 掩码最终如何改变损失
 
@@ -109,4 +109,4 @@ ACT 的 [L1 项](../../lerobot/src/lerobot/policies/act/modeling_act.py#L148) �
 
 动作块服务的默认规则更严格。[`FeatureSpec`](../../lerobot/src/lerobot/utils/feature_spec.py#L34) 要求非空语义说明，`rgb` 为三通道 HWC `uint8`，一维向量的分量名若提供则须唯一且与宽度匹配。[`validate_array`](../../lerobot/src/lerobot/utils/feature_spec.py#L64) 把约定的前导轴接到形状前检查，并拒绝非有限浮点值。[策略的默认校验](../../lerobot/src/lerobot/policies/pretrained.py#L425)逐个比较键集合、模态、形状，把模型 CHW 与服务 HWC 对应起来。会调整尺寸或显式屏蔽缺失输入的策略可以覆盖此方法。
 
-因此新增腕部相机时，先对齐采集键和存储轴名，再核对历史帧、训练改名和统计键，最后拿部署侧的 `(H,W,3)` 对照模型的 `(3,H,W)`。若改动的是关节顺序，形状可以全程不变，应再追踪 `names`、状态列与动作列的映射和 [[algorithms/methods/actions|动作参考坐标]]。
+因此新增腕部相机时，先对齐采集键和存储轴名，再核对历史帧、训练改名和统计键，最后拿部署侧的 `(H,W,3)` 对照模型的 `(3,H,W)`。若改动的是关节顺序，形状可以全程不变，应再追踪 `names`、状态列与动作列的映射和 [[algorithms/training/actions|动作参考坐标]]。

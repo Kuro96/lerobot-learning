@@ -160,8 +160,8 @@ $$
 
 ## 论文配方与本地边界
 
-逐层复现时还要核对专家排序、广播梯度、VAE 融合卷积和路由偏置的精度。具体推导见 [[algorithms/methods/numerics|Praxis 算子与数值路径]]。
+逐层复现时还要核对专家排序、广播梯度、VAE 融合卷积和路由偏置的精度。具体推导见 [[algorithms/world/praxis|Praxis 算子与数值路径]]。
 
-[Runway 技术报告](https://runway.com/research/praxis-1-video-pretraining-to-robot-control)与[论文](https://arxiv.org/abs/2612.04352)覆盖视频预训练、转为分块因果模型、联合训练和机器人微调。论文讨论了 Muon 与 AdamW 的参数分组以及实时执行方案。本地提供单臂窗口微调，默认使用[带随机舍入的 Praxis AdamW](../../../lerobot/src/lerobot/optim/optimizers.py#L240)。这里的预计算依赖逐帧回传与跨调用会话，部署时可先查[分块接口的状态声明](../../../lerobot/src/lerobot/policies/praxis/modeling_praxis.py#L868)，再对照 [[algorithms/methods/rtc|实时分块的执行条件]]。
+[Runway 技术报告](https://runway.com/research/praxis-1-video-pretraining-to-robot-control)与[论文](https://arxiv.org/abs/2612.04352)覆盖视频预训练、转为分块因果模型、联合训练和机器人微调。论文讨论了 Muon 与 AdamW 的参数分组以及实时执行方案。本地提供单臂窗口微调，默认使用[带随机舍入的 Praxis AdamW](../../../lerobot/src/lerobot/optim/optimizers.py#L240)。这里的预计算依赖逐帧回传与跨调用会话，部署时可先查[分块接口的状态声明](../../../lerobot/src/lerobot/policies/praxis/modeling_praxis.py#L868)，再对照 [[algorithms/control/rtc|实时分块的执行条件]]。
 
 推理还有两套机器人映射。[YAM 双臂](../../../lerobot/src/lerobot/policies/praxis/praxis_core/bimanual.py#L403)按左右臂各自的起点构造 20 维内部动作，命令从 26 维还原到 14 维；[SO-101](../../../lerobot/src/lerobot/policies/praxis/praxis_core/so101.py#L216)把五个关节角从度转为弧度，夹爪由标定端点映射为闭合度，恢复后直接输出 6 个关节目标。[发布配方](../../../lerobot/docs/source/praxis.mdx#L158)中 YAM 用两步、均匀时间网格、无文本引导；SO-101 用四步和视频引导。`_training_windows` 目前只接收 `single_arm`；[基础权重还需要先初始化动作头](../../../lerobot/src/lerobot/policies/praxis/configuration_praxis.py#L300)。选择权重时，应先确定控制端接受的是末端位姿还是关节目标，再匹配相机布局、时间窗口和采样参数。

@@ -37,7 +37,7 @@
 | `frame_index`，轨迹内序号 | 58 | 定位当前轨迹的局部进度 |
 | `episode_index` | 1 | 查 episode 表、媒体偏移和任务背景 |
 
-[resolve_episode_indices](../../lerobot/src/lerobot/datasets/utils.py#L113) 对越界编号告警后忽略，排除列表再从候选中剔除。它保留候选列表顺序；后续帧表使用集合成员谓词，实际行序来自存储顺序。给 `[3,1,3]` 不能实现“先读 3，再读 1，再重复 3”。需要重复曝光时，改变 [[algorithms/methods/sampling|采样分布]]。
+[resolve_episode_indices](../../lerobot/src/lerobot/datasets/utils.py#L113) 对越界编号告警后忽略，排除列表再从候选中剔除。它保留候选列表顺序；后续帧表使用集合成员谓词，实际行序来自存储顺序。给 `[3,1,3]` 不能实现“先读 3，再读 1，再重复 3”。需要重复曝光时，改变 [[algorithms/training/sampling|采样分布]]。
 
 ### 从策略声明回到数据集键
 

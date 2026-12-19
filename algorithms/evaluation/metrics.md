@@ -1,5 +1,5 @@
 # 评测指标：一次成功有多大分量
-[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/methods/index|方法卷]] · [[algorithms/foundations/research|回顾：实验设计]]
+[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/training/index|方法卷]] · [[algorithms/evaluation/research|回顾：实验设计]]
 
 策略甲在 10 个回合里成功 9 次，乙成功 5 次。差距是 40 个百分点。现在有三个不同的问题：一次成功是怎样记上的？这 10 个回合代表哪些初始状态？这个差距有多大的抽样不确定性？第一个问题决定分子，第二个决定分母和权重，第三个决定该用哪种统计方法。
 
