@@ -1,82 +1,132 @@
-# NAT-VLA：生成几个动作词元后，机器人就能执行第一步？
+# NAT-VLA：多尺度动作量化与流式解码
+
 [[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/vla/index|VLA 卷]] · [[algorithms/vla/wallx|下一章：WALL-X]]
 
-同样是把 32 步动作写成离散词元，生成到一半能否先执行前八步？关键在于：**所有会改变前八步的码都要先到达，而且解码器只能向过去看**。NAT 的默认动作分词器把单组动作写成 14 个词元。第 4 个词元到达时，前 8 步已经确定；此后第 7、11、14 个词元分别让可用范围扩大到 16、24、32 步。换成 14 维双臂动作，首步却要等到第 28 个词元。差别来自分组顺序。
+NAT-VLA（[Jawaid、Swerdlow 与 Xiang](https://arxiv.org/abs/2611.28873)）用自回归视觉语言模型预测动作 token。与 [[algorithms/vla/fast|FAST]] 的整块频域压缩不同，NAT 按时间排列多尺度量化码，通过因果解码缩短单组动作的首步时延。LeRobot 0.7.2 的策略入口为 `NATVLAPolicy`，其中 LFM2-VL 处理器构造图文条件，`NATTokenizer` 将示范动作编码为监督标签，并将生成的 token 还原为连续动作。
 
-这里跟踪 LeRobot 0.7.2 的 `NATVLAPolicy`。沿途有两种分词器：LFM2-VL 的处理器把图像和指令变成条件；独立的 `NATTokenizer` 把连续动作变成监督标签，又在控制时把生成的码还原成动作。要比较整块频域压缩的时序约束，可对读 [[algorithms/vla/fast|FAST]]。
+## 1. 输入输出与数据契约
 
-## 先对齐三个坐标：物理量、量化码和词表行
+记批大小为 $B$，动作块长度为 $H$，动作维度为 $D$。给定当前帧 $t$ 的相机图像、任务指令和可选的机器人状态，策略预测从 $t$ 到 $t+H-1$ 的连续动作。配置要求至少提供一路相机图像，并声明输出特征 `action`，其训练批次形状为 $[B,H,D]$（[configuration_nat_vla.py#L36](../../../lerobot/src/lerobot/policies/nat_vla/configuration_nat_vla.py#L36)）。
 
-[配置与特征检查](../../../lerobot/src/lerobot/policies/nat_vla/configuration_nat_vla.py#L36)要求至少一台相机和 `action`，动作归一化必须用 `MIN_MAX`。假设某关节动作范围是 $[0,100]$，数据值 75 进入编码器前约为 $2(75-0)/100-1=0.5$。编码和解码两端都钳到 $[-1,1]$，输出再按动作统计量反变换。训练和部署若用两套物理范围，即使码完全相同，控制器收到的数值也会变化。状态默认走分位数归一化，可以省略。
+| 参数 | 符号 | 默认值 | 含义 |
+|---|---|---:|---|
+| `n_obs_steps` | — | 1 | 每次规划使用的观测帧数 |
+| `chunk_size` | $H$ | 32 | 训练动作块长度，须与动作分词器的时间范围一致 |
+| `n_action_steps` | $n$ | 32 | 逐步执行时每块实际采用的动作步数，满足 $0<n\le H$ |
+| `rtc_steps` | $r$ | 0 | 生成下一块时仍在执行的当前块步数，0 表示关闭重叠执行 |
+| `state_bins` | $S$ | 256 | 每个状态分量的离散分箱数 |
 
-[输入管线](../../../lerobot/src/lerobot/policies/nat_vla/processor_nat_vla.py#L51)先重命名、加批次、移设备、归一化，再构造图文输入。相机按 `config.image_features` 的顺序排。两条样本、两个相机时，图像序列依次是样本 0 的两幅、样本 1 的两幅；像素乘 255、舍入、裁剪后转成字节。处理器生成图像占位文本，同时保留 `pixel_values`、`pixel_attention_mask` 和 `spatial_shapes`。每条提示包含相机编号、任务、可选 `setup`、状态和 `control_mode`，以 `action_output, action_start` 收尾。左侧补齐使最后一个有效位置在整批对齐。见 [prompt_tokens](../../../lerobot/src/lerobot/policies/nat_vla/processor_nat_vla.py#L137)。
+### 1.1 数值归一化与图文输入
 
-设原文本词表大小为 $V$，状态分箱数为 $S=256$。[Vocabulary](../../../lerobot/src/lerobot/policies/nat_vla/processor_nat_vla.py#L218) 在原表后顺序分配：
+预处理先统一观测字段名并添加批维，再将数据移至目标设备，完成归一化后构造图文输入。状态默认采用分位数归一化，动作必须采用 `MIN_MAX` 归一化。例如，某关节的动作范围为 $[0,100]$ 时，动作值 75 在进入编码器前约为 $2(75-0)/100-1=0.5$（[processor_nat_vla.py#L51](../../../lerobot/src/lerobot/policies/nat_vla/processor_nat_vla.py#L51)）。
 
-| 内容 | 编号 |
+多相机图像先按样本排列，同一样本内再按 `config.image_features` 的顺序排列。以两条样本、两台相机为例，前两幅图像来自样本 0，后两幅来自样本 1。处理器将像素值乘以 255，舍入并裁剪到 $[0,255]$ 后转为字节，随后生成图像占位文本，并保留 `pixel_values`、`pixel_attention_mask` 和 `spatial_shapes`。
+
+每条提示先列出相机编号、图像占位文本和任务指令，再依次加入可选的机器人配置 `setup`、状态和控制模式 `control_mode`，最后以 `action_output, action_start` 结尾。批内各条提示在左侧补齐，使最后一个有效 token 对齐，便于统一追加动作序列（[processor_nat_vla.py#L137](../../../lerobot/src/lerobot/policies/nat_vla/processor_nat_vla.py#L137)）。
+
+> [!WARNING] 动作范围与物理单位
+> 动作分词器将编码器的输入和解码器的输出都限制在 $[-1,1]$ 内，后处理再依据各关节动作的最小值和最大值反归一化。若训练与部署使用的关节范围不同，即使模型生成完全相同的量化码，控制器收到的物理命令也会发生变化。
+
+### 1.2 状态分箱与动作词表
+
+状态和动作采用不同的离散化方式，但共用视觉语言模型的词表。设原文本词表大小为 $V$，动作分词器输出的量化码为 $c$。扩展词表先为提示中的各类边界和状态分箱分配编号，随后为动作序列的边界和量化码分配编号（[processor_nat_vla.py#L218](../../../lerobot/src/lerobot/policies/nat_vla/processor_nat_vla.py#L218)）。
+
+| 内容 | 词表行号（从 0 计） |
 |---|---|
-| setup、control、state 各一对边界 | $V$ 到 $V+5$ |
-| 状态箱 | $V+6$ 到 $V+5+S$ |
+| `setup`、`control`、`state` 各一对起止边界 | $V$ 到 $V+5$ |
+| 状态分箱 | $V+6$ 到 $V+5+S$ |
 | `action_output`、`action_start`、`action_end` | $V+6+S$ 到 $V+8+S$ |
 | 动作量化码 $c$ | $V+9+S+c$ |
 
-归一化状态 $s$ 经 [state_bin_indices](../../../lerobot/src/lerobot/policies/nat_vla/processor_nat_vla.py#L254) 处理，非数替换为 0，正负无穷替换为两端，再计算 $\operatorname{round}((\operatorname{clip}(s,-1,1)+1)(S-1)/2)$。例如 $s=1$ 对应箱 255，词表行 $V+261$；动作码 0 则用 $V+265$。改 `state_bins` 会同时平移动作起点，已有权重与处理器需要保持一致。
+对归一化状态分量 $s$，分箱前先将 `NaN` 替换为 0，将正、负无穷分别替换为 1 和 $-1$，再计算 $\operatorname{round}((\operatorname{clip}(s,-1,1)+1)(S-1)/2)$。当 $S=256$ 时，$s=1$ 对应第 255 号箱，即词表第 $V+261$ 行；动作码 0 则对应第 $V+265$ 行（[processor_nat_vla.py#L254](../../../lerobot/src/lerobot/policies/nat_vla/processor_nat_vla.py#L254)）。
 
-## 32×7 怎样变成 14
+## 2. 模型结构与信息流
 
-以下取[配置锁定的分词器版本](https://huggingface.co/ahad-j/nat-tokenizer-h32-l4-c6400/blob/daee61dc36d74129d7bf3e823871d3e8b3c5fa85/config.json)。设批量 $B$、步数 $H$、动作宽度 $D$、组宽 $W$，分组数 $G=\lceil D/W\rceil$。[编码入口](../../../lerobot/src/lerobot/policies/nat_vla/nat_tokenizer.py#L30)在最后一维补零到 $GW$，把每组并入批次，再按时间优先展平：
+### 2.1 动作分组与时间降采样
+
+动作分词器沿动作维度分组，每组包含 $W$ 个分量，共有 $G=\lceil D/W\rceil$ 组。若最后一组不足 $W$ 列，编码器先在末尾补零至 $GW$ 列，再将组维并入批维。每组独立按时间顺序展平，同一步的 $W$ 个标量在序列中相邻，张量形状依次为（[nat_tokenizer.py#L30](../../../lerobot/src/lerobot/policies/nat_vla/nat_tokenizer.py#L30)）：
 
 $$
 [B,H,D]\to[B,H,G,W]\to[BG,H,W]\to[BG,1,HW].
 $$
 
-每步七个标量相邻。默认 $H=32,W=7$，一组长 224。[因果卷积编码器](../../../lerobot/src/lerobot/policies/nat_vla/nat_tokenizer.py#L136)先映射到 32 通道，两级残差与步幅卷积按 8、7 降采样，长度 $224\to28\to4$，通道 $32\to64\to128$。单向 LSTM 的输出与输入相加，再卷积至 `[BG,512,4]`。每个潜变量新增覆盖 $8\times7/7=8$ 步，历史信息可以跨段传递。若降采样乘积不能被组宽整除，或整块不能分成整数个潜变量，构造时直接报错。
+以[默认配置指定的分词器](https://huggingface.co/ahad-j/nat-tokenizer-h32-l4-c6400/blob/daee61dc36d74129d7bf3e823871d3e8b3c5fa85/config.json)为例，$H=32,W=7$，每组含 224 个标量。经过两级残差模块与带步幅的因果卷积，序列长度按 $224\to28\to4$ 递减，通道数按 $32\to64\to128$ 递增。单向 LSTM 进一步沿时间传递历史信息，最终每组得到 4 个潜变量（[nat_tokenizer.py#L136](../../../lerobot/src/lerobot/policies/nat_vla/nat_tokenizer.py#L136)）。
 
-### 按残差量化，按开始时间发送
+| 编码阶段 | 输出形状（批次、通道、序列长度） | 主要运算 |
+|---|---|---|
+| 输入投影 | `[BG,32,224]` | 因果卷积将单通道输入映射到 32 个通道 |
+| 第一级降采样 | `[BG,64,28]` | 残差变换后，以步幅 8 做因果卷积 |
+| 第二级降采样 | `[BG,128,4]` | 残差变换后，以步幅 7 做因果卷积 |
+| 输出投影 | `[BG,512,4]` | 单向 LSTM 的输出与输入相加，经激活函数和因果卷积映射到 512 维 |
 
-[MultiScaleFSQ](../../../lerobot/src/lerobot/policies/nat_vla/nat_tokenizer.py#L186) 在四个阶段依次使用跨度 $s=(2,1,1,1)$。令 $R_0$ 是编码结果，$P_j,Q_j$ 是阶段 $j$ 的输入、输出投影，$U_s$ 把每项沿时间重复 $s$ 次。FSQ（有限标量量化）将投影后的每个坐标分别限制在有限个等级上。编码递推为
+> [!NOTE] 潜变量对应的动作步数
+> 每个潜变量对应 $8\times7/7=8$ 步新动作，同时可以保留更早时间段的信息。为使每个潜变量对应整数个动作步、每个动作块又包含整数个潜变量，降采样倍率的乘积须能被 $W$ 整除，且须整除 $HW$。任一条件不满足，分词器在构造时即报错。
+
+### 2.2 多尺度残差量化
+
+有限标量量化（FSQ）将投影后的每个坐标分别映射到有限个等级。NAT 分四个阶段量化，每个阶段只需表示先前各阶段尚未重建的残差。四个阶段的时间跨度依次为 $\boldsymbol{s}=(2,1,1,1)$，即第 0 阶段用相邻两个潜变量的均值表示粗尺度变化，随后三个阶段分别对每个潜变量的残差做细化。
+
+令 $R_0$ 为编码器输出，$P_j,Q_j$ 为阶段 $j$ 的输入与输出投影，$s_j$ 为该阶段的跨度。沿时间维以跨度 $s_j$ 做平均池化并投影后，量化结果为 $q_j$；重复算子 $U_{s_j}$ 将每个重建向量沿时间维重复 $s_j$ 次，使其与残差序列等长。编码递推为（[nat_tokenizer.py#L186](../../../lerobot/src/lerobot/policies/nat_vla/nat_tokenizer.py#L186)）：
 
 $$
 q_j=\operatorname{FSQ}\!\left(P_j\operatorname{AvgPool}_{s_j}(R_j)\right),
 \qquad R_{j+1}=R_j-U_{s_j}(Q_j q_j).
 $$
 
-第一阶段用两个潜变量的平均值表达粗尺度变化，后面三个阶段分别修正逐段残差。解码只需把各阶段重建项相加。每阶段有五个标量量化轴，等级数为 $(8,8,5,5,4)$。实现先对投影作带偶数等级偏移的双曲正切限幅、舍入，再把量化值移成从零开始的数字 $d_i$。混合进制编号是
+解码时将各阶段的重建项 $U_{s_j}(Q_j q_j)$ 相加，即可恢复量化后的潜变量。每个阶段有五个标量量化轴，等级数依次为 $(8,8,5,5,4)$。量化器先用双曲正切函数限制投影值的范围，对等级数为偶数的轴引入偏移，再将结果舍入并平移为从 0 开始的整数 $d_i$。五个整数按混合进制合并，再加上阶段偏移，得到动作码：
 
 $$
 c=6400j+d_0+8d_1+64d_2+320d_3+1600d_4 .
 $$
 
-例如第二阶段 $j=1$ 的数字 $(1,2,0,1,0)$ 得 $c=6737$。单阶段有 $8\cdot8\cdot5\cdot5\cdot4=6400$ 个组合，动作词表共 25,600 行。**词表大小和每块码数是两个量**：每组只发 $4/2+4+4+4=14$ 个码。
+例如，第二阶段 $j=1$ 的五个整数为 $(1,2,0,1,0)$ 时，代入上式得到 $c=6737$。每阶段有 $8\cdot8\cdot5\cdot5\cdot4=6400$ 种组合，四个阶段共占用 25,600 行动作词表。每组的 token 数则由潜变量个数与各阶段的跨度决定：粗尺度产生 2 个 token，三个细尺度各产生 4 个，合计 $4/2+4+4+4=14$ 个。
 
-编码时先完成整个粗尺度。发送时 [token_order](../../../lerobot/src/lerobot/policies/nat_vla/nat_tokenizer.py#L197) 将 `(起始潜变量, 阶段, 阶段内位置)` 排序：
+### 2.3 生成顺序与前缀解码
 
-| 起始潜变量 | 此时发送的阶段 | 累计词元 | 已能解码的步（从 0 计） |
+残差量化按阶段计算，先完成整块的粗尺度量化，再逐级细化。为了让最早一段动作所需的量化码优先生成，动作分词器将各阶段的结果按三元组 `(起始潜变量索引, 阶段编号, 阶段内索引)` 排序。下表列出单组动作的生成顺序，以及每次集齐一个潜变量所需的全部量化码后可解码的时间范围（[nat_tokenizer.py#L197](../../../lerobot/src/lerobot/policies/nat_vla/nat_tokenizer.py#L197)）。
+
+| 起始潜变量索引 | 依次生成的阶段编号 | 累计动作 token 数 | 可解码的动作步（从 0 计） |
 |---|---|---:|---|
 | 0 | 0、1、2、3 | 4 | 0–7 |
 | 1 | 1、2、3 | 7 | 0–15 |
 | 2 | 0、1、2、3 | 11 | 0–23 |
 | 3 | 1、2、3 | 14 | 0–31 |
 
-第一枚粗码同时参与潜变量 0 和 1。虽然编码它要用到后半段信息，**收到这个码后**，后发的细码只会修改它们各自覆盖的段。因而“前缀可解码”与“用八步原始动作重编码就能得到原块前四码”是两回事；后者还缺粗码所需的另外八步。
+第一枚粗尺度量化码由潜变量 0 和 1 共同决定。生成前 4 个 token 后，潜变量 0 已具备一个粗尺度重建项和三个细尺度修正项，后续量化码只影响潜变量 1 及其后的部分。因此，解码器此时可以还原前 8 步动作。反过来，若只取原始动作的前 8 步重新编码，就缺少计算首枚粗尺度量化码所需的第 8–15 步，所得前缀可能与原块不同。
 
-### 未来补零为何不会改写已交付的动作
+前缀解码还要求解码器中的信息只能从当前和过去流向未来。残差卷积与 ConvNeXt 的深度卷积均采用因果卷积；在自注意力中，查询索引 $i$ 只能访问满足 $0\le i-j<\text{context}$ 的键索引 $j$。默认窗口为 8 个潜变量，足以覆盖本块内当前及此前的全部潜变量（[nat_tokenizer.py#L238](../../../lerobot/src/lerobot/policies/nat_vla/nat_tokenizer.py#L238)）。
 
-[decode](../../../lerobot/src/lerobot/policies/nat_vla/nat_tokenizer.py#L70) 把未到的词元位置补为编号 0，再按阶段减去编号偏移、裁到本阶段范围、拆回各进制位。编号 0 本身可以解出非零特征。保持前缀稳定靠的是依赖方向：
+> [!NOTE] 补齐码与归一化的因果性
+> 解码时，尚未生成的 token 先用编号 0 补齐。各阶段再减去相应的编号偏移，将结果裁剪到阶段内的合法范围，并拆回各进制位。编号 0 也可以解出非零特征，因此，若归一化时将后续时间段一并计入均值，即使卷积具有因果性，早期输出仍会随补齐内容变化。`PerTimeGroupNorm` 将时间维并入批维，逐个潜变量独立归一化，从而保持前缀稳定（[nat_tokenizer.py#L70](../../../lerobot/src/lerobot/policies/nat_vla/nat_tokenizer.py#L70)，[nat_tokenizer.py#L294](../../../lerobot/src/lerobot/policies/nat_vla/nat_tokenizer.py#L294)）。
 
-1. 涉及当前潜变量的所有尺度已收齐，未来的新码从更晚位置开始。
-2. [ActionDecoder](../../../lerobot/src/lerobot/policies/nat_vla/nat_tokenizer.py#L238) 的残差卷积、ConvNeXt 深度卷积只读当前和过去；注意力只允许 $0\le i-j<\text{context}$。默认窗口为 8，覆盖本块内的全部过去。
-3. [PerTimeGroupNorm](../../../lerobot/src/lerobot/policies/nat_vla/nat_tokenizer.py#L294) 把时间并入批次，每个位置独立归一化。若把未来位置一起算均值，即使卷积全是因果的，补零内容也会改变早期输出。
+线性输出层将每个潜变量映射为 56 个标量，恰好对应 8 步、每步 7 个动作分量。各组结果合并为 `[B,32,G×7]`，去掉补齐列后得到 `[B,32,D]`。单组流式解码时，每当累计 token 数达到 4、7、11、14，`StreamingDecoder.push` 就重新解码当前前缀，仅返回新增的 8 步动作，以重复计算换取较低的首步时延（[nat_tokenizer.py#L113](../../../lerobot/src/lerobot/policies/nat_vla/nat_tokenizer.py#L113)）。
 
-最后每个位置线性输出 56 个标量，恢复 `[B,32,G×7]`，再去掉多余列。[StreamingDecoder.push](../../../lerobot/src/lerobot/policies/nat_vla/nat_tokenizer.py#L113) 在累计数量到达表中边界时重解当前前缀，只交付新增的时间片。这个设计用重复解码换取较早的首步。
+## 3. 训练目标与损失细节
 
-## 训练到底在拟合什么
+### 3.1 自回归监督与参数更新
 
-[策略构造](../../../lerobot/src/lerobot/policies/nat_vla/modeling_nat_vla.py#L59)读入并冻结浮点 32 位动作分词器，按动作码数扩充 VLM 词表。输入嵌入的梯度钩子清零原文本行，保留新增行的梯度；其他可训练参数仍参与优化。视觉塔和投影器单独用默认 $2.5\times10^{-5}$ 学习率，其余默认 $5\times10^{-5}$。新建策略从指定 VLA 权重初始化时，刻意保留配置选中的动作分词器。换分词器时除时域和词表形状，还应核对**同一编号所代表的动作**；相同词表大小不能保证码义相同。
+策略训练将动作分词器生成的量化码加上词表偏移，追加到已含 `action_start` 的提示之后，再接 `action_end` 和 `EOS`。从 `action_output` 对应的隐状态开始，每个隐状态预测序列中的下一个 token，交叉熵在完整词表上计算。单组完整动作块共含 17 个监督目标，其对应关系如下（[modeling_nat_vla.py#L139](../../../lerobot/src/lerobot/policies/nat_vla/modeling_nat_vla.py#L139)）：
 
-[forward](../../../lerobot/src/lerobot/policies/nat_vla/modeling_nat_vla.py#L139) 把动作编码结果加上词表偏移，再接 `action_end, EOS`。提示本身已有 `action_start`。从 `action_output` 对应的隐状态起，向右错一位监督 `action_start`、所有动作码、`action_end`、`EOS`，单组共 17 个目标。训练的交叉熵在完整词表上计算。
+| 隐状态对应的输入 | 下一步预测目标 | 目标数 |
+|---|---|---:|
+| `action_output` | `action_start` | 1 |
+| `action_start` 及前 13 个动作 token | 第 1–14 个动作 token | 14 |
+| 第 14 个动作 token | `action_end` | 1 |
+| `action_end` | `EOS` | 1 |
 
-`pad.time.action` 的真值表示填充步。[tokens_with_actions](../../../lerobot/src/lerobot/policies/nat_vla/nat_tokenizer.py#L92) 先在每八步内求“有真实步”，再对每枚码覆盖的潜变量求“有真实段”，最后复制给所有列组。只要粗码覆盖范围含一条真实动作，粗码就参与损失。三个边界目标始终有效。设有效标记 $m_{bi}$、$n_b=\sum_i m_{bi}$、词表 logits 为 $\ell_{bi}$，则
+训练期间，动作分词器以 `float32` 精度运行，参数保持冻结。视觉语言模型按动作分词器的词表大小扩展词表，输入嵌入层的梯度钩子将原文本行的梯度置零，保留新增行的梯度。其余可训练参数正常参与优化，其中视觉塔与多模态投影器单独设置学习率（[modeling_nat_vla.py#L59](../../../lerobot/src/lerobot/policies/nat_vla/modeling_nat_vla.py#L59)）。
+
+| 训练参数 | 默认值 | 作用范围 |
+|---|---:|---|
+| `optimizer_vision_lr` | $2.5\times10^{-5}$ | 视觉塔与多模态投影器 |
+| `optimizer_lr` | $5\times10^{-5}$ | 其余可训练参数 |
+| `z_loss_scale` | $10^{-4}$ | 对数归一化常数的平方惩罚项 |
+
+### 3.2 时间掩码与损失归约
+
+形状为 $[B,H]$ 的 `pad.time.action` 以 `True` 表示填充步。计算动作 token 的有效性时，先在每 8 步内判断是否存在真实动作，再在该 token 覆盖的潜变量中判断是否至少有一段含真实动作，最后将结果复制到所有动作组。因此，粗尺度量化码覆盖的 16 步中只要有一步真实动作，该码就参与损失（[nat_tokenizer.py#L92](../../../lerobot/src/lerobot/policies/nat_vla/nat_tokenizer.py#L92)）。
+
+记样本 $b$ 的第 $i$ 个目标为 $y_{bi}$，其有效标志为 $m_{bi}$，有效目标数为 $n_b=\sum_i m_{bi}$。三个边界目标 `action_start`、`action_end` 和 `EOS` 始终有效。设 $\ell_{bi}$ 为对应的词表 logits，$p(y_{bi})$ 为经 softmax 得到的目标概率，则各目标的权重与全批损失为：
 
 $$
 w_{bi}=\frac{m_{bi}}{\sqrt{n_b}},\qquad
@@ -84,23 +134,63 @@ L=\frac{\sum_{bi}w_{bi}\big[-\log p(y_{bi})+
 10^{-4}(\log\sum_k\exp\ell_{bik})^2\big]}{\sum_{bi}w_{bi}}.
 $$
 
-第二项是 `z_loss`，约束 logits 的对数归一化常数。若一条样本只有前 8 步有效，它有 4 个动作目标加 3 个边界目标，样本总权重是 $\sqrt7$；完整样本是 $\sqrt{17}$。填充只调整监督权重，编码前整块动作仍参与量化，尤其会影响跨越真实段和填充段的粗码。
+括号内第一项是交叉熵，第二项 `z_loss` 约束 logits 的对数归一化常数。每条样本的有效目标各占 $1/\sqrt{n_b}$ 的权重，因此样本总权重为 $\sqrt{n_b}$。以单组动作为例，若只有前 8 步有效，参与损失的有 4 个动作目标和 3 个边界目标，总权重为 $\sqrt7$；完整样本的总权重为 $\sqrt{17}$。
 
-## 同一串码，两种执行时钟
+> [!WARNING] 时间填充对量化结果的影响
+> 时间掩码只调整监督权重，动作分词器仍对完整动作块进行量化。在上述例子中，首枚粗尺度量化码同时覆盖前 8 步真实动作和随后 8 步填充动作。即使前 8 步真实动作保持不变，更换填充方式也可能改变量化后的第一个监督动作码。
 
-[stream_action_chunk](../../../lerobot/src/lerobot/policies/nat_vla/modeling_nat_vla.py#L225) 开线程贪心生成，把动作起始行之前的分数设成负无穷。生成量由需要的码数决定，训练过的结束标记在这里也被屏蔽。钩子屏蔽的是非动作行；阶段范围由解码端裁剪。[ActionStreamHook](../../../lerobot/src/lerobot/policies/nat_vla/modeling_nat_vla.py#L266) 跳过第一次收到的提示，后续每枚码减去词表偏移送入解码器，新增动作通过条件变量唤醒调用方。如果所需步还没到，调用方等待；生成提前结束时会传播后台错误或报缺步。
+## 4. 推理与闭环执行
 
-- **逐步调用**：[select_action](../../../lerobot/src/lerobot/policies/nat_vla/modeling_nat_vla.py#L199) 只等所请求的那一步。`n_action_steps=10`、无重叠时，单组生成 7 枚码，解出 16 步，实际消费 10 步后用新观测重开一块。`reset` 等待现存线程退出，清空两条流和步计数。
-- **整块调用**：[predict_action_chunk](../../../lerobot/src/lerobot/policies/nat_vla/modeling_nat_vla.py#L172) 等生成线程结束，再统一解码；请求 `steps=10` 返回 `[B,16,D]`。若 $D=14$，码按列组整组串接，第二组的前八步尚未就绪时无法组装完整动作。[token_count](../../../lerobot/src/lerobot/policies/nat_vla/nat_tokenizer.py#L84) 对多组一律要求完整 28 枚码，返回 32 步，策略也关闭词元前缀 RTC。
+### 4.1 流式生成与动作返回
 
-### 用仍在执行的动作续写
+推理时，策略根据请求步数确定所需的动作 token 数，并在后台线程中贪心生成。每次选择 token 前，策略将动作词表起始行之前的所有分数置为负无穷，因此训练时参与监督的 `action_end` 和 `EOS` 在生成时均被屏蔽。生成阶段允许选择全部动作码，各阶段的编号范围由解码器在还原时裁剪（[modeling_nat_vla.py#L225](../../../lerobot/src/lerobot/policies/nat_vla/modeling_nat_vla.py#L225)）。
 
-设 $D=7$、`n_action_steps=16`、`rtc_steps=8`。首次生成 7 枚码。请求第 8 步（从 0 计）时，策略收集原块的第 8–15 步，用当前观测发起下一块。它把这八步的末步重复到 32 步，[重编码并取前四码](../../../lerobot/src/lerobot/policies/nat_vla/nat_tokenizer.py#L101)，接在新提示后。下一块共需覆盖 $8+16=24$ 步，需 11 枚码，实际再生成 7 枚。交接时跳过已经执行的八步，从新块索引 8 开始取。重编码含有量化误差，前缀提供连续性条件；若下一段迟到，取动作仍会等待。
+单组动作的解码长度按 8 步向上取整，控制器实际执行的步数则由调用方式决定。例如，在关闭重叠执行时，请求 10 步动作需要生成 7 个 token，可解码 16 步。逐步接口在前 4 个 token 生成后即可返回首步，整块接口则等待本次请求所需的 7 个 token 全部生成。
 
-这里有一个[部署文档](../../../lerobot/docs/source/nat_vla.mdx#L57)值得结合源码计算的边界。分词器确实能给出 24 步前缀，但固定重叠量 $r$ 和执行量 $n$ 还要满足[配置条件](../../../lerobot/src/lerobot/policies/nat_vla/configuration_nat_vla.py#L68) $r\le n\le32-r$，所以 $r\le16$。再取整段边界，正值只剩 8、16。`rtc_steps=24` 没有可行的 $n$。
+| 接口 | 示例设置 | 返回结果与重规划时机 |
+|---|---|---|
+| `select_action` | `n_action_steps=10` | 每次只等待所请求的一步，返回 `[B,D]`；执行 10 步后按新观测重新规划（[modeling_nat_vla.py#L199](../../../lerobot/src/lerobot/policies/nat_vla/modeling_nat_vla.py#L199)） |
+| `predict_action_chunk` | `steps=10` | 等待生成线程结束后统一解码，返回 `[B,16,D]`；外层调度器决定执行步数（[modeling_nat_vla.py#L172](../../../lerobot/src/lerobot/policies/nat_vla/modeling_nat_vla.py#L172)） |
 
-整块入口另看运行时的 `inference_delay`。延迟 9 步时向上取 16，要求旧块还剩至少 16 步且请求长度大于 16；否则按无前缀生成。它返回包含重建前缀的整段，外层调度负责对齐。对比 [[algorithms/control/rtc|实时分块]] 中连续速度场的引导，这里的约束只在生成前写入一次。
+> [!NOTE] 后台线程与等待条件
+> 生成回调 `ActionStreamHook` 跳过首次收到的提示，随后将每个新 token 的编号减去词表偏移，送入流式解码器。新增动作通过条件变量唤醒等待方。若生成已结束而所请求的动作仍缺失，调用方会收到后台异常或缺步错误。切换回合时，`reset()` 等待已有线程退出，再清空当前和下一块的生成流及步计数（[modeling_nat_vla.py#L266](../../../lerobot/src/lerobot/policies/nat_vla/modeling_nat_vla.py#L266)）。
 
-## 论文的训练范围与选型
+多组动作的 token 按组串接。以 $D=14$ 的双臂动作为例，前 14 个 token 只描述第一组的 7 个分量，首步完整命令还需要第二组的分量。LeRobot 对所有多组请求均按整块计算生成长度，因此即使只请求首步，也要等到第 28 个 token 生成后才解码全部 32 步。此时策略也不支持基于 token 前缀的实时分块（[nat_tokenizer.py#L84](../../../lerobot/src/lerobot/policies/nat_vla/nat_tokenizer.py#L84)）。
 
-[Jawaid、Swerdlow 与 Xiang 的 NAT 论文](https://arxiv.org/abs/2611.28873)分别研究跨本体动作分词器的重建训练，以及把码接到自回归策略后的控制表现。论文中编码器、量化器和解码器用动作重建均方误差共同训练；本地策略直接加载这套表示，优化的是图文条件下的词元预测。若真值动作经过编码再解码已经丢失短促夹爪动作，应先查动作范围、组内列序和重建误差。若重建准确而生成偏离，再看提示中的控制模式、相机顺序和码预测。单组、首步时延敏感的任务能用到流式交付；多组任务应按完整生成长度预算控制周期。
+### 4.2 基于动作 token 前缀的实时分块
+
+在单组动作任务中，策略可以在执行当前块最后 $r$ 步的同时生成下一块。基于连续速度场的 [[algorithms/control/rtc|实时分块]]（RTC）在积分过程中施加引导，NAT-VLA 则只在生成前施加一次约束：将这 $r$ 步动作重新编码为 token 前缀，接在最新观测对应的提示之后，让模型在给定前缀的条件下继续生成。
+
+以 $D=7$、`n_action_steps=16`、`rtc_steps=8` 为例，下一块共需覆盖 $8+16=24$ 步。重叠的 8 步在首块中与前 8 步共享粗尺度量化码，移至新块开头后则要与后续 8 步共享粗尺度量化码。由于后续动作尚未生成，策略重复重叠段的末步，将序列补至 32 步后重新编码（[nat_tokenizer.py#L101](../../../lerobot/src/lerobot/policies/nat_vla/nat_tokenizer.py#L101)）。
+
+```text
+首块：根据初始观测生成 7 个 token，逐步执行索引 0–7 的动作
+请求索引 8 时：
+    重叠动作 ← 当前块索引 8–15 的动作
+    前缀 ← 重复末步补至 32 步，重新编码并取前 4 个 token
+    根据当前观测和前缀，在后台继续生成 11 − 4 = 7 个 token
+    同时执行当前块索引 8–15 的动作
+切换到下一块：
+    跳过已执行的 8 步，从新块索引 8 开始取动作
+    每次等待所需动作就绪，再返回该步命令
+```
+
+> [!WARNING] 固定重叠步数的可行范围
+> 部署文档列出的 8、16、24 步都是分词器支持的前缀长度。逐步接口还要求 $r\le n\le32-r$，由此得到 $r\le16$。结合每段 8 步的限制，正的固定重叠步数只有 8 和 16；设置 `rtc_steps=24` 时，没有满足条件的 $n$（[nat_vla.mdx#L57](../../../lerobot/docs/source/nat_vla.mdx#L57)，[configuration_nat_vla.py#L68](../../../lerobot/src/lerobot/policies/nat_vla/configuration_nat_vla.py#L68)）。
+
+整块接口按运行时的 `inference_delay` 选择能覆盖延迟的最短前缀。例如，延迟 9 步时，前缀长度向上取整为 16 步。只有旧块剩余至少 16 步，且本次请求向上取整后的长度大于 16 步，策略才采用该前缀；否则直接从新提示生成。返回的动作块包含重建后的前缀，外层调度器负责将其与已经执行的动作对齐。
+
+## 5. 实现细节、局限与实验对照
+
+NAT 论文分别考察跨本体动作分词器的重建能力，以及自回归策略采用这套动作表示后的控制表现。前一项研究以动作重建均方误差联合训练编码器、量化器和解码器。LeRobot 0.7.2 直接加载已训练的分词器，在给定图文条件下优化 token 预测。因此，定位控制误差时可以先测量动作重建误差，再检验策略生成的动作序列。
+
+> [!NOTE] 处理器、分词器与预训练权重的兼容性
+> 修改 `state_bins` 会平移动作词表的起始行，处理器与模型权重须采用一致的编号。新建策略从指定的 VLA 权重初始化时，保留配置选定的动作分词器。更换分词器时，除核对动作块长度和词表形状外，还要核对同一编号所表示的动作；词表大小相同的两个分词器可能将同一编号解码为不同动作。
+
+| 对照项目 | 操作与观察 | 结果解释 |
+|---|---|---|
+| 动作重建 | 将示范动作直接编码再解码，逐步比较夹爪命令与原始轨迹 | 若短促的开合动作已在重建中丢失，先检查动作范围、组内列序和对应时间段的重建误差 |
+| 条件生成 | 对同一条示范，比较模型生成的动作 token 与分词器编码的目标 token | 若重建准确而生成偏离，检查提示中的控制模式、相机顺序及出现预测偏差的量化码 |
+| 闭环时延 | 分别记录首步动作就绪时间与整块生成时间 | 单组任务可利用流式解码提前执行；多组任务应按完整生成长度估算控制周期 |
+
+重叠段经过解码再编码，量化误差可能使重建动作与原动作存在差异，因此还应检查两块衔接处的动作变化。就时延而言，在 $n=16,r=8$ 的例子中，切换后首先请求新块索引 8 的动作。已有 4 个前缀 token，重叠期间只需再生成 3 个并完成解码，即可按时返回该步；若届时第 7 个 token 尚未生成，控制器仍需等待。

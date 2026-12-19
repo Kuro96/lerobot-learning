@@ -1,135 +1,236 @@
-# WALL-OSS 0.5：为什么训练比较动作，推理却积分速度？
+# WALL-OSS 0.5：动作端点损失与图文前缀复用
+
 [[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/vla/index|VLA 卷]] · [[algorithms/vla/groot|下一章：GR00T N1.7]]
 
-在 `WallOSS05Model.forward` 里，动作投影的结果叫 `velocity`，平方误差却拿 `prediction` 与真实动作比较。到了 `generate_flow_action`，同一个投影的输出直接乘时间步长，加回带噪动作。两段代码能配合，是因为训练时多做了一次**从当前位置外推到干净端点**的计算。它还改变了不同噪声强度对梯度的贡献。
+WALL-OSS 0.5 以图像、任务指令和机器人状态为条件，通过流匹配生成连续动作块（见 [Wall-OSS-0.5 技术报告](https://arxiv.org/abs/2605.30877)）。它沿用 [[algorithms/vla/wallx|WALL-X]] 的速度预测方式，训练时根据预测速度外推到干净动作端点，以端点误差监督动作头，推理时沿同一速度场积分，10 步共用图文前缀的 KV 缓存。LeRobot 0.7.2 的策略入口为 `WallOSS05Policy`，支持连续动作训练与采样、按消息配方计算文本交叉熵以及文本生成。
 
-[Wall-OSS-0.5 技术报告](https://arxiv.org/abs/2605.30877)将预训练目标分成三类：离散动作预测把词表监督传回视觉语言主干，多模态预测维持视觉语言能力，连续流匹配提供部署动作。LeRobot 0.7.2 的 `wall_oss_05` 实现连续动作训练与采样、配方驱动的文本交叉熵和文本生成。配置只接受 `action_branch="flow"`；需要 FAST 离散动作接口时，参见另一代模型 [[algorithms/vla/wallx|WALL-X]]。
+| 共同机制 | WALL-X（`wall_x`） | WALL-OSS 0.5（`wall_oss_05`） |
+|---|---|---|
+| 将状态与动作补齐至模型维度 | 默认 20 维，状态与掩码共同投影 | 固定 26 维，状态离散化后写入图文前缀 |
+| 按 token 类型分配专家 | 共享注意力投影，动作块内部双向可见 | 专家各用一组注意力投影，动作块内部也遵循因果顺序 |
+| 动作头预测流速度 | 直接计算速度误差，按全部动作分量取均值 | 计算端点误差，按有效动作分量取均值 |
+| 用 Euler 法生成整段动作 | 每步复用输入嵌入，重新解码完整序列 | 图文前缀只解码一次，每步仅更新动作后缀 |
 
-## 从一个标量推导损失
+## 1. 输入输出与数据契约
 
-设归一化动作是 $A$、高斯噪声是 $\epsilon$。一次采时对整块动作共享。`noisy_training_input` 沿直线取中间点，端点在 $t=1$：
+记批大小为 $B$，动作块长度为 $T$，机器人实际动作维度为 $D$。给定当前帧观测，策略从同一帧开始预测连续 $T$ 步动作。状态和动作的实际维度可以不同，各自最多为 26 维。模型始终在 26 维空间内生成动作，后处理再按机器人的输出特征恢复 $D$ 维控制量（[配置约束](../../../lerobot/src/lerobot/policies/wall_oss_05/configuration_wall_oss_05.py#L120)）。
+
+| 参数 | 默认值 | 含义与约束 |
+|---|---:|---|
+| `n_obs_steps` | 1 | 使用当前观测 |
+| `chunk_size` | 32 | 动作块长度 $T$，监督帧相对当前帧的偏移为 $0,\ldots,T-1$ |
+| `n_action_steps` | 32 | 每次规划后入队的步数，最多为 $T$ |
+| `max_state_dim`、`max_action_dim` | 各 26 | 模型要求的状态与动作维度 |
+| `tokenizer_max_length` | 1000 | 图像和状态占位符展开后，整条序列的 token 数上限 |
+| `action_branch` | `"flow"` | 仅支持连续动作分支 |
+| `num_inference_timesteps` | 10 | 每次规划固定执行 10 步 Euler 积分 |
+
+### 1.1 分位数归一化与状态离散化
+
+状态与示范动作先在各自的实际维度上归一化，再沿特征轴补零。对分位数 `q01`、`q99` 不相等的分量，原值 $x$ 经 $z=2(x-q_{01})/(q_{99}-q_{01})-1$ 映射后截断至 $[-1,1]$。这一顺序使统计量只需覆盖真实关节。以 8 维状态、7 维动作和 32 步动作块为例，各阶段的张量形状如下（[处理器工厂](../../../lerobot/src/lerobot/policies/wall_oss_05/processor_wall_oss_05.py#L592)，参见 [[algorithms/training/normalization|归一化与统计量]]）：
+
+| 字段 | 输入形状 | 处理后形状 | 变换与用途 |
+|---|---|---|---|
+| `observation.state` | `[B,8]` | `[B,26]` | 右侧补 18 个零，再将最新一帧状态离散化（[状态补齐](../../../lerobot/src/lerobot/policies/wall_oss_05/processor_wall_oss_05.py#L403)） |
+| `action` | `[B,32,7]` | `[B,32,26]` | 每步右侧补 19 个零，保留连续浮点表示（[动作补齐](../../../lerobot/src/lerobot/policies/wall_oss_05/processor_wall_oss_05.py#L439)） |
+| `dof_mask` | `[26]` | `[B,32,26]` | 将 `arange(26) < action_dim` 广播到整批动作，本例每步仅前 7 个分量有效 |
+
+状态离散化以 `linspace(-1,1,513)[:-1]` 给出的 512 个值为分箱左边界。截断后的 $z$ 对应编号 $k=\min(511,\lfloor256(z+1)\rfloor)$，因此 −1、0、0.5、1 分别映射到 0、256、384、511。分词器用空格连接 26 个整数，替换提示中的 `<|propri|>`。一个整数可能拆成多个 token，状态占用的序列长度也随之变化（[状态离散化](../../../lerobot/src/lerobot/policies/wall_oss_05/processor_wall_oss_05.py#L317)）。
+
+> [!NOTE] 分位数相等时的正向与逆向变换
+> 默认分位数模式在两个分位数相等时将正向分母替换为 1，反归一化仍使用原来的零跨度。例如，两个分位数均为 0.5 时，原值 0.5 映射为 −1，而该分量的任意有限预测值都会还原为 0.5（[通用公式](../../../lerobot/src/lerobot/processor/normalize_processor.py#L389)，[常量分量的处理](../../../lerobot/src/lerobot/policies/wall_oss_05/processor_wall_oss_05.py#L505)）。
+
+> [!WARNING] 补齐分量与关节顺序
+> 上例中，状态末尾的 18 个零都写成 `256`，与归一化值恰为零的真实关节具有相同的文本表示。动作的自由度掩码则只依据输出特征维度生成，无法表示中间缺少某一关节、后续分量仍然有效的布局。接入控制器时，应先对齐关节顺序，将有效分量连续排列在向量前部。
+
+### 1.2 多相机输入与序列长度
+
+默认相机顺序为 `face_view`、`right_wrist_view`。处理器按样本分组，在每组内依照 `camera_key_mapping` 的键读取图像，并按相应的映射值在提示中写入相机名称。若图像带有时间轴，则取末帧；浮点像素先截断至 `[0,1]`，再乘 255、取整并转为 `uint8`，最后等比缩放至长边为 448 像素（[相机与提示](../../../lerobot/src/lerobot/policies/wall_oss_05/processor_wall_oss_05.py#L109)）。
+
+设图像处理器返回的网格为 `[1,32,32]`，空间合并倍率为 2，则每幅图像占 $1\times32\times32/2^2=256$ 个视觉 token。两幅图像共占 512 个 token，在默认上限 1000 内为动作查询预留 32 个 token 后，最多还剩 456 个 token 容纳角色与消息边界、状态编号、任务指令及其他消息（[图像排列与占位符展开](../../../lerobot/src/lerobot/policies/wall_oss_05/processor_wall_oss_05.py#L266)）。
+
+> [!WARNING] 相机映射与视觉特征数量
+> 配置按模型的相机槽位去重，后指定的相机键会替换同一槽位原有的键。`WallOSS05Config.validate_features` 检查所有映射键、状态输入和动作输出，缺少默认腕部视角时须调整映射。视觉塔输出的特征按 `image_token_id` 写入输入嵌入，特征数与对应 token 数不一致时会报错（[特征数量校验](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L485)）。
+
+### 1.3 子任务与动作的联合监督
+
+内置消息配方将用户消息和可选的 `subtask` 目标都归入 `low_level`。当一帧带有子任务标注时，助手的回答既是文本预测目标，也是后续动作查询可以读取的上下文。以“收拾桌面”为例，同一条训练序列可同时监督“拿起杯子”这段文本及相应的连续动作（[内置配方](../../../lerobot/src/lerobot/policies/wall_oss_05/configuration_wall_oss_05.py#L35)，[提示分支](../../../lerobot/src/lerobot/policies/wall_oss_05/processor_wall_oss_05.py#L161)）：
+
+```text
+系统消息 → 相机图像与任务 → 询问下一子任务 → 助手：拿起杯子，结束标记
+→ 再次给出任务、动作请求与离散状态 → 助手起始标记 → 动作 0 … 动作 31
+```
+
+文本监督区间包括目标助手消息的正文和结束标记。处理器先用临时标记界定区间，待图像和状态占位符展开后再移除标记，计算目标在最终字符串中的字符偏移。分词后，仅将与目标区间相交的有效 token 编号写入 `text_labels`，其余标签置为 `-100`，其中包括动作查询和补齐 token（[标签与类型](../../../lerobot/src/lerobot/policies/wall_oss_05/processor_wall_oss_05.py#L322)）。
+
+| 消息中含 `low_level` | 有文本目标 | 提示与监督 |
+|---|---|---|
+| 是 | 是 | 先给出目标消息，再追加状态与动作查询，联合计算文本和动作损失 |
+| 是 | 否 | 使用原生动作提示，仅计算动作损失 |
+| 否 | 是 | 保留文本目标，不追加动作查询 |
+
+## 2. 模型结构与信息流
+
+### 2.1 两类专家的联合注意力
+
+解码器按 `moe_token_types = input_ids == action_token_id` 选择专家。图像、文本和写入提示的状态编号属于类型 0，连续动作查询属于类型 1。公开的 4B 模型包含 36 层解码器，每层为两类 token 分别设置 RMSNorm、查询与键值投影、输出投影和 SwiGLU 前馈层（[解码层](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L225)，[分专家前馈层](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L115)）。
+
+| 专家处理的内容 | 有效隐藏维度 | 前馈中间维度 | 查询、键、值的投影维度之和 |
+|---|---:|---:|---:|
+| 图文与状态编号 | 2048 | 11008 | 2560 |
+| 连续动作 | 1024 | 2048 | 2560 |
+
+记流时间为 $t$，该时刻的带噪动作块为 $X_t$。每个控制步的 26 维动作与 26 维自由度掩码拼接成 52 维向量 `[X_t;dof_mask]`，先投影至 1024 维，再与同维度的正弦时间嵌入拼接。经过两层线性投影及其间的 SiLU 激活后，动作嵌入恢复为 1024 维，末尾补零至 2048 维，以便与图文嵌入存放在同一张量中（[动作嵌入](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L334)）。
+
+两类专家各自将输入投影为 16 个查询头、2 个键头和 2 个值头。每头维度为 $2048/16=128$，投影维度之和为 $(16+2+2)\times128=2560$。查询和键施加 RoPE 后，每组键值供 8 个查询头共享。由于各头的维度相同，动作查询可以直接与图像的键做内积。联合注意力的结果再由各自的输出投影映回相应的隐藏维度，动作前馈层只处理前 1024 维（[联合注意力](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L139)）。
+
+### 2.2 因果掩码与动作块的并行计算
+
+记左补齐后的序列长度为 $L$。处理器采用左补齐，使不同长度的动作请求都以 $T$ 个连续动作查询结尾。多模态位置张量的形状为 `[3,B,L]`，仅对有效 token 编号：文本的三组坐标同步递增，图像的三组坐标分别表示时间、高度和宽度。这样，样本左侧的补齐长度不会改变有效 token 的 RoPE 编号（[多模态位置](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L432)）。
+
+WALL-X 允许同一动作块内的查询双向交互，WALL-OSS 0.5 将文本的因果顺序延伸到整个动作块。设 $\mathbf P$ 为 token 有效性矩阵，$P_{bi}$ 表示第 $b$ 条样本的第 $i$ 个 token 是否有效，则查询 $i$ 读取键 $j$ 的条件为（[显式因果掩码](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L427)）：
+
+$$
+M_{bij}=\mathbf1[j\le i]\land P_{bi}\land P_{bj},
+$$
+
+因此，动作 1 可以读取动作 0，动作 0 无法读取动作 1，补齐 token 在查询端和键端均被屏蔽。每次求取速度场时，整块带噪动作已经给定，所有动作查询仍可在一次前向中并行计算。因果掩码限制的是每个查询可利用的信息，生成整块动作所需的前向次数由积分步数决定。
+
+> [!NOTE] 显式掩码与 `is_causal`
+> 底层注意力调用设置了 `is_causal=False`，因果约束由传入的 `attn_mask` 完整指定。该掩码同时包含下三角关系和两端的有效性条件。使用前缀 KV 缓存时，解码器只取对应动作查询的行，键仍覆盖图文前缀和整段动作。
+
+## 3. 训练目标与损失细节
+
+### 3.1 从预测速度到动作端点
+
+记归一化的示范动作块为 $A$，与其同形的标准高斯噪声为 $\epsilon$。每条样本独立抽取一个流时间 $t$，块内所有控制步共享该值。加噪过程 `noisy_training_input` 在噪声与动作之间做线性插值，干净动作位于 $t=1$。带噪动作 $X_t$ 对 $t$ 的导数即为这条路径上的真实速度 $v^*$（[训练加噪](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L363)）：
 
 $$
 X_t=(1-t)\epsilon+tA,\qquad v^*=A-\epsilon.
 $$
 
-如果知道该样本的真实速度，从 $X_t$ 再走 $1-t$ 就能到达 $A$。动作头输出估计速度 $v_\theta$，训练用同一个关系构造干净动作估计：
+从 $X_t$ 到干净端点还剩 $1-t$ 的流时间。沿真实速度前进这段时间，恰好可以恢复 $A$。训练时，动作头根据观测、$X_t$ 和 $t$ 估计速度 $v_\theta$，再以该速度外推到同一端点。将预测端点 $\widehat A$ 与真实动作相减，可得端点误差与速度误差的关系（[端点重建与损失](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L701)）：
 
 $$
 \widehat A=X_t+(1-t)v_\theta,\qquad
 \widehat A-A=(1-t)(v_\theta-v^*).
 $$
 
-于是每个有效标量的损失和对网络输出的导数分别是
+对给定的速度误差，外推时间越长，预测端点偏离目标越远。将上式两边逐元素平方可知，以干净动作为监督目标，相当于按剩余流时间的平方加权速度误差。对每个有效动作分量，平方损失 $\ell$ 及其对预测速度的导数分别为：
 
 $$
 \ell=(1-t)^2(v_\theta-v^*)^2,\qquad
 \frac{\partial\ell}{\partial v_\theta}=2(1-t)^2(v_\theta-v^*).
 $$
 
-这就是检查点配置里的 `use_x_pred=false`、`use_x_loss=true` 可以同时成立的原因。模型输出速度，训练在动作空间度量误差。本地执行路径直接写出了这个公式，见[加噪](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L363)与[端点重建和损失](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L701)。
+**数值示例**：取 $A=0.6,\epsilon=-0.4$，则真实速度为 1。若网络在两个时刻都预测 0.8，速度平方误差均为 0.04。在 $t=0.2$ 处，外推时间是 $t=0.8$ 处的 4 倍，因而端点平方误差及其对预测速度的梯度绝对值都是后者的 16 倍。
 
-取 $A=0.6,\epsilon=-0.4$，真实速度为 1。假设网络在两个时刻都预测 0.8：
-
-| $t$ | $X_t$ | $\widehat A$ | 速度平方误差 | 本地端点平方误差 |
-|---|---|---|---|---|
+| $t$ | $X_t$ | $\widehat A$ | 速度平方误差 | 端点平方误差 |
+|---|---:|---:|---:|---:|
 | 0.2 | −0.2 | 0.44 | 0.04 | 0.0256 |
 | 0.8 | 0.4 | 0.56 | 0.04 | 0.0016 |
 
-同样的速度误差，在较早时刻的损失大 16 倍。采时还会进一步改变训练分布：令 $u\sim\mathrm{Beta}(\alpha,\beta)$，$r=1-u$，时间变换为
+> [!NOTE] 检查点中的预测量与损失空间
+> 检查点的 `use_x_pred=false` 描述动作头的输出，`use_x_loss=true` 描述计算误差的空间。在 `WallOSS05Model.forward` 中，动作投影输出的 `velocity` 对应 $v_\theta$，外推得到的 `prediction` 对应 $\widehat A$，后者与示范动作逐元素比较。
+
+### 3.2 流时间分布
+
+不同噪声水平对训练的贡献还取决于相应流时间的采样频率。设 $u\sim\mathrm{Beta}(\alpha,\beta)$，令 $r=1-u$，以 $s$ 表示时间尺度，$\lambda$ 表示 `time_shift`。训练时，采样函数从 `noise_scheduler` 读取这些参数，再将 $r$ 映射到流时间（[`_sample_time`](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L850)）：
 
 $$
 f(r)=s\frac{\lambda r}{1+(\lambda-1)r},\qquad t=f(r).
 $$
 
-[`_sample_time`](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L850) 从 `noise_scheduler` 读取参数。[LeRobot 基础权重配置](https://huggingface.co/lerobot/wall-oss-0.5/blob/03ab102b8c258a5333a8313f38b17c52e49eb467/config.json)给出 $\alpha=1.5,\beta=1,s=0.999$，未设 `time_shift` 时 $\lambda=1$。此时采样本身偏向小 $t$，端点损失又强调这一区间。若比较不同策略的训练曲线，应同时核对采样分布、损失空间和下面的归约分母。更多例子见 [[algorithms/foundations/objectives|学习目标]]。
+公开基础权重采用 $\alpha=1.5,\beta=1,s=0.999$，未设置 `time_shift` 时取 $\lambda=1$（[LeRobot 基础权重配置](https://huggingface.co/lerobot/wall-oss-0.5/blob/03ab102b8c258a5333a8313f38b17c52e49eb467/config.json)）。此时 $u$ 偏向较大的值，因而较小的 $t$ 更常出现。在这一高噪声区间，端点损失又赋予相同的速度误差更大权重。比较不同策略的训练曲线时，需同时考虑采样分布、损失空间和归约分母（参见 [[algorithms/foundations/objectives|学习目标]]）。
 
-## 8 维观测、7 维动作，模型为什么读到 26 个整数
+### 3.3 混合批次的掩码与损失归约
 
-模型要求状态和动作的**内部宽度**都为 26。配置允许真实特征分别取不超过 26 的宽度，二者可以不同。`WallOSS05Config.validate_features` 还会检查映射的相机键、状态和动作特征；输入缺少默认的腕部视角时，需要明确调整 `camera_key_mapping`。[配置约束](../../../lerobot/src/lerobot/policies/wall_oss_05/configuration_wall_oss_05.py#L120) · [[algorithms/training/normalization|归一化与统计量]]
+动作监督先按样本筛选，再按时间步和自由度确定有效分量。模型只为实际含动作查询的样本计算端点误差，并检查每条此类样本的查询数是否恰好等于补齐后的动作长度 $T$。一个时间步参与训练须同时满足三个条件（[模型按行筛选](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L666)，[策略层时间掩码](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L883)）：
 
-沿[处理器工厂](../../../lerobot/src/lerobot/policies/wall_oss_05/processor_wall_oss_05.py#L592)追踪一批状态 `[B,8]`、动作 `[B,32,7]` 的样本：
+| 条件 | 判定依据 |
+|---|---|
+| 该步有有效动作分量 | `dof_mask` 在该步至少有一项为真 |
+| 该样本要求预测动作 | `wall_oss_05.predict_actions` 为真 |
+| 该步属于真实轨迹 | 若提供 `pad.time.action`，对应项须为假 |
 
-1. 在原宽度上用各自的 `q01` 和 `q99` 归一化，截到 $[-1,1]$。对非常量维度，$z=2(x-q_{01})/(q_{99}-q_{01})-1$。默认分位数模式下，若两个分位数相等，正向分母换成 1，逆向保留零跨度。例如两分位数都为 0.5，原值 0.5 映射到 −1，逆向任意有限预测都恢复成 0.5。[通用公式](../../../lerobot/src/lerobot/processor/normalize_processor.py#L389) · [专用常量处理](../../../lerobot/src/lerobot/policies/wall_oss_05/processor_wall_oss_05.py#L505)
-2. 状态右侧补 18 个零，动作右侧补 19 个零。得到 `[B,26]` 和 `[B,32,26]`。补齐在归一化之后发生，真实通道的统计量无需为虚拟关节扩展。[状态补齐](../../../lerobot/src/lerobot/policies/wall_oss_05/processor_wall_oss_05.py#L403) · [动作补齐](../../../lerobot/src/lerobot/policies/wall_oss_05/processor_wall_oss_05.py#L439)
-3. 分词器取最新状态，用 `linspace(-1,1,513)[:-1]` 的 512 个左边界分箱。对已截断的 $z$，可写作 $k=\min(511,\lfloor256(z+1)\rfloor)$。因此 −1、0、0.5、1 对应 0、256、384、511。它把 26 个编号用空格连接，替换提示里的 `<|propri|>`。18 个补零位置都写成 `256`，真实零和补齐零在文字中相同。一个整数还可能被拆成多个词元。[状态离散化](../../../lerobot/src/lerobot/policies/wall_oss_05/processor_wall_oss_05.py#L317)
-4. 动作仍是连续浮点数。`dof_mask` 由 `arange(26) < action_dim` 生成，广播成 `[B,32,26]`。本例每步只开启前 7 项。它依据输出特征宽度生成，无法表达中间缺一关节、尾部又有有效值的布局；先把控制器坐标顺序对齐，再使用前缀补齐。
-
-预测接口返回原生 `[B,32,26]`，后处理先裁到 7 维再按 7 维统计量反归一化。若另设 `postprocess_action_dim=6`，会在恢复物理量后再切到 6 维。换成 10 也无法把已经裁过的 7 维扩展为 10 维。恢复旧检查点时，[`reconcile_wall_oss_05_processors`](../../../lerobot/src/lerobot/policies/wall_oss_05/processor_wall_oss_05.py#L517) 会重新插入补齐和裁切步骤，并同步当前动作宽度及相机映射。
-
-## 把视觉、子任务和未来动作排进同一行
-
-默认相机顺序是 `face_view`、`right_wrist_view`。映射按模型槽位去重，后提供的相机键可替换同一槽位。图像有时间轴时取末帧，浮点输入截断到 `[0,1]` 再转 `uint8`，长边缩放至 448。实际图像按样本、映射键顺序收集；提示按相同的映射值生成相机名。若图像处理器给出网格 `[1,32,32]`、空间合并倍率 2，则每幅展开为 256 个图像位置。两幅图已占 512 个位置，默认总上限 1000，再扣除 32 个动作查询，最多剩 456 个位置给标记、数字状态、指令和消息。[相机与提示](../../../lerobot/src/lerobot/policies/wall_oss_05/processor_wall_oss_05.py#L109) · [图像排列和占位扩展](../../../lerobot/src/lerobot/policies/wall_oss_05/processor_wall_oss_05.py#L266)
-
-视觉塔生成的特征按 `image_token_id` 写回词嵌入，数量不符立即报错。位置张量 `[3,B,L]` 只给有效位置分配连续的文字坐标或图像的时间、高度、宽度坐标。处理器采用左补齐，使不同长度的动作请求都能把最后 32 个位置留给动作。[多模态位置](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L432) · [特征数量校验](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L485)
-
-启用[内置配方](../../../lerobot/src/lerobot/policies/wall_oss_05/configuration_wall_oss_05.py#L35)后，用户轮次和可选的 `subtask` 目标都标为 `low_level`。因此同一行可同时包含文本答案和连续动作。用“收拾桌面”为例，序列的逻辑顺序是：
-
-```text
-系统、相机与任务 → 询问下一子任务 → 助手：拿起杯子，结束标记
-→ 再次给出任务、动作请求与离散状态 → 助手起始标记 → 动作0 … 动作31
-```
-
-目标区间由临时边界标记包住，在图像和状态占位展开后才移除并计算字符偏移。分词后仅把与目标相交的有效 token 写进 `text_labels`，其他位置为 `-100`。目标助手文本和结束标记可监督下一词；后续动作通过因果注意力能读到训练样本里的真实子任务。缺少目标但有 `low_level` 时直接使用原生动作提示；只有文本目标且无低层流时，该行没有动作查询。[提示分支](../../../lerobot/src/lerobot/policies/wall_oss_05/processor_wall_oss_05.py#L161) · [标签和类型](../../../lerobot/src/lerobot/policies/wall_oss_05/processor_wall_oss_05.py#L322)
-
-这会带来一个部署选择。训练时模型可以利用真实子任务；普通动作请求只提供当前传入的任务。若希望复现分步决策，需要在运行时先生成或提供子任务，再把它送入下一次动作请求。共用渲染器中 `vqa` 保留原问题，`next_subtask` 使用配方里目标之前的消息，见 [[architecture/language|语言请求与训练标注]]。
-
-## 1024 维动作专家如何读取 2048 维视觉语言特征
-
-`moe_token_types` 由 `input_ids == action_token_id` 生成。类型 0 处理文字、图像以及写进文字的状态编号，类型 1 处理连续动作。以公开 4B 配置为例，36 层解码器中两种类型在各层分别使用自己的 RMSNorm、QKV 投影、输出投影和 SwiGLU 前馈层。[解码层](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L225)和[分专家前馈层](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L115)保留各自宽度。
-
-| 位置 | 有效隐藏宽度 | 前馈中间宽度 | 送入联合注意力前的 QKV 宽度 |
-|---|---:|---:|---:|
-| 图文与状态编号 | 2048 | 11008 | 2560 |
-| 连续动作 | 1024 | 2048 | 2560 |
-
-动作输入先把 `[X_t;dof_mask]` 的 52 个分量投影为 1024 维，与同宽的正弦时间嵌入拼接，经两层投影和 SiLU 后补零到 2048，便于同图文位置共用一个张量。[动作嵌入](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L334)
-
-两种专家都将自己的有效宽度映射为 16 个查询头、2 个键头、2 个值头；每头 $2048/16=128$ 维，故拼接宽度为 $(16+2+2)\times128=2560$。Q、K 施加旋转位置编码后，键值头各供 8 个查询头使用。所有位置在同一次注意力中交换信息，再由各自的输出投影返回有效宽度。这样动作查询可以和图像键直接做内积，动作前馈层仍只处理前 1024 维。[联合注意力](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L139)
-
-和旧 `wall_x` 最关键的差异在可见关系。0.5 的[显式掩码](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L427)为
-
-$$
-M_{bij}=\mathbf1[j\le i]\land P_{bi}\land P_{bj},
-$$
-
-其中 $P$ 是有效 token 标记。补齐位置既不能读也不能被读。动作 0 看不到动作 1，动作 1 能看到动作 0。底层调用虽然写着 `is_causal=False`，完整下三角规则已经放在 `attn_mask` 中。一次前向可并行计算整块带噪查询，因果关系限制的是信息可见性。
-
-## 混合批次怎样计算总损失
-
-`WallOSS05Policy.forward` 先要求三维的 `[B,H,26]` 动作张量，即使一批配方最后只留下文本监督，也会访问 `batch[action]`。$H$ 比 `chunk_size` 短时补零并关闭多余时间行，比它长则报错。策略把每步是否有有效通道、`wall_oss_05.predict_actions` 和 `pad.time.action` 合并成时间掩码。模型再依据实际动作 token 选行，并检查每个动作行的查询数恰好等于补齐后的动作长度。[外层时间掩码](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L883) · [模型按行收集](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L666)
-
-将时间掩码和自由度掩码相乘记为 $W$。文本损失将标签左移一位，仅对有效监督位置的隐藏向量计算词表 logits。默认总损失为
+将时间掩码沿动作维度广播，与自由度掩码逐元素相乘，记结果为 $W$。流损失按全批有效动作标量数归约。文本分支将标签左移一位，仅对下一 token 标签不为 `-100` 的隐藏向量计算词表 logits，再取平均交叉熵。两项监督都存在时，默认总损失为（[文本交叉熵](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L636)，[策略层加权](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L919)）：
 
 $$
 \mathcal L_{\rm flow}=\frac{\sum W(\widehat A-A)^2}{\max(1,\sum W)},\qquad
 \mathcal L=\mathcal L_{\rm flow}+0.1\mathcal L_{\rm text}.
 $$
 
-例如一行只回答问题，另一行同时回答子任务并预测 7 维动作，32 步中末 2 步是补齐帧。流分母为 $30\times7=210$。若全部有效标量误差都是 0.2，则流损失为 0.04。若两行全部有效文本 token 的平均交叉熵为 1.5，最终损失为 0.19。模型对象还返回未加权的分项和，实际交给训练器的是策略层按 `flow_loss_weight`、`text_loss_weight` 重新组合的值。两项均缺失会报错；有动作查询但有效掩码全零时，分母下限使流项为零。[文本计算](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L636) · [策略加权](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L919)
+**数值示例**：设第一条样本只回答问题，第二条样本既回答子任务又预测 7 维动作，32 步中末 2 步为补齐帧。流损失的分母为 $30\times7=210$。若每个有效分量的端点误差均为 0.2，则流损失为 0.04。若两条样本中全部有效文本 token 的平均交叉熵为 1.5，则总损失为 $0.04+0.1\times1.5=0.19$。
 
-## 十次积分只编码一次观测
+> [!WARNING] 纯文本监督与全零动作掩码
+> 即使配方只保留文本监督，`WallOSS05Policy.forward` 仍会读取 `batch[action]`，要求其形状为 `[B,H,26]`。这里 $H$ 是传入的动作步数。若 $H<T$，策略在时间轴上补零并关闭新增步的掩码；若 $H>T$，则直接报错。
+>
+> 有动作查询但 $W$ 全为零时，分母下限使流损失为零。若动作与文本两项损失都缺失，策略会报错。底层模型返回可用分项的未加权和，训练器实际使用策略层按 `flow_loss_weight` 和 `text_loss_weight` 重新组合的结果，两项权重默认为 1.0 和 0.1。
 
-从 $X_0\sim\mathcal N(0,I)$ 开始，令 $t_i=f(i/10)$，使用前面的同一时间变换。默认 $t_0=0,t_{10}=0.999$，每步增量为 0.0999。采样直接使用速度：
+## 4. 推理与闭环执行
+
+### 4.1 速度场的 Euler 积分
+
+推理从 $X_0\sim\mathcal N(0,I)$ 出发，将均匀网格代入训练时的时间变换，令 $t_i=f(i/10)$。默认 $t_0=0,t_{10}=0.999$，每步增量为 0.0999。记 $X_i$ 为第 $i$ 次更新前在 $t_i$ 处的动作块，则 `generate_flow_action` 按下式执行 10 步显式 Euler 积分（[时间网格](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L348)，[采样实现](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L719)）：
 
 $$
 X_{i+1}=X_i+(t_{i+1}-t_i)v_\theta(X_i,t_i).
 $$
 
-若把训练中的 $\widehat A$ 代入更新式，就重复计入了 $X_i$。例如 $X_i=0.4,v_\theta=0.8$ 时，默认一步应得到 $0.47992$。[时间网格](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L348)与[采样实现](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L719)共同决定步长；本地配置强制 10 步。
+训练时的外推与推理时的一步更新都从当前动作出发，区别在于所跨越的流时间。训练时用剩余时间 $1-t$ 估计端点，推理时只前进一个网格间隔，再重新估计速度。例如，$X_i=0.4,v_\theta=0.8$ 时，默认步长下的动作增量为 $0.0999\times0.8=0.07992$，更新后得到 $0.47992$。若用端点估计 $\widehat A$ 代替速度，更新式就会重复计入 $X_i$。
 
-为什么前缀可以缓存？令整行长度为 $L$，动作长度为 $T$，前缀长为 $P=L-T$。每层前缀的查询只读取前缀，替换动作不会改变前缀的隐藏状态。代码先要求前缀至少有一个位置且不含动作，最后 $T$ 个位置全部是动作；然后按下面的顺序计算：
+### 4.2 图文前缀的 KV 缓存
 
-1. 编码视觉和文字，计算整行多模态位置、旋转嵌入与因果掩码。只把前 $P$ 项送入解码器，逐层保存键和值，各为 `[B,2,P,128]`。
-2. 每轮根据当前 $X_i$ 重建 $T$ 个动作嵌入。每层把新动作键值接到原前缀之后，传入 `[B,T,P+T]` 的掩码切片。旧一轮动作键值随该轮结束丢弃。
-3. 从动作位置的前 1024 维投回 26 维速度，更新整块。下一次新观测会重新建立前缀缓存。`select_action` 在队列为空时取前 `n_action_steps` 步，默认 32；`reset` 清空队列。
+令 $P=L-T$，序列的前 $P$ 个 token 构成包含图像、指令和离散状态的前缀。前缀可复用的条件是各层的前缀查询只能读取前缀，与动作块内部是否双向可见无关。两版模型都满足这一条件，因此流时间和带噪动作的变化不会改变前缀的隐藏状态。WALL-OSS 0.5 在同一动作块的 10 次速度场求值中复用各层的前缀键和值，每轮只需重建动作嵌入及其键值（[缓存拼接](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L199)）。
 
-假设 $P=640,T=32$，十次全序列解码需处理 $10\times672=6720$ 个查询位置，复用前缀后为 $640+10\times32=960$。这项计数只描述解码器的查询位置；每个动作查询仍要读取前缀键值。仓库已有[整序列参考计算与缓存对照](../../../lerobot/tests/policies/wall_oss_05/test_wall_oss_05.py#L825)，可跟踪相同噪声、不同左补齐长度及换图后的结果。另见[缓存拼接](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L199)与[队列](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L983)。
+```text
+generate_flow_action(图像, 提示, 自由度掩码):
+    检查 P ≥ 1，前 P 个 token 中没有动作，末尾 T 个 token 全为动作
+    编码图像与文本，计算整条序列的多模态位置、RoPE 与因果掩码
+    仅解码前 P 个 token，逐层保存前缀的键和值，各为 [B,2,P,128]
+    X ← 标准高斯噪声 [B,T,26]
+    for i = 0, ..., 9:
+        用 X、t_i 和自由度掩码构造 T 个动作嵌入
+        每层将本轮动作键值接在前缀键值之后，用 [B,T,P+T] 的掩码切片计算注意力
+        v ← 将各动作查询的前 1024 维隐藏向量投影为 26 维速度
+        X ← X + (t_{i+1} - t_i) × v
+        丢弃本轮动作键值，保留原前缀 KV 缓存
+    return X
+```
 
-文本生成走独立循环。所有位置的专家类型置 0，词表头和输入嵌入共享权重。默认贪心续写，正温度可配合 `top_p`，公共接口最多生成 100 个新 token 并返回一条字符串。该循环复用图像嵌入，逐词扩展后重新解码完整序列；动作采样的前缀缓存仅在 `generate_flow_action` 中构造。[词表权重共享](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L415) · [文本循环](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L598)
+以 $P=640,T=32$ 为例，10 次完整解码共处理 $10\times672=6720$ 个查询，复用前缀后降至 $640+10\times32=960$ 个。每个动作查询仍需读取前缀键值，因此查询数的降幅不能直接换算为推理加速比。可在固定初始噪声下对比两种计算的输出，并分别改变左补齐长度和输入图像，验证缓存的适用范围（[整序列参考计算与缓存对照](../../../lerobot/tests/policies/wall_oss_05/test_wall_oss_05.py#L825)）。
 
-## 选择权重与训练配置
+### 4.3 动作队列与输出维度
 
-`wall_oss_05` 的[额外依赖](../../../lerobot/pyproject.toml#L276)引入 Transformers。策略用 `vlm_config` 创建模型，标准持久化路径加载权重；`pretrained_name_or_path` 和 `tokenizer_revision` 指向处理器资源。只指定类型而没有检查点提供的 `vlm_config` 会在[构建主干](../../../lerobot/src/lerobot/policies/wall_oss_05/configuration_wall_oss_05.py#L154)时失败。默认 BF16 初始化后，[动作处理器及解码器 RMSNorm](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L813)转为 FP32。微调预设 AdamW 学习率 $5\times10^{-5}$、梯度裁剪 1.0，预热 1000 步。[优化参数](../../../lerobot/src/lerobot/policies/wall_oss_05/configuration_wall_oss_05.py#L111)
+整块接口 `predict_action_chunk` 每次根据当前观测重新建立前缀 KV 缓存，默认返回 `[B,32,26]`。单步接口 `select_action` 仅在队列为空时规划，将前 `n_action_steps` 步入队，每次调用弹出一步。默认执行 32 步后才使用新观测重规划。缩短入队长度可以提前修正轨迹，每次规划仍需 10 步积分。切换回合时调用 `reset()` 清空队列（[动作队列](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L983)）。
 
-若目标是联合微调，先核对实际加载的 `use_language_recipe`。本地数据类默认 `true`，上述公开基础权重的 `config.json` 中保存的是 `false`。重建管线时需要存在配方，且该开关开启或显式提供 `recipe_path`，训练消息才会渲染。[训练脚本](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L642)在新微调且存在配方时按当前配置和训练统计重建处理器，恢复训练时沿用检查点管线。若日志里一直只有流损失，应依次查看实际开关、该帧是否匹配子任务、目标区间是否在截断后仍有有效标签。若任务只需连续控制，优先核对 26 维前缀里的坐标含义、相机映射与分位数统计，再决定是否引入语言监督。
+> [!NOTE] 反归一化前后的两次裁切
+> 对第 1 节的 7 维动作，后处理先截取前 7 维，再按这 7 维的统计量恢复物理量。若另设 `postprocess_action_dim=6`，恢复物理量后会再截取前 6 维；设为 10 仍只得到 7 维。恢复旧检查点时，处理器会重新插入补齐和裁切步骤，并同步当前动作维度及相机映射（[`reconcile_wall_oss_05_processors`](../../../lerobot/src/lerobot/policies/wall_oss_05/processor_wall_oss_05.py#L517)）。
+
+### 4.4 文本生成与分步决策
+
+文本生成时，所有 token 均使用类型 0 的专家，词表输出头与输入嵌入共享权重。生成循环复用图像嵌入，每追加一个 token 就重新解码完整序列。动作采样的前缀 KV 缓存只在 `generate_flow_action` 内构造。公共接口 `generate_text` 默认贪心续写，温度为正时可配合 `top_p` 采样，最多生成 100 个新 token，返回一条字符串（[词表权重共享](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L415)，[文本生成循环](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L598)）。
+
+联合训练时，动作查询可以读取示范中的真实子任务，普通动作请求则只包含当前传入的任务。若部署时也要按子任务分步决策，需先生成或提供子任务，再将其传入下一次动作请求。公共消息渲染器对 `vqa` 保留原问题，对 `next_subtask` 则使用配方中目标消息之前的上下文（参见 [[architecture/language|语言请求与训练标注]]）。
+
+## 5. 实现细节与微调配置
+
+### 5.1 预训练目标与检查点加载
+
+技术报告区分三类预训练目标：离散动作预测通过词表监督向视觉语言主干传递梯度，多模态预测维持视觉语言能力，连续流匹配提供部署时的动作。LeRobot 0.7.2 的 `wall_oss_05` 配置只接受 `action_branch="flow"`。若任务需要 FAST 离散动作接口，应选择提供该分支的 WALL-X 及相应权重。
+
+策略的 `wall_oss_05` 额外依赖包含 Transformers。模型结构由检查点中的 `vlm_config` 确定，权重通过标准策略加载流程恢复。`pretrained_name_or_path` 与 `tokenizer_revision` 指定处理器资源及其版本。只指定策略类型而缺少 `vlm_config` 时，视觉语言主干会在构建阶段报错（[额外依赖](../../../lerobot/pyproject.toml#L276)，[主干配置](../../../lerobot/src/lerobot/policies/wall_oss_05/configuration_wall_oss_05.py#L154)）。
+
+| 微调项目 | 默认设置 |
+|---|---|
+| 参数精度 | 以 BF16 初始化，再将动作处理器与解码器的 RMSNorm 转为 FP32（[精度设置](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L813)） |
+| 优化器与学习率 | AdamW，学习率 $5\times10^{-5}$（[优化参数](../../../lerobot/src/lerobot/policies/wall_oss_05/configuration_wall_oss_05.py#L111)） |
+| 梯度范数裁剪阈值 | 1.0 |
+| 学习率预热 | 1000 步 |
+
+### 5.2 语言配方与训练管线
+
+> [!WARNING] 配置类与公开基础权重的默认值不同
+> `use_language_recipe` 在本地配置类中默认为 `true`，第 3 节所列公开基础权重的 `config.json` 中保存的值为 `false`。重建处理器时，只有配方存在，且该开关已开启或显式指定了 `recipe_path`，处理器才会渲染训练消息。
+
+新一轮微调若配置了配方，训练脚本会依据当前配置和训练集统计量重建处理器；恢复训练时则沿用检查点保存的管线。若联合微调的日志持续只有流损失，可依次检查实际加载的配方开关、当前帧是否匹配子任务、截断后的目标区间是否仍有有效标签。若任务只需连续控制，应先核对 26 维向量中各有效分量的坐标含义、相机映射及分位数统计，再决定是否引入语言监督（[训练脚本](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L642)）。

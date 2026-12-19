@@ -1,13 +1,51 @@
-# π0-FAST：把高频动作压成可逐词预测的序列
+# π0-FAST：动作块的频域压缩与自回归生成
+
 [[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/vla/index|VLA 卷]] · [[algorithms/vla/nat|下一章：NAT-VLA]]
 
-录一秒 50 Hz、7 维的机械臂动作，可以得到 350 个标量。逐维分箱再按时间串起来，模型常能靠重复前一帧猜中大部分标签，却可能错过夹爪闭合的瞬间。[FAST 论文](https://arxiv.org/abs/2501.09747)把压缩放在预测之前：先找出整段动作的主要变化，再让语言模型预测这些变化的离散编码。
+π0-FAST 采用 [FAST](https://arxiv.org/abs/2501.09747) 的离散余弦变换（DCT）、量化与字节对编码（BPE），将高频采样的连续动作块压缩为变长 token 序列。[[algorithms/vla/pi0|π0]] 由动作专家沿速度场积分生成轨迹，π0-FAST 则由 PaliGemma 自回归生成动作 token。LeRobot 0.7.2 通过 `lerobot_train_tokenizer.py` 拟合动作分词器，策略训练与推理的入口为 `PI0FastPolicy`。
 
-这里有两次学习。**训练动作 tokenizer** 时，从示范中学哪些量化系数组合适合合并。**训练 π0-FAST** 时，固定这套字典，让 PaliGemma 根据图像、指令、状态和已知动作 token 预测下一个 token。前者决定什么细节还能恢复，后者决定在当前场景生成哪条序列。要定位一次错误抓取，可以先把真实示范直接做编解码，再检查策略生成的序列。
+## 1. 输入输出与数据契约
 
-## 从时间轴到频率轴
+以 50 Hz 采样的 7 维机械臂动作为例，一秒内共有 350 个标量。若逐维分箱并按时间排列，平滑运动中相邻帧的标签往往相同，模型仅靠重复上一帧就能预测大部分标签，却可能错过夹爪闭合的时刻。FAST 利用整段轨迹的时间相关性，将多个控制周期内的变化共同编码为一组频率系数。
 
-令归一化动作块 $A\in\mathbb R^{H\times D}$，$H$ 是控制步数，$D$ 是动作维度。对每个维度 $d$ 单独沿时间轴做正交归一化的离散余弦变换（DCT）：
+记批大小为 $B$，每个动作块含 $H$ 个控制步，动作维度为 $D$。拟合分词器时，BPE 从示范动作块中学习频繁出现的相邻量化系数组合。训练策略时，动作词表固定，模型根据图像、任务指令、机器人状态及先前的动作 token 预测下一个 token。推理时再将生成的序列还原为连续控制量。
+
+### 1.1 动作窗口与归一化约定
+
+FAST 论文的实验按一秒划分动作块，LeRobot 的窗口长度以帧为单位。以拟合脚本默认的 10 步为例，在 10 Hz 下可覆盖约一秒的控制指令，在 50 Hz 下只覆盖 0.2 秒。即使机器人执行相同的运动，窗口覆盖的时间不同，所得频谱和符号组合的出现频率也会随之改变（[lerobot_train_tokenizer.py#L73](../../../lerobot/src/lerobot/scripts/lerobot_train_tokenizer.py#L73)，[configuration_pi0_fast.py#L37](../../../lerobot/src/lerobot/policies/pi0_fast/configuration_pi0_fast.py#L37)）。
+
+| 数据约定 | 分词器拟合（`TokenizerTrainingConfig`） | 策略训练与推理（`PI0FastConfig`） |
+|---|---|---|
+| 时间窗口 | `action_horizon=10` | 训练取 `chunk_size=50` 步，推理按 `n_action_steps=50` 步解码 |
+| 维度与顺序 | `encoded_dims="0:6,7:23"`，按所列区间顺序拼接 | 编码传入的整个动作块，解码按 `output_features[ACTION]` 的实际动作维度重排 |
+| 相对动作 | `use_relative_transform=False`，启用时由 `relative_dims` 指定原始维度 | `use_relative_actions=False`，启用时默认保留夹爪的绝对指令 |
+| 归一化 | `normalization_mode="QUANTILES"`，先裁剪再线性映射 | 状态与动作均默认采用 `MEAN_STD`（[configuration_pi0_fast.py#L76](../../../lerobot/src/lerobot/policies/pi0_fast/configuration_pi0_fast.py#L76)） |
+
+> [!WARNING] 分位数归一化的裁剪差异
+> 拟合脚本先将动作裁剪至 $[q_{01},q_{99}]$，再映射到 $[-1,1]$。策略处理器依据自身配置和统计量执行归一化，即使也选用 `QUANTILES`，共用归一化器仍只做线性映射。超出分位区间的关节值因而可能在两端产生不同的系数（[lerobot_train_tokenizer.py#L168](../../../lerobot/src/lerobot/scripts/lerobot_train_tokenizer.py#L168)，[processor_pi0_fast.py#L138](../../../lerobot/src/lerobot/policies/pi0_fast/processor_pi0_fast.py#L138)，[normalize_processor.py#L389](../../../lerobot/src/lerobot/processor/normalize_processor.py#L389)）。
+
+### 1.2 分词器拟合样本的构造
+
+每个回合独立划分滑动窗口，窗口起点同时决定第一条目标命令和相对动作的参照状态。设回合长度为 $L_{\rm ep}$ 帧，抽样后共收集 $N$ 个动作块。为使动作坐标与统计量逐维对应，脚本先在原始坐标中完成相对变换，再依次选择维度、归一化并拟合词表。
+
+| 步骤 | 处理规则与计算示例 |
+|---|---|
+| 逐回合取窗 | `process_episode` 按 `dataset_from_index` 与 `dataset_to_index` 读取原始帧。若 $L_{\rm ep}\ge H$，可取 $L_{\rm ep}-H+1$ 个完整窗口；跳过短于 $H$ 的回合（[lerobot_train_tokenizer.py#L191](../../../lerobot/src/lerobot/scripts/lerobot_train_tokenizer.py#L191)） |
+| 转换相对动作 | 开启 `use_relative_transform` 并指定 `relative_dims` 时，各步均减去窗口起点的状态。起点为 10 时，指令 `[11,13,12]` 变为 `[1,3,2]`（[lerobot_train_tokenizer.py#L249](../../../lerobot/src/lerobot/scripts/lerobot_train_tokenizer.py#L249)） |
+| 回合内抽样 | 默认 `sample_fraction=0.1`，按回合索引设定随机种子，无放回抽样。若 $L_{\rm ep}=30,H=10$，则从 21 个候选窗口中抽取 `max(1,int(21×0.1))`，即 2 个 |
+| 选择维度 | 按左闭右开区间拼接。默认跳过索引 6，统计量须覆盖至索引 22；对包含夹爪在内共 7 维的机械臂，编码全部维度应设为 `0:7`（[lerobot_train_tokenizer.py#L464](../../../lerobot/src/lerobot/scripts/lerobot_train_tokenizer.py#L464)） |
+| 归一化与拟合 | 从 `dataset.meta.stats[ACTION]` 提取相同维度的统计量。`train_fast_tokenizer` 将 `[N,H,D]` 拆为 $N$ 个 `[H,D]` 矩阵，向外部处理器的 `fit` 传入实际的 $H,D$ 及默认参数 `scale=10`、`vocab_size=1024`（[lerobot_train_tokenizer.py#L313](../../../lerobot/src/lerobot/scripts/lerobot_train_tokenizer.py#L313)） |
+
+> [!WARNING] 相对动作与统计量缺失
+> 若缺少 `state_key` 指定的状态，脚本以零向量作为参照，所得数值仍为绝对动作。即使状态齐全，窗口内的减法也不会触发统计量重估，因此相对动作应配套使用相对坐标下的统计量。若统计量缺失、无法提取所选维度或归一化抛出 `ValueError`，脚本会发出警告并继续使用归一化前的数值（[lerobot_train_tokenizer.py#L475](../../../lerobot/src/lerobot/scripts/lerobot_train_tokenizer.py#L475)）。
+>
+> 拟合完成后，脚本同时保存分词器与 `metadata.json`。其中的归一化模式来自配置。检查拟合数据的实际尺度时，应结合所选维度的统计量和运行警告，尤其要确认夹爪是否参与编码、相对变换是否使用了预期的参照状态（[lerobot_train_tokenizer.py#L540](../../../lerobot/src/lerobot/scripts/lerobot_train_tokenizer.py#L540)）。
+
+## 2. 模型结构与信息流
+
+### 2.1 动作块的频域表示
+
+设归一化动作块为 $A\in\mathbb R^{H\times D}$，其中 $h$ 为块内时间步，$d$ 为动作维度索引。对于每一维动作，FAST 沿时间轴独立做正交归一化的离散余弦变换，将连续 $H$ 步的取值分解为一组余弦基函数的加权和。记第 $k$ 个频率分量的系数为 $C_{k,d}$，则
 
 $$
 C_{k,d}=\alpha_k\sum_{h=0}^{H-1} A_{h,d}
@@ -16,16 +54,24 @@ C_{k,d}=\alpha_k\sum_{h=0}^{H-1} A_{h,d}
 \alpha_{k>0}=\sqrt{\frac{2}{H}}.
 $$
 
-$C_{0,d}=\sqrt H\,\overline A_d$ 描述整段的平均位置，低频描述缓慢移动，高频能刻画快速变化。DCT 本身可逆，系数个数还是 $HD$。压缩的关键是随后两步：
+直流系数 $C_{0,d}=\sqrt H\,\overline A_d$ 由该维动作的时间均值决定，其余低频分量描述缓慢运动，高频分量刻画快速变化。DCT 可逆，变换后仍有 $HD$ 个系数。对于平滑轨迹，多数高频系数接近零，经量化后会形成连续的零值，因而可以用较少的 token 表示。
 
-1. 给定 `scale` $s$，计算整数 $Q_{k,d}=\mathrm{round}(sC_{k,d})$。当 $|C|<1/(2s)$ 时量化为零。平滑轨迹往往在高频产生很长的零串。
-2. 先按频率、再按动作维度展开 $Q$：`[Q₀₀,Q₀₁,…,Q₁₀,Q₁₁,…]`。把整数变成字符，再用字节对编码（BPE）合并常见的相邻符号。于是同一频率下各关节的系数相邻，最先生成的一段能同时约束多个关节的低频运动。每个 BPE token 覆盖的系数个数可变。
+给定量化尺度 `scale` $s$，将各系数舍入为整数 $Q_{k,d}=\mathrm{round}(sC_{k,d})$。凡满足 $|C|<1/(2s)$ 的系数均量化为零。随后按频率从低到高逐行展开 $Q$，同一频率内按动作维度排列，得到 `[Q₀₀,Q₀₁,…,Q₁₀,Q₁₁,…]`。整数经字符映射后，BPE 将常见的相邻符号合并，每个 token 覆盖的系数个数可以不同。
 
-这解释了论文选择低频优先的原因。若按关节依次写完整个频谱，在已经写完肩关节的高频细节时，夹爪的平均开度可能还没有出现。反过来，低频优先也意味着序列意外截断时，最先受损的通常是快速变化。
+按频率排列使序列开头的少量 token 就能同时约束多个关节的低频运动。若逐关节生成完整频谱，模型在预测肩关节的高频细节时，可能尚未给出夹爪的平均开度。低频优先的顺序也决定了截断误差的分布：从序列末尾丢失系数时，通常最先受损的是轨迹中的快速变化。
 
-### 两步、两维的完整算例
+### 2.2 动作词表的拟合与编码
 
-设第一维保持位置，第二维发生开合，$H=2,D=2,s=10$。长度为 2 的正交 DCT 就是分别求和、求差，再除以 $\sqrt2$：
+以固定版本的 [UniversalActionProcessor](https://huggingface.co/lerobot/fast-action-tokenizer/blob/3d4d8dd847c5333f1cb0f54d00074ba22b14a5b7/processing_action_tokenizer.py) 为例，拟合时对每个 `[H,D]` 矩阵沿轴 0 做 DCT，量化后统计整个训练集的最小系数 $m$ 与最大系数 $M_{\rm coef}$。将每条样本的 $Q-m$ 逐项转换为字符，初始字符表覆盖从 0 到 $M_{\rm coef}-m$ 的全部码点。若 $M_{\rm coef}-m$ 大于词表预算，拟合会触发断言。
+
+BPE 训练器以 `min_frequency=2` 学习常见的符号组合，拟合得到的处理器保存词表、量化尺度 `scale`、最小系数 `min_token` 以及动作块形状。对批量输入 `[B,H,D]` 进行编码时，时间轴相应移至轴 1，同一词表可将各条轨迹编码为长度不同的 FAST ID 序列。
+
+> [!NOTE] 预训练词表与系数下界
+> 上述固定版本的预训练词表大小为 2048，LeRobot 脚本重新拟合时的默认预算为 1024。实际编码使用 $\max(Q-m,0)$ 作为字符码点，因此低于训练集最小值 $m$ 的新系数在解码后只能恢复为 $m$。此时重建误差还包含裁剪误差，可能超过仅由舍入误差推导的上界。
+
+### 2.3 两步、两维动作的重建误差
+
+设第一维保持位置，第二维表示夹爪开合，取 $H=2,D=2,s=10$。长度为 2 的正交 DCT 分别对每一维的两个取值求和、求差，再除以 $\sqrt2$。第一维的两步取值相同，仅直流系数非零；第二维的两步取值互为相反数，仅较高频率的系数非零：
 
 $$
 A=\begin{bmatrix}0.5&0.5\\0.5&-0.5\end{bmatrix},\qquad
@@ -33,78 +79,47 @@ C=\begin{bmatrix}1/\sqrt2&0\\0&1/\sqrt2\end{bmatrix},\qquad
 Q=\begin{bmatrix}7&0\\0&7\end{bmatrix}.
 $$
 
-按频率展开得 `[7,0,0,7]`。以[一份固定版本的默认动作 tokenizer 配置](https://huggingface.co/lerobot/fast-action-tokenizer/blob/3d4d8dd847c5333f1cb0f54d00074ba22b14a5b7/processor_config.json)为例，`min_token=-354`，减去它得到字符码点 `[361,354,354,361]`。BPE 将这串字符编码为自己的词表 ID。码点、BPE ID、送入 PaliGemma 的 ID 分属三层，后两层还取决于具体词表。
+按频率展开后得到 `[7,0,0,7]`。[固定版本的默认动作分词器配置](https://huggingface.co/lerobot/fast-action-tokenizer/blob/3d4d8dd847c5333f1cb0f54d00074ba22b14a5b7/processor_config.json) 中 `min_token=-354`，每项减去该值得到字符码点 `[361,354,354,361]`。BPE 先将字符序列编码为动作词表中的 ID，策略再将其映射为 PaliGemma 的输入 ID。字符码点、BPE ID 和模型输入 ID 分属三个层次，后两种编号还取决于各自的词表。
 
-若完整解码回四个整数，除以 10 再逆变换，恢复的非零幅值为 $0.7/\sqrt2\approx0.495$。若最后一个系数丢失并以零填充，第二维两步都变成 0，开合动作完全消失。这个例子说明为什么要分开统计量化误差和生成不完整造成的误差。
+若解码得到全部四个整数，除以 10 后做逆 DCT，恢复的非零幅值为 $0.7/\sqrt2\approx0.495$，与原幅值 0.5 的差异来自舍入。若生成序列缺失最后一个系数且解码时以零补齐，第二维的两个系数便同时为零，重建后的两步取值均为 0，夹爪开合动作随之消失。
 
-设只有舍入误差，字符和 BPE 往返无损，且没有系数裁剪。由正交性，时域和频域的平方误差总和相等：
+设重建的动作块为 $\hat A$。当字符映射与 BPE 编解码无损、系数完整且未经裁剪时，每个系数反量化后的绝对误差至多为 $1/(2s)$。正交变换保持平方误差总和不变，因此时域均方根误差等于频域误差的 Frobenius 范数除以标量个数的平方根，其上界可由单个系数的误差界直接推出：
 
 $$
 \operatorname{RMSE}(A,\hat A)=
 \frac{\|C-Q/s\|_F}{\sqrt{HD}}\le \frac{1}{2s}.
 $$
 
-$s=10$ 时上界为归一化单位里的 0.05。增大 $s$ 能保留更小变化，但通常会减少连续零、扩大系数取值范围，给固定词表和解码预算带来压力。该界适用于整块均方根误差；夹爪切换时刻和单维峰值还应单独看。
+当 $s=10$ 时，整块均方根误差在归一化坐标中的上界为 0.05。增大 $s$ 可以保留更细微的变化，但通常会缩短连续零值序列、扩大整数系数的取值范围，从而增加词表容量和解码长度的需求。对于依赖精确接触的任务，还应单独测量各维峰值误差与夹爪切换时刻的偏差。
 
-## 训练 tokenizer：窗口和统计量先决定词表看到了什么
+### 2.4 图像、状态与动作的联合表示
 
-本地 [TokenizerTrainingConfig](../../../lerobot/src/lerobot/scripts/lerobot_train_tokenizer.py#L73) 默认 `action_horizon=10`、`sample_fraction=0.1`、`encoded_dims="0:6,7:23"`、`normalization_mode="QUANTILES"`、`scale=10`、`vocab_size=1024`。论文的实验按一秒切块；本地参数单位是帧。10 步在 10 Hz 下覆盖约一秒的控制指令，在 50 Hz 下只有 0.2 秒。同样的动作会产生不同的频谱和词频。
+图文前缀包含相机图像、任务指令与当前机器人状态。图像预处理按配置顺序收集可用视角，等比缩放、居中补边后将像素映射到 `[-1,1]`，并在末尾为缺失相机追加受掩码屏蔽的图像。状态则按维度归一化，再依据 256 个分箱边界离散化为整数，写入任务提示（[modeling_pi0_fast.py#L1005](../../../lerobot/src/lerobot/policies/pi0_fast/modeling_pi0_fast.py#L1005)，[processor_pi0_fast.py#L64](../../../lerobot/src/lerobot/policies/pi0_fast/processor_pi0_fast.py#L64)）。
 
-### 训练脚本实际走过的路径
+例如，提示文本可写作 `Task: pick plate, State: 0 128 192;\n`，默认右补齐至 `tokenizer_max_length=200` 个 token。[[algorithms/vla/pi05|π0.5]] 将 `Action: ` 置于输入提示末尾，π0-FAST 则将其置于动作段开头，因而模型还需学习在给定图文前缀后生成这段固定文本。
 
-1. [process_episode](../../../lerobot/src/lerobot/scripts/lerobot_train_tokenizer.py#L191) 根据 `dataset_from_index`、`dataset_to_index` 读取原始帧，按 episode 独立滑窗。长度 $L\ge H$ 时有 $L-H+1$ 个完整窗口，短于 $H$ 的 episode 跳过。若 $L=30,H=10$，有 21 个候选，默认按 `max(1,int(21×0.1))` 抽 2 个，按 episode 索引设随机种子，无放回抽取。
-2. 开启 `use_relative_transform` 且指定 `relative_dims` 时，[每个窗口](../../../lerobot/src/lerobot/scripts/lerobot_train_tokenizer.py#L249)使用**窗口起点**的状态作为所有未来动作的参照。例：起点为 10，未来指令 `[11,13,12]` 变成 `[1,3,2]`。若指定的 `state_key` 缺失，脚本会用零向量代替，实质上保留了绝对动作。
-3. [拼接所选维度](../../../lerobot/src/lerobot/scripts/lerobot_train_tokenizer.py#L464)按左闭右开的区间执行。默认范围跳过第 6 维，且要求统计量覆盖到索引 22 才能完整提取。对 7 维机械臂，若要编码所有关节和夹爪，范围应是 `0:7`。相对变换在这次选维之前完成，`relative_dims` 用原始维度编号。
-4. 脚本从 `dataset.meta.stats[ACTION]` 取相同维度的统计量。[分位归一化分支](../../../lerobot/src/lerobot/scripts/lerobot_train_tokenizer.py#L168)先裁到 $[q_{01},q_{99}]$ 再映到 $[-1,1]$。缺统计量、无法选出统计量或归一化抛出 `ValueError` 时，[脚本可继续使用原值](../../../lerobot/src/lerobot/scripts/lerobot_train_tokenizer.py#L475)。相对动作的统计量也须与表示一致；脚本直接读取元数据，窗口内做了减法并不会重估统计量。
-5. [train_fast_tokenizer](../../../lerobot/src/lerobot/scripts/lerobot_train_tokenizer.py#L313) 把 `[N,H,D]` 拆成 $N$ 个 `[H,D]` 矩阵，调用外部处理器的 `fit`，传入实际 $H,D$、尺度和词表大小。拟合后[保存 tokenizer 和 metadata.json](../../../lerobot/src/lerobot/scripts/lerobot_train_tokenizer.py#L540)。元数据记录配置的归一化模式；要确认输入实际经过归一化，还要核对上一步的统计量和警告。
-
-### 哪部分由外部处理器完成
-
-以 [UniversalActionProcessor 的固定版本](https://huggingface.co/lerobot/fast-action-tokenizer/blob/3d4d8dd847c5333f1cb0f54d00074ba22b14a5b7/processing_action_tokenizer.py)为例，`fit` 对每个 `[H,D]` 在轴 0 做 DCT，舍入后统计整个训练集的最小、最大系数 $m,M$。若 $M-m$ 大于词表预算，拟合会触发断言。初始字符表覆盖 `0…M−m`，每条样本把 $Q-m$ 逐项转成字符。BPE 训练器以 `min_frequency=2` 学常见组合，返回保存了 `scale`、`min_token`、词表和形状信息的处理器。
-
-实际编码接收批量 `[B,H,D]`，时间轴变成 1，负方向越界值按 $\max(Q-m,0)$ 转成码点。若新数据中某个系数比训练最小值更小，它会被压至 $m$；这时前述纯舍入误差界已不适用。上述固定版本的预训练词表配置是 2048，本地脚本新拟合时默认预算为 1024。
-
-[压缩统计](../../../lerobot/src/lerobot/scripts/lerobot_train_tokenizer.py#L340)从已收集的块中最多抽 1000 个，计算 $HD/\overline L_{\rm code}$、平均长度、P99、最小值和最大值。这里的长度只数动作编码，分子按标量个数算，既没有按字节换算，也没有计入语言模型的格式符。选词表时，建议再用独立 episode 检查逆变换后的逐关节误差、夹爪过阈值的时刻和最长序列。[[algorithms/vla/fineart|FineArt]] 的[重建检查](../../../lerobot/src/lerobot/policies/fineart_vla/fit_fast_tokenizer.py#L199)给出了另一条实现路径。
-
-默认动作处理器含自定义代码。拟合脚本在加载时直接指定 `trust_remote_code=True`；[策略初始化](../../../lerobot/src/lerobot/policies/pi0_fast/modeling_pi0_fast.py#L773)和[已保存处理器的加载](../../../lerobot/src/lerobot/policies/pi0_fast/processor_pi0_fast.py#L169)则读取调用方的授权。采用外部 tokenizer 前应审查代码，并分别记录策略、动作词表、文本词表版本；`repo@revision` 可固定策略端加载的文件及代码。[本地说明](../../../lerobot/docs/source/pi0fast.mdx#L91)列出了三者的加载参数。
-
-## 训练策略：一个动作块如何变成下一词标签
-
-[PI0FastConfig](../../../lerobot/src/lerobot/policies/pi0_fast/configuration_pi0_fast.py#L37) 的默认 `chunk_size` 和 `n_action_steps` 都是 50，文本上限 200，训练动作序列上限 `max_action_tokens=256`。这里有三处容易与 tokenizer 拟合脚本错配。
-
-| 要对齐的量 | 拟合端 | 策略端 |
-|---|---|---|
-| 时间窗口 | `action_horizon`，默认 10 | 训练取 `chunk_size` 步，推理解码使用 `n_action_steps` |
-| 维度与顺序 | 选定的 `encoded_dims` | 处理器编码收到的整块动作，解码按 `output_features[ACTION]` 的真实维度重排 |
-| 数值分布 | 默认分位数且裁剪 | [实际默认映射](../../../lerobot/src/lerobot/policies/pi0_fast/configuration_pi0_fast.py#L76)是状态、动作均用 `MEAN_STD`；即使改用 `QUANTILES`，[共用归一化器](../../../lerobot/src/lerobot/processor/normalize_processor.py#L389)也只做线性映射 |
-
-同一个关节值若在两端用不同量纲表示，会落到不同的系数区间。尤其要核对裁剪、相对动作和被排除的夹爪维度。`metadata.json` 里存有配置，策略的处理器由[自己的配置和统计量](../../../lerobot/src/lerobot/policies/pi0_fast/processor_pi0_fast.py#L138)构造。
-
-### 语言和动作共用一张嵌入表
-
-[状态提示](../../../lerobot/src/lerobot/policies/pi0_fast/processor_pi0_fast.py#L64)把归一化后的各维状态按 256 个边界离散化，构成 `Task: pick plate, State: 0 128 192;\n`。[[algorithms/vla/pi05|π0.5]] 把 `Action: ` 放在输入提示末尾；π0-FAST 把这几个字符放在要学习生成的动作段。
-
-[ActionTokenizerProcessorStep](../../../lerobot/src/lerobot/processor/tokenizer_processor.py#L425) 在训练时逐样本把动作送到 CPU 编码，缺少示范动作的推理输入会跳过这一步。每个 FAST ID $f$ 用 PaliGemma 文本 tokenizer 的词表大小 $V$ 和 `fast_skip_tokens` $r$ 映射：
+训练时，`ActionTokenizerProcessorStep` 在 CPU 上逐样本编码示范动作；推理时若无示范动作则跳过此步。设 PaliGemma 文本词表大小为 $V$，从表尾跳过 $r$ 个 token，则 FAST ID $f$ 与 PaliGemma ID $p$ 的双向映射为（[tokenizer_processor.py#L425](../../../lerobot/src/lerobot/processor/tokenizer_processor.py#L425)，[tokenizer_processor.py#L438](../../../lerobot/src/lerobot/processor/tokenizer_processor.py#L438)）：
 
 $$
 p=V-1-r-f,\qquad f=V-1-r-p.
 $$
 
-默认 $r=128$。例如设 $V=257152$，则 $f=7$ 对应 $p=257016$。公式取的是[文本 tokenizer 的 `vocab_size`](../../../lerobot/src/lerobot/processor/tokenizer_processor.py#L438)，迁移时应核对该值。若只替换 BPE 文件，即使新旧词表大小相同，编号 7 所代表的系数组合也可能改变。
+默认 `fast_skip_tokens=128`，即 $r=128$。若文本分词器的 `vocab_size` 为 $V=257152$，则 $f=7$ 对应 $p=257016$。改变文本词表大小会改变映射后的编号；若仅替换 BPE 文件，即使新旧动作词表大小相同，编号 7 所代表的系数组合也可能改变。
 
-按[动作段组装代码](../../../lerobot/src/lerobot/processor/tokenizer_processor.py#L491)，送入模型的末段为：
+训练动作段由起始 token（BOS）、固定文本、映射后的 FAST ID 和结束部分组成。固定文本编码时关闭特殊 token，末尾的 `encode("|")` 则使用配置为添加 EOS 的文本分词器。因此，计算格式所占长度时应以实际编码结果为准（[tokenizer_processor.py#L491](../../../lerobot/src/lerobot/processor/tokenizer_processor.py#L491)）：
 
 ```text
 [BOS] [encode("Action: ", 不加特殊符)] [映射后的 FAST IDs] [encode("|")] [右补零]
 ```
 
-`action.token_mask` 覆盖全部非补位位置，`action.code_token_mask` 仅覆盖 FAST 编码本身。`encode("|")` 使用此处配置为添加 EOS 的文本 tokenizer。确定预算时应数实际编码长度。若上限为 256，格式占 $F$ 个位置，则纯动作容量只有 $256-F$。[默认允许截断](../../../lerobot/src/lerobot/processor/tokenizer_processor.py#L513)，先丢末尾的结束标记，再继续超长就会丢系数。推理时反复生成到上限，可能源于训练时很少见到结束标记。
+> [!WARNING] 训练动作段的截断
+> 默认 `max_action_tokens=256`。若格式部分占 $F$ 个 token，留给 FAST 编码的容量只有 $256-F$。处理器默认允许从右端截断，超长时先丢失结束部分，随后才会丢失频率系数。若推理频繁达到生成上限，应检查训练样本经截断后仍保留结束符的比例（[tokenizer_processor.py#L513](../../../lerobot/src/lerobot/processor/tokenizer_processor.py#L513)）。
 
-### 分段注意力与交叉熵
+### 2.5 分段注意力与信息流
 
-[图像预处理](../../../lerobot/src/lerobot/policies/pi0_fast/modeling_pi0_fast.py#L1005)按配置收集可用相机，等比缩放、居中补边并映射到 `[-1,1]`，为缺失相机追加不可见位置。[embed_prefix_fast](../../../lerobot/src/lerobot/policies/pi0_fast/modeling_pi0_fast.py#L322) 按图像、语言、动作的顺序拼接，语言和动作 ID 查同一张嵌入表。尽管成员名为 `paligemma_with_expert`，[PI0FastPaliGemma](../../../lerobot/src/lerobot/policies/pi0_fast/modeling_pi0_fast.py#L107) 创建的是 PaliGemma；[训练前向](../../../lerobot/src/lerobot/policies/pi0_fast/modeling_pi0_fast.py#L468)只传 `[input_embs,None]`，由 `lm_head` 输出词表 logits。这里的动作生成沿 token 序号推进，没有连续流时间、噪声采样或 Euler 积分。
+联合序列按图像、语言、动作的顺序拼接，其中语言与动作 ID 查询同一张嵌入表。训练时，`embed_prefix_fast` 一次接收完整的示范动作段。为避免预测目标通过注意力泄漏，图文前缀内各 token 双向可见，动作段则只能读取有效图文信息以及当前和先前的动作 token（[modeling_pi0_fast.py#L322](../../../lerobot/src/lerobot/policies/pi0_fast/modeling_pi0_fast.py#L322)）。
 
-设图像和语言共 $P$ 个位置，动作段含补位共 $L$ 个位置。[掩码](../../../lerobot/src/lerobot/policies/pi0_fast/modeling_pi0_fast.py#L371)是下面的分块矩阵，再与行、列的有效位相交：
+设图文前缀长度为 $P$，含补齐部分的动作段长度为 $L$。以行表示查询、列表示键，1 表示允许读取，0 表示屏蔽。分块矩阵 $M$ 的右下角为含对角线的下三角矩阵，实际注意力掩码还需与查询、键两侧的有效掩码取交集（[modeling_pi0_fast.py#L371](../../../lerobot/src/lerobot/policies/pi0_fast/modeling_pi0_fast.py#L371)）：
 
 $$
 M=\begin{bmatrix}
@@ -113,32 +128,115 @@ M=\begin{bmatrix}
 \end{bmatrix}.
 $$
 
-图文可互读，动作可读全部有效图文与先前及当前动作 token。训练把真实动作段一次送入，以当前位置预测下一位置，因而对角线可见。若两路图像各 256 个位置，文本 200、动作 256，则输入长度为 968；只取最后 256 个隐状态过词表头，移位后每条有 255 个候选监督位置。
+> [!NOTE] 动作生成分支
+> 虽然成员名为 `paligemma_with_expert`，`PI0FastPaliGemma` 实际构造的是 PaliGemma。训练前向仅传入 `[input_embs,None]`，由 `lm_head` 将动作段隐状态投影为词表 logits。生成过程按 token 序号推进，无需连续流时间、噪声采样或 Euler 积分（[modeling_pi0_fast.py#L107](../../../lerobot/src/lerobot/policies/pi0_fast/modeling_pi0_fast.py#L107)，[modeling_pi0_fast.py#L468](../../../lerobot/src/lerobot/policies/pi0_fast/modeling_pi0_fast.py#L468)）。
 
-令 $y_0$ 为 BOS，$m_j$ 为 `action.token_mask`，则[损失](../../../lerobot/src/lerobot/policies/pi0_fast/modeling_pi0_fast.py#L479)为
+## 3. 训练目标与损失细节
+
+### 3.1 目标移位与有效掩码
+
+在自回归训练中，第 $j-1$ 个隐状态用于预测第 $j$ 个 token，因此注意力允许读取对角线上的输入，目标仍位于可见范围之外。以两路相机各产生 256 个视觉 token、文本和动作分别补齐至 200 和 256 个 token 为例，模型仅对动作段计算词表 logits（[modeling_pi0_fast.py#L479](../../../lerobot/src/lerobot/policies/pi0_fast/modeling_pi0_fast.py#L479)）。
+
+| 阶段 | 每条样本的序列长度 | 参与计算的内容 |
+|---|---:|---|
+| 图文前缀 | $P=2\times256+200=712$ | 两路视觉特征、任务指令与离散状态 |
+| 联合前向 | $P+L=712+256=968$ | 图文前缀与完整动作段 |
+| 词表投影 | $L=256$ | 末尾 256 个隐状态 |
+| 预测与目标对齐 | $L-1=255$ | 去掉最后一组 logits，目标与掩码均去掉首项 BOS，得到 255 个候选监督位置 |
+
+动作段包含两种掩码：`action.token_mask` 覆盖全部非补齐 token，`action.code_token_mask` 仅覆盖 FAST 编码。训练入口 `PI0FastPolicy.forward` 采用完整动作段掩码，因此 `Action: ` 与结束符也参与预测。BOS 作为首个预测的条件，移位后从监督目标中移除（[modeling_pi0_fast.py#L1288](../../../lerobot/src/lerobot/policies/pi0_fast/modeling_pi0_fast.py#L1288)）。
+
+### 3.2 按有效 token 归约的交叉熵
+
+记单条样本的动作段为 $y_0,\ldots,y_{L-1}$，其中 $y_0$ 为 BOS，$m_j$ 为第 $j$ 个 token 的有效标志。以 $b$ 为样本索引，$I_b,\ell_b,q_b$ 分别表示图像、任务指令与机器人状态。给定这些观测及先前的动作段 $y_{b,<j}$，模型对下一 token 的条件分布为 $p_\theta$，全批交叉熵为
 
 $$
 \mathcal L=-\frac{\sum_b\sum_{j=1}^{L-1}m_{bj}\log p_\theta(y_{bj}\mid I_b,\ell_b,q_b,y_{b,<j})}
 {\max(1,\sum_b\sum_{j=1}^{L-1}m_{bj})}.
 $$
 
-[PI0FastPolicy.forward](../../../lerobot/src/lerobot/policies/pi0_fast/modeling_pi0_fast.py#L1288) 读取的是完整动作段掩码，因此 `Action: ` 和结束符也参与预测。两个样本分别有 9 和 29 个有效目标时，分母是 38，长序列占更大权重。这里也没有像 [[algorithms/vla/pi0|π0]] 那样在逐动作损失上剔除 `pad.time.action`。若一个窗口包含 episode 尾部的重复动作，它们已经混入整块频谱，删掉最后几个 BPE token 无法等价地删掉这些时间步。
+该损失对每个有效目标赋予相同权重。若两条样本分别有 9 和 29 个有效目标，归约分母为 38，较长序列占总权重的 $29/38$。即使两条示范覆盖的控制步数相同，BPE 合并程度较低、保留有效 token 较多的样本在损失中也会占据更大权重。
 
-## 推理：增长的键值缓存与固定形状输出
+> [!WARNING] 时间补齐与 token 补齐
+> π0 可用 `pad.time.action` 在逐步动作损失中排除回合末尾的补齐帧。π0-FAST 对整块动作做 DCT，若窗口末尾重复了最后一帧动作，这些取值已参与各频率系数的计算。交叉熵掩码只排除动作段的补齐 token，删除末尾几个 BPE token 会移除部分频率分量，无法等价地删除末尾的控制步。
 
-[整块接口](../../../lerobot/src/lerobot/policies/pi0_fast/modeling_pi0_fast.py#L1249)依据 `use_kv_cache` 分流，显式传入 `max_decoding_steps` 和 `temperature`。默认缓存开启、温度为 0、最多生成 256 个 token。训练容量和生成上限是两个配置项。
+## 4. 推理与闭环执行
 
-1. 两个推理分支都在语言输入后接 BOS，再调用 `embed_prefix_fast`。因此推理预填充把 BOS 归入双向语言段；训练的 BOS 位于因果动作段首位。这一处可见性差异值得在比对训练和生成 logits 时优先检查。
-2. [缓存分支](../../../lerobot/src/lerobot/policies/pi0_fast/modeling_pi0_fast.py#L642)一次计算图文和 BOS，用最后位置的 logits 生成首个 token。随后[每轮只送入上一个新 token](../../../lerobot/src/lerobot/policies/pi0_fast/modeling_pi0_fast.py#L699)，位置取有效长度减一，查询掩码为 `[B,1,1,当前长度]`，每层 $K,V$ 随序列增长。与 π0 每轮复用相同的图文缓存相比，这里已经生成的动作 token 也要保存。
-3. 温度为 0 时选最大 logit，[全批都出现 `|` 后才停](../../../lerobot/src/lerobot/policies/pi0_fast/modeling_pi0_fast.py#L741)。先结束的行仍可能继续生成，解析时只保留首个 `|` 之前的内容。返回张量保持固定宽度，早停后的空位为零。温度大于 0 时按缩放的 softmax 分布抽样，运行满预算以保持后续随机序列一致。
-4. [关闭缓存](../../../lerobot/src/lerobot/policies/pi0_fast/modeling_pi0_fast.py#L554)时，每次扩展注意力矩阵，重算已有嵌入序列上的语言模型前向，执行满解码上限。设初始长度为 $P'$、生成 $G$ 个 token，无缓存每头的注意力分数规模为 $\sum_{j=0}^{G-1}(P'+j)^2$；有缓存则为 $P'^2+\sum_{j=1}^{G-1}(P'+j)$。缓存减少重复计算，逐 token 的串行依赖仍在。
+### 4.1 自回归解码与 KV 缓存
 
-## 从生成结果恢复控制量时的三个陷阱
+整块接口 `predict_action_chunk` 根据 `use_kv_cache` 选择解码分支，并显式传入生成上限和采样温度。训练时的 `max_action_tokens` 限定含 BOS 和格式部分的动作段长度；推理时的 `max_decoding_steps` 则限定在 BOS 之后新生成的 token 数，两者可分别设置（[modeling_pi0_fast.py#L1249](../../../lerobot/src/lerobot/policies/pi0_fast/modeling_pi0_fast.py#L1249)）。
 
-[detokenize_actions](../../../lerobot/src/lerobot/policies/pi0_fast/modeling_pi0_fast.py#L1159) 先将 ID 转回文本词元，默认断言前两个分别为 `Action`、`:`，在首个 `|` 截止，去掉匹配的 `Action: ` 子序列。其余 ID 逆映射成 FAST ID。[decode_actions_with_fast](../../../lerobot/src/lerobot/policies/pi0_fast/modeling_pi0_fast.py#L1093) 自行调用 BPE 解码、取字符码点、加回 `min_token`、重排系数、除以 `scale`，沿轴 0 做正交逆 DCT。之后由处理器反归一化，并按需还原绝对动作。
+| 推理参数 | 默认值 | 作用 |
+|---|---:|---|
+| `use_kv_cache` | `True` | 缓存图文前缀、BOS 及已处理的动作 token 在各层的键和值 |
+| `temperature` | `0.0` | 温度为 0 时选择最大 logit 对应的 token；为正时按温度缩放后的 softmax 分布采样 |
+| `max_decoding_steps` | 256 | 限定生成长度，默认返回形状为 `[B,256]` 的 ID 张量 |
 
-**一，改变执行步数会改变逆变换。** [训练数据偏移](../../../lerobot/src/lerobot/policies/pi0_fast/configuration_pi0_fast.py#L172)取 `chunk_size`，而[推理解码长度](../../../lerobot/src/lerobot/policies/pi0_fast/modeling_pi0_fast.py#L1273)直接取 `n_action_steps`。假设训练为 10 步，某维恒为 $a$，只含直流系数 $\sqrt{10}a$。若推理改成 5 步并保留该系数，忽略舍入，逆变换得到的常量是 $\sqrt{10/5}a=\sqrt2a$。想只执行前 5 步，应保持解码窗口与训练一致，再由整块接口的调用方截取已还原的时间序列。
+启用 KV 缓存时，模型先对图像、语言和 BOS 做一次预填充，用末位 logits 生成首个 token。此后每轮仅输入上一轮生成的 token，并将其键和值追加到各层的 $\mathbf K,\mathbf V$ 矩阵。π0 的图文缓存在多步积分中保持不变，π0-FAST 的缓存则随动作序列逐步增长（[modeling_pi0_fast.py#L642](../../../lerobot/src/lerobot/policies/pi0_fast/modeling_pi0_fast.py#L642)，[modeling_pi0_fast.py#L699](../../../lerobot/src/lerobot/policies/pi0_fast/modeling_pi0_fast.py#L699)）。
 
-**二，形状正确也可能丢失细节。** 本地默认宽松解码，把超出 $HD$ 的系数从右端截掉，缺少的在右端补零。若解码本身抛异常，捕获后会使用全零系数。在均值、标准差归一化下，零对应数据均值；相对动作还会叠加参照状态。遇到异常平直的轨迹，应检查结束符位置、解出的系数个数和解码警告，再看反归一化后的物理量。
+```text
+启用 KV 缓存的解码(图像, 语言, 生成上限, 温度):
+    输出 ← 全零张量 [B, 生成上限]
+    已结束 ← 全 False 向量 [B]
+    有效掩码 ← 拼接图像、语言与 BOS 的有效标志
+    logits, KV 缓存 ← 预填充(图像, 语言, BOS, 有效掩码)，取末位 logits
+    for j = 0, ..., 生成上限 - 1:
+        输出[:, j] ← 按温度从 logits 选择下一个 token
+        若温度为 0:
+            已结束 ← 已结束 或 (输出[:, j] 为 "|")，逐样本更新
+            若全部样本均已结束: 退出循环
+        若 j 为最后一步: 退出循环
+        在有效掩码末尾追加一列 True
+        位置编号 ← 各样本当前有效长度 - 1
+        查询掩码 ← 将有效掩码扩展为 [B, 1, 1, 当前序列长度]
+        logits, KV 缓存 ← 单步前向(输出[:, j], 位置编号, 查询掩码, KV 缓存)
+    return 输出
+```
 
-**三，词序错误和轨迹误差的代价不同。** 交叉熵对每个有效目标使用相同权重，但一个高频小系数的偏差和首个低频组合的错误会造成不同的轨迹偏差。BPE 误选还可能改变展开长度，让后续系数落到别的关节。平滑、重复的高频动作适合优先评估 FAST；若任务依赖短促接触、快速切换，先核对真实示范往返后的事件时刻，再比较生成延迟和连续专家的控制效果。
+缓存分支在贪心解码时按整批判断是否提前停止。先生成 `|` 的样本仍可能继续生成，解析时只保留首个 `|` 之前的内容；全批提前停止后，剩余列保持为零。温度大于 0 时，采样会执行至生成上限，以保持后续调用的随机数序列一致（[modeling_pi0_fast.py#L741](../../../lerobot/src/lerobot/policies/pi0_fast/modeling_pi0_fast.py#L741)）。
+
+关闭缓存后，每轮都要扩展注意力矩阵，对完整嵌入序列重算语言模型前向，直至生成上限。设含 BOS 的初始长度为 $P'$，生成 $G$ 个 token 时，每层每头的注意力分数个数由无缓存时的 $\sum_{j=0}^{G-1}(P'+j)^2$ 降为启用缓存后的 $P'^2+\sum_{j=1}^{G-1}(P'+j)$。缓存减少了重复计算，逐 token 生成仍有串行依赖（[modeling_pi0_fast.py#L554](../../../lerobot/src/lerobot/policies/pi0_fast/modeling_pi0_fast.py#L554)）。
+
+> [!NOTE] 训练与推理中 BOS 的可见性
+> 训练时，BOS 是因果动作段的首个 token，图文前缀无法读取它。推理时，两个解码分支都先在语言输入末尾追加 BOS，再调用 `embed_prefix_fast`，因而 BOS 属于双向可见的语言段。比较训练与生成阶段的首步 logits 时，应先核对这一处掩码差异。
+
+### 4.2 连续动作重建与队列执行
+
+从生成序列恢复控制量时，先由 `detokenize_actions` 解析文本格式并逆映射 ID，再由 `decode_actions_with_fast` 将 BPE 编码展开为频率系数。记推理解码步数 `n_action_steps` 为 $R$，则每条样本都需恢复 $RD$ 个系数，才能沿时间轴重建完整动作块（[modeling_pi0_fast.py#L1159](../../../lerobot/src/lerobot/policies/pi0_fast/modeling_pi0_fast.py#L1159)，[modeling_pi0_fast.py#L1093](../../../lerobot/src/lerobot/policies/pi0_fast/modeling_pi0_fast.py#L1093)）。
+
+| 阶段 | 输入与输出 | 操作 |
+|---|---|---|
+| 格式解析 | PaliGemma ID → FAST ID | 将 ID 转回文本 token，默认断言前两个依次为 `Action`、`:`；在首个 `\|` 处截断，移除匹配的 `Action: ` 子序列，再对其余 ID 做逆映射 |
+| 系数重排 | FAST ID → `[R,D]` | BPE 解码为字符，逐项读取码点并加回 `min_token`，按频率和动作维度重排 |
+| 时域重建 | `[R,D]` → `[R,D]` | 各系数除以 `scale`，沿轴 0 做正交逆 DCT |
+| 恢复控制量 | 归一化动作 → 物理指令 | 后处理器先反归一化，若启用相对动作，再按参照状态还原绝对目标 |
+
+整块接口返回 `[B,R,D]` 的动作张量，单步接口 `select_action` 在队列为空时调用整块接口，将预测结果按时间顺序入队，每个控制周期取出一步 `[B,D]`。因此，队列中尚有动作时，新观测要到下一次规划才会参与预测。对于 π0-FAST，调整执行间隔还需考虑逆变换的长度。
+
+> [!WARNING] 缩短解码窗口会改变轨迹幅值
+> 训练按 `chunk_size` 取连续 $H$ 步，推理按 `n_action_steps` 确定逆 DCT 长度。若训练窗口为 10 步，某维动作恒为 $a$，则仅有直流系数 $\sqrt{10}a$。保留该系数并改用 5 步逆变换，忽略舍入后重建的常量为 $\sqrt{10/5}a=\sqrt2a$（[configuration_pi0_fast.py#L172](../../../lerobot/src/lerobot/policies/pi0_fast/configuration_pi0_fast.py#L172)，[modeling_pi0_fast.py#L1273](../../../lerobot/src/lerobot/policies/pi0_fast/modeling_pi0_fast.py#L1273)）。
+>
+> 若目标是每执行 5 步就根据新观测重规划，应保持 `n_action_steps` 与训练窗口一致，由调用方通过 `predict_action_chunk` 解码完整的 10 步，再从还原后的时间序列中截取前 5 步执行。这样可以缩短执行间隔，同时保留原有的频率基函数与归一化系数。
+
+## 5. 实现细节、局限与实验对照
+
+### 5.1 分词器加载与解码边界
+
+默认动作处理器包含自定义代码。拟合脚本加载时直接指定 `trust_remote_code=True`，策略初始化及已保存处理器的加载则采用调用方的授权。使用外部分词器前应审查代码，分别记录策略、动作词表与文本词表的版本，并通过 `repo@revision` 固定策略端加载的文件与代码（[modeling_pi0_fast.py#L773](../../../lerobot/src/lerobot/policies/pi0_fast/modeling_pi0_fast.py#L773)，[processor_pi0_fast.py#L169](../../../lerobot/src/lerobot/policies/pi0_fast/processor_pi0_fast.py#L169)，[pi0fast.mdx#L91](../../../lerobot/docs/source/pi0fast.mdx#L91)）。
+
+> [!WARNING] 宽松解码下的异常平直轨迹
+> 默认的宽松解码将系数个数调整为 $RD$，当 $R=H$ 时即为 $HD$。多余的系数从右端截去，不足时在右端补零。若 BPE 解码或系数重排抛出异常，解码器会记录警告并改用全零系数。在均值-标准差归一化下，零对应数据均值，相对动作还会叠加参照状态。轨迹异常平直时，应依次检查结束符位置、补齐前的系数个数、解码警告以及反归一化后的物理量。
+
+### 5.2 压缩率与重建质量
+
+拟合脚本从已收集的动作块中最多抽取 1000 个，统计纯动作编码长度的均值、P99、最小值和最大值。记平均长度为 $\overline L_{\rm code}$，则压缩率为 $HD/\overline L_{\rm code}$，表示每个 FAST token 平均对应的动作标量数。该指标按标量个数计量，未换算为字节，也未计入语言模型的格式部分（[lerobot_train_tokenizer.py#L340](../../../lerobot/src/lerobot/scripts/lerobot_train_tokenizer.py#L340)）。
+
+交叉熵对有效 token 等权，误选 token 对轨迹的影响则取决于它所覆盖的频率分量和系数幅值。首个低频组合出错可能改变整段轨迹的平均位置，单个高频系数的微小偏差则会在轨迹上叠加小幅振荡。若误选的 BPE token 展开长度发生改变，后续系数还可能被分配给其他关节。
+
+评估时可先在独立回合上直接编解码真实示范，测量词表与量化过程引入的误差，再用相同的观测条件评估策略生成的轨迹。这样可以区分编码时已经丢失的动作细节与模型预测错误造成的偏差。[[algorithms/vla/fineart|FineArt]] 也提供了示范重建的检查方法（[fit_fast_tokenizer.py#L199](../../../lerobot/src/lerobot/policies/fineart_vla/fit_fast_tokenizer.py#L199)）。
+
+| 对照步骤 | 固定条件与观测量 | 结果解释 |
+|---|---|---|
+| 示范重建 | 固定示范窗口，记录逐关节重建误差、夹爪越过阈值的时刻和最长序列 | 若重建已丢失开合事件，先检查量化尺度、系数裁剪与序列截断 |
+| 策略生成 | 固定观测与词表，对比示范编码和模型生成的序列，记录首个结束符、展开后的系数个数和各维轨迹 | 若示范重建准确而生成轨迹偏移，检查低频组合预测及 BPE 展开后的关节对应关系 |
+| 闭环执行 | 固定任务和控制频率，比较 π0-FAST 与连续动作专家的生成延迟、夹爪切换时刻及接触结果 | 平滑、重复的高频采样轨迹适合优先评估 FAST；短促接触或快速切换任务应重点比较事件时刻的偏差 |

@@ -1,67 +1,110 @@
-# GR00T N1.7：一块 40 × 132 的输出，怎样变成机器人的下一步？
+# GR00T N1.7：跨本体动作投影与多步流匹配
+
 [[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/vla/index|VLA 卷]] · [[algorithms/vla/xvla|下一章：X-VLA]]
 
-假设一个 LIBERO 检查点的动作头生成 40 步，每步 132 个数，`libero_sim` 的 `delta_indices` 长度是 16，环境接收 7 维动作，策略配置仍是 `chunk_size=n_action_steps=40`。一次预测会返回 `[B,16,7]`，同步队列只取前 8 步。第 7 维若是解码后的夹爪值 0.8，默认送给环境的是 −1。要解释这四次变化，得沿着同一条数据流追踪**机体编号、有效位置、统计量和执行时刻**。
+GR00T N1.7 将视觉语言推理与流匹配相结合，为关节布局不同的机器人生成连续动作块（[GR00T N1 白皮书](https://arxiv.org/abs/2503.14734)，[N1.7 模型卡](https://huggingface.co/nvidia/GR00T-N1.7-3B)）。各本体共享预测速度场的 Transformer，状态编码、动作编码与速度解码则按本体编号选择投影参数。LeRobot 0.7.2 的策略入口为 `GrootPolicy`，底层模型 `GR00TN17` 封装了 Qwen3-VL 主干与动作头（[策略装配](../../../lerobot/src/lerobot/policies/groot/modeling_groot.py#L92)，[`forward` 与 `get_action`](../../../lerobot/src/lerobot/policies/groot/groot_n1_7.py#L895)）。
 
-[GR00T N1 白皮书](https://arxiv.org/abs/2503.14734)给出视觉语言推理与连续运动生成分工的思路。[N1.7 模型卡](https://huggingface.co/nvidia/GR00T-N1.7-3B)对应本章这一代权重。LeRobot 0.7.2 在仓库内实现 `GR00TN17`、Qwen3-VL 包装和动作头；整条调用见 [`forward` 与 `get_action`](../../../lerobot/src/lerobot/policies/groot/groot_n1_7.py#L895)。理解动作的坐标和时间基准可先读 [[algorithms/training/actions|动作表示]]。
+## 1. 输入输出与数据契约
 
-## 两份配置分别决定什么
+跨本体训练需要将不同维度的状态和动作补齐到统一形状，同时保留各通道的物理含义。记批大小为 $B$，原始状态维度为 $S$，环境动作维度为 $D$。策略配置 `GrootConfig` 规定数据采样、执行方式与微调选项，模型配置 `GR00TN17Config` 则规定网络内部的张量形状与采样参数。下表列出两者的默认值，模型侧的取值可由检查点覆盖（[模型默认配置](../../../lerobot/src/lerobot/policies/groot/groot_n1_7.py#L83)）。
 
-`GrootConfig` 管策略接口、数据采样和微调选项。`base_model_path` 指向原始模型，默认 `nvidia/GR00T-N1.7-3B`；带 `type` 的 LeRobot 配置走保存策略的加载路径。原始配置识别会检查模型名、架构等字段，识别出 N1.5 或旧 Eagle 特征时拒绝加载。旧的 `chunk_size=50`、`max_action_dim=32` 等特定值会被重映射为 40 和 132。[版本识别](../../../lerobot/src/lerobot/policies/groot/configuration_groot.py#L216)和[初始化迁移](../../../lerobot/src/lerobot/policies/groot/configuration_groot.py#L410)解释了为什么重放旧命令会改变形状。
+| 配置层次 | 参数 | 默认值 | 含义 |
+|---|---|---|---|
+| 策略 | `base_model_path` | `nvidia/GR00T-N1.7-3B` | 原始模型及其处理器配置的来源 |
+| 策略 | `chunk_size` | 40 | 训练采样长度与预测返回长度的上限 |
+| 策略 | `n_action_steps` | 40 | 限制返回和入队的步数，须小于或等于 `chunk_size` |
+| 模型 | `action_horizon` | 40 | 每次积分同时更新的动作步数 |
+| 模型 | `max_state_dim`、`max_action_dim` | 均为 132 | 状态与动作补齐后的维度 |
+| 模型 | `max_num_embodiments` | 32 | 可分别配置投影参数的本体数上限 |
+| 模型 | `num_inference_timesteps` | 4 | 每个动作块的积分步数 |
+| 模型 | `rtc_ramp_rate` | 6 | 实时分块中重叠区间的速度权重参数 |
 
-`GR00TN17Config` 管模型内部。以下数字采用[模型默认表](../../../lerobot/src/lerobot/policies/groot/groot_n1_7.py#L83)，实际加载时检查点可覆盖。动作头最多区分 32 个机体，原生状态宽度和动作宽度都是 132，`action_horizon=40`。`GrootPolicy` 把解冻和采样选项传给本地模型，未显式设置的 `num_inference_timesteps`、`rtc_ramp_rate` 沿用检查点。[装配入口](../../../lerobot/src/lerobot/policies/groot/modeling_groot.py#L92)与[权重加载](../../../lerobot/src/lerobot/policies/groot/groot_n1_7.py#L919)分开处理。
+### 1.1 本体配置与动作采样窗口
 
-还有一组决定物理含义的文件。[原始检查点处理器](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L168)按本地路径读 `processor_config.json`、`statistics.json` 和 `embodiment_id.json`，再用 `embodiment_tag` 选视角、动作组、有效长度、数值范围和编号。模型加载器能下载权重；这里读文件用的是配置中的路径。排查 Hub 标识符与本地目录的差异时，先看这一步是否取得了对应机体的配置。已保存的 LeRobot 管线另走[处理器恢复与重新连接](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L474)。
+本体标签 `embodiment_tag` 将机器人与检查点中的三类信息关联起来：`processor_config.json` 规定相机顺序、动作分组和有效长度，`statistics.json` 给出各组的数值范围，`embodiment_id.json` 将标签映射为选择投影参数所用的整数编号。动作的坐标系与参照时刻决定了各组数值的物理意义（[检查点处理器](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L168)，参见 [[algorithms/training/actions|动作表示]]）。
 
-## 从两个相机到两种交叉注意力
+训练时，动作采样窗口从当前帧开始，长度取 `chunk_size` 与本体动作长度的较小值。本体动作长度由检查点中 `delta_indices` 的项数给出，读取失败时按 40 步计算。为保证目标序列完整，`drop_n_last_frames` 取采样长度减一。以 LIBERO 为例，设 `libero_sim` 的有效长度为 16 步，环境接收 7 维动作，采样与执行参数均取默认值（[时间索引与回合末尾处理](../../../lerobot/src/lerobot/policies/groot/configuration_groot.py#L532)）：
 
-以一帧主相机和一帧腕部相机为例。`GrootN17PackInputsStep` 按检查点顺序匹配相机，`wrist_image` 可匹配 `image2`。部分匹配时只保留匹配项；全部失配时会告警并改用全部相机的字母序。因而视角顺序颠倒时，张量形状仍可能完全正确。[相机匹配](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L1533)
-
-每路图像转成 `uint8`，[对齐时间轴](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L1316)时保留最近几帧，帧数不足就把首帧复制到左侧，再沿视角轴堆成 `[B,T,V,H,W,3]`。编码器按先时间、后视角的顺序展开每个样本：两时刻、两路相机得到 `主0、腕0、主1、腕1`。同一顺序用于构造用户消息里的图像占位和实际图像列表，文字放在最后。启用 Albumentations 路径且处于可求梯度的训练阶段时，同一样本各帧共用随机裁剪位置。缺少尺寸配置时，工厂提供 `230×230` 裁剪与 `256×256` 目标尺寸。见[打包](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L1822)、[尺寸选择](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L1197)和[消息与图像的排列](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L2062)。
-
-Qwen 处理器输出 `input_ids`、`attention_mask`、`pixel_values`、`image_grid_thw` 等。令含图像位置和补齐位置的总长度为 $L$。Cosmos-Reason2-2B 主干默认保留前 16 层语言解码器，抓取末个保留层在最终归一化**之前**的输出 `[B,L,2048]`。本地包装会补多模态类型标记；若位置计算产生三行时空位置，还会复制首行到前面。抓取层输出和补位置行是为了保持不同 Transformers 版本下的输入语义。[裁层和冻结](../../../lerobot/src/lerobot/policies/groot/groot_n1_7.py#L311) · [位置与特征提取](../../../lerobot/src/lerobot/policies/groot/groot_n1_7.py#L394)
-
-动作头先对这些特征做 LayerNorm 和默认 4 层自注意力。设 $P$ 表示有效位置，$I$ 表示 token ID 为图像 ID 的位置。默认 `AlternateVLDiT` 共 32 块，`attend_text_every_n_blocks=2`，按从零开始的块号重复以下周期：
-
-| 块号 | 查询来自哪里 | 键和值来自哪里 |
+| 数据 | 原始形状或取值 | 处理结果 |
 |---|---|---|
-| 0、4、8… | 状态与动作序列 | $P\land\neg I$，含指令和有效特殊标记 |
-| 1、3、5… | 状态与动作序列 | 同一状态与动作序列 |
-| 2、6、10… | 状态与动作序列 | $P\land I$，图像位置 |
+| 当前状态 | `[B,S]` | 缓存原始读数，归一化后增加时间轴并补零至 `[B,1,132]` |
+| 动作帧偏移 | `0, 1, …, 15` | 每个回合末尾的 15 帧不再作为采样起点 |
+| 示范动作块 | `[B,16,7]` | 按组归一化，再沿通道轴和时间轴补零至 `[B,40,132]` |
+| 训练掩码 `action_mask` | 16 步、每步 7 个真实通道 | 形状为 `[B,40,132]`，逐元素指示有效监督范围 |
+| 无动作标签时的 `action_mask` | 16 个有效时间步 | 形状为 `[B,40]`，仅指示时间范围 |
 
-这里选择的是**已融合特征中的位置**。例如取非图像位置时，语言表示已经经过视觉语言主干和动作头的视觉语言自注意力。若调节间隔 $n$，每个偶数块在块号能被 $2n$ 整除时选非图像位置，其余选图像；设为 1 会让所有交叉注意力块都选非图像位置。[掩码与块分派](../../../lerobot/src/lerobot/policies/groot/action_head/cross_attention_dit.py#L342)
+### 1.2 多视角图像与语言指令
 
-## 机体编号怎样改变同一个动作
+多路相机图像先转换为 `uint8`，再分别按检查点指定的帧数对齐时间轴。帧数过多时保留最近几帧，帧数不足时在序列左侧复制首帧。各路图像沿视角轴堆叠为 `[B,T,V,H,W,3]`，其中 `T` 为帧数，`V` 为视角数，`H` 和 `W` 分别为图像高度与宽度（[时间对齐](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L1316)，[输入打包](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L1822)）。
 
-`embodiment_tag` 在打包时映射成 `[B]` 的整数编号。[内置映射](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L113)中 `libero_sim` 是 2，`new_embodiment` 是 10；检查点可提供自己的映射表。未匹配的键默认取 0，单次打包把同一编号填满批次。[编号生成](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L1947)和[分机体线性层](../../../lerobot/src/lerobot/policies/groot/groot_n1_7.py#L178)之间的关系是
+编码器按时间先后遍历各帧，在同一时刻按检查点规定的视角顺序排列图像。例如，主相机和腕部相机各提供两帧时，图像序列为 `主0、腕0、主1、腕1`。用户消息中的图像占位符与实际图像列表一一对应，任务指令置于全部图像之后。若训练时同时启用 Albumentations 和梯度计算，同一样本的所有时刻和视角共用一个随机裁剪窗口（[图像与消息排列](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L2062)）。
+
+> [!WARNING] 相机名称与视角顺序
+> 输入打包步骤 `GrootN17PackInputsStep` 允许用 `image2` 匹配 `wrist_image`。若仅部分名称匹配，处理器只保留匹配的相机；若全部失配，则告警并按名称的字母序使用全部相机。后一种情况下，即使图像张量形状正确，主相机与腕部相机的顺序也可能颠倒。检查点缺少目标尺寸时，处理器采用 `230×230` 裁剪和 `256×256` 目标尺寸（[相机匹配](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L1533)，[尺寸选择](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L1197)）。
+
+## 2. 模型结构与信息流
+
+### 2.1 视觉语言主干
+
+图像与任务指令经 Qwen 处理器编码，得到 `input_ids`、`attention_mask`、`pixel_values` 和 `image_grid_thw` 等输入。记包含图像 token 和补齐项的序列总长度为 $L$。Cosmos-Reason2-2B 主干默认保留语言解码器的前 16 层，动作头读取第 16 层在最终归一化之前的输出 `[B,L,2048]`，再施加 LayerNorm 和 4 层自注意力（[主干层数与冻结范围](../../../lerobot/src/lerobot/policies/groot/groot_n1_7.py#L311)）。
+
+> [!NOTE] 不同 Transformers 版本的特征与位置编号
+> 不同版本返回的最后一组隐藏状态可能位于最终归一化之前或之后。为保持动作头的输入一致，LeRobot 直接提取最后一个保留层的输出。Qwen3-VL 封装还会补全缺失的多模态 token 类型编号；若 RoPE 的位置编号只有时间、高度和宽度三行，则复制首行并置于最前，补出文本位置编号（[位置编号与特征提取](../../../lerobot/src/lerobot/policies/groot/groot_n1_7.py#L394)）。
+
+### 2.2 按本体选择的输入与输出投影
+
+同一组关节读数在不同本体上可能对应不同的姿态。为使共享网络能够区分这些输入，状态编码器根据样本 $b$ 的本体编号 $e_b$ 选择权重 $W_{e_b}$ 和偏置 $b_{e_b}$。记 $X_b$ 和 $Y_b$ 分别为输入与输出，$d_{\rm in}$ 和 $d_{\rm out}$ 为相应的特征维度。默认配置下，线性层从 32 组参数中选取一组，对该样本的所有时间步应用同一变换（[按本体选择参数的线性层](../../../lerobot/src/lerobot/policies/groot/groot_n1_7.py#L178)）：
 
 $$
 Y_b=X_bW_{e_b}+b_{e_b},\qquad
 W\in\mathbb R^{32\times d_{\rm in}\times d_{\rm out}}.
 $$
 
-例如状态编码器第一层从 `[32,132,1024]` 中按编号取矩阵。换一个编号，即使关节读数和视觉输入完全相同，投影也会改变。编号同时选择动作编码器和速度解码器的权重；中间的大型 DiT 共享。[[algorithms/vla/xvla|X-VLA]] 也按域选择两端投影，还把域软提示追加到共享序列中。
+例如，状态编码器第一层的权重形状为 `[32,132,1024]`。即使关节读数和图像完全相同，改变本体编号也会选用不同的投影矩阵。动作编码器与速度解码器同样按编号选择参数，中间的扩散 Transformer（DiT）由各本体共享。[[algorithms/vla/xvla|X-VLA]] 也按域选择输入与输出投影，并在共享序列中追加域软提示。
 
-| 默认路径 | 形状与运算 |
-|---|---|
-| 状态 | `[B,S]` 归一化、补零到 `[B,1,132]`，分机体 MLP 经 1024 维得到 `[B,1,1536]` |
-| 带噪动作 | `[B,40,132]` 投影至 1536 维，和同宽正弦时间编码拼接，经分机体投影、Swish、再投影，加动作位置嵌入 |
-| DiT | 拼接成 `[B,41,1536]`，32 个头各 48 维；时间还调制块内归一化，输出 `[B,41,1024]` |
-| 解码 | 分机体 MLP 输出 132 维，只取末 40 个位置作为速度 `[B,40,132]` |
+> [!NOTE] 本体编号的来源
+> 检查点可提供自己的编号映射表。内置映射中，`libero_sim` 对应 2，`new_embodiment` 对应 10。打包时，处理器将同一个编号写入形状为 `[B]` 的 `embodiment_id`，未匹配的标签默认取 0。因而标签拼写错误时，模型仍可完成矩阵运算，但选用的是编号 0 的参数（[内置映射](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L113)，[编号生成](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L1947)）。
 
-见[动作与时间编码](../../../lerobot/src/lerobot/policies/groot/groot_n1_7.py#L233)、[动作头构造](../../../lerobot/src/lerobot/policies/groot/groot_n1_7.py#L474)和[前向拼接](../../../lerobot/src/lerobot/policies/groot/groot_n1_7.py#L583)。处理器要求原始状态为二维，动作头又校验历史长度；直接把多帧状态堆到批次里会在这两处之一失败。状态丢弃也有两处：处理器可按检查点概率把整条输入状态置零；动作头训练时默认以 0.2 的概率清零编码后的状态特征。MLP 有偏置，两个操作的结果有区别。[输入状态处理](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L1843)
+动作编码器需要区分两种时间信息。流时间描述整段动作从噪声向示范轨迹演化的进度，同一块内的所有动作共享其正弦编码；动作位置嵌入则区分块内各步的先后次序。经过投影后，当前状态与带噪动作具有相同的特征维度，因而可以沿序列轴拼接。下表给出默认配置下的一次速度场求值过程（[动作与时间编码](../../../lerobot/src/lerobot/policies/groot/groot_n1_7.py#L233)，[动作头构造](../../../lerobot/src/lerobot/policies/groot/groot_n1_7.py#L474)，[特征拼接与解码](../../../lerobot/src/lerobot/policies/groot/groot_n1_7.py#L583)）。
 
-## 速度损失为什么只算 112 项
+| 阶段 | 张量形状变化 | 运算 |
+|---|---|---|
+| 状态编码 | `[B,1,132]` → `[B,1,1024]` → `[B,1,1536]` | 按本体选择两层 MLP 的参数，生成一个状态 token |
+| 动作与时间编码 | `[B,40,132]` → `[B,40,1536]` → `[B,40,3072]` | 将带噪动作投影至 1536 维，与 1536 维正弦时间编码拼接 |
+| 动作特征投影 | `[B,40,3072]` → `[B,40,1536]` | 依次进行线性投影、Swish 激活和第二次投影，再加上动作位置嵌入 |
+| 共享 DiT | `[B,41,1536]` → `[B,41,1024]` | 状态 token 在前，40 个动作 token 在后；32 个注意力头各为 48 维，流时间还调制块内归一化 |
+| 速度解码 | `[B,41,1024]` → `[B,41,132]` → `[B,40,132]` | 按本体选择 MLP 的参数，只保留末尾 40 个动作 token 的预测速度 |
 
-训练样本的时间索引由 `min(chunk_size, 机体动作长度)` 决定，读不到长度时用 40；`drop_n_last_frames` 取采样长度减一。[时间索引](../../../lerobot/src/lerobot/policies/groot/configuration_groot.py#L532)以外，打包器仍要处理短块：先归一化，再补时间和通道。令 $H_v$ 为输入长度、机体有效长度、打包长度三者的最小值，$D$ 为真实动作宽度，则
+> [!NOTE] 状态历史与训练时的状态丢弃
+> 处理器要求原始状态为二维张量，动作头还会检查状态历史长度，默认只接受一帧。直接堆叠多帧状态会在其中一处触发形状校验。训练时，处理器可按检查点指定的概率将整条输入状态置零，动作头则默认以 0.2 的概率将编码后的状态特征置零。由于 MLP 含偏置，零输入仍可能产生非零特征，两种丢弃方式并不等价（[输入状态处理](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L1843)）。
+
+### 2.3 自注意力与交叉注意力的交替
+
+状态与动作序列通过自注意力协调各步动作，通过交叉注意力读取图文特征。记 $P$ 为图文序列的有效掩码，$I$ 为图像掩码，即 token ID 等于图像 ID 时取真。默认的 `AlternateVLDiT` 包含 32 个块，`attend_text_every_n_blocks=2`。各块的查询均来自状态与动作序列，键和值的来源按下表循环变化（[掩码与注意力分配](../../../lerobot/src/lerobot/policies/groot/action_head/cross_attention_dit.py#L342)）。
+
+| 块号（从 0 开始） | 注意力类型 | 键和值的来源 |
+|---|---|---|
+| 0、4、8、… | 交叉注意力 | $P\land\neg I$，即指令及其他有效的非图像 token，包括特殊 token |
+| 1、3、5、… | 自注意力 | 当前的状态与动作序列 |
+| 2、6、10、… | 交叉注意力 | $P\land I$，即有效的图像 token |
+
+交叉注意力掩码筛选的是**已经融合的图文特征**。例如，第 0 块只读取非图像 token，但这些 token 经过视觉语言主干和动作头的自注意力后，也能携带图像信息。设 `attend_text_every_n_blocks` 的取值为 $n$，则在偶数块中，块号能被 $2n$ 整除的块读取非图像 token，其余块读取图像 token。当 $n=1$ 时，全部交叉注意力块都只读取非图像 token。
+
+## 3. 训练目标与损失细节
+
+### 3.1 有效时间步与动作通道
+
+补齐后的动作块中，只有真实动作通道在有效时间步上的取值参与监督。记 $H_v$ 为输入动作长度、本体有效长度和打包长度三者的最小值，$h$ 和 $d$ 分别为从 0 开始的时间步与通道索引。即使 $h<H_v$，若 `pad.time.action` 指示该步为补齐帧，也须排除整行；缺少该字段时使用 `action_horizon_is_pad`。三维训练掩码为（[掩码生成](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L1899)）：
 
 $$
 M_{bhd}=\mathbf1[h<H_v]\,\mathbf1[d<D]\,\mathbf1[\text{该时刻非补齐帧}].
 $$
 
-`pad.time.action` 或后备的 `action_horizon_is_pad` 会进一步关闭相应行。训练的 `action_mask` 是三维；无标签推理时构造的是二维时间掩码。[掩码生成](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L1899)
+### 3.2 流时间采样与速度场回归
 
-对每个样本抽 $u\sim\mathrm{Beta}(1.5,1)$，取 $t=0.999(1-u)$，将 $k=\lfloor1000t\rfloor$ 送入网络。记归一化动作是 $A$，独立高斯噪声是 $\epsilon$。本地明确传入 `NOISE_AT_ZERO`，对线性插值求导就得到训练标签：
+记归一化并补齐后的示范动作块为 $A$，与其同形状的独立标准高斯噪声为 $\epsilon$。每个样本独立抽取 $u\sim\mathrm{Beta}(1.5,1)$，令 $t=0.999(1-u)$，以连续时间 $t$ 构造插值，以离散时间桶编号 $k=\lfloor1000t\rfloor$ 作为网络输入。同一动作块内的各步共享一个 $t$，各通道的噪声独立采样（[流时间采样](../../../lerobot/src/lerobot/policies/groot/groot_n1_7.py#L565)）。
+
+LeRobot 对 GR00T 采用 `NOISE_AT_ZERO` 约定，令 $t=0$ 对应纯噪声，$t=1$ 对应示范动作。对两者之间的线性插值 $X_t$ 关于 $t$ 求导，即得目标速度 $v^*$。网络在图像、指令和状态的条件下预测速度，损失取全批有效标量上的均方误差。下式省略速度场 $v_\theta$ 的观测条件（[插值与速度方向](../../../lerobot/src/lerobot/policies/common/flow_matching.py#L246)）：
 
 $$
 X_t=(1-t)\epsilon+tA,\quad v^*=A-\epsilon,\quad
@@ -69,30 +112,101 @@ X_t=(1-t)\epsilon+tA,\quad v^*=A-\epsilon,\quad
 {\sum_{bhd}M_{bhd}+10^{-6}}.
 $$
 
-开头的单样本算例有 $16\times7=112$ 个受监督标量。若末两帧被标为补齐，则剩 98 个；其中一项误差为 2，其他误差为 0，损失约为 $4/98=0.04082$。分母在整个批次上求和，有效项多的样本权重更大。动作掩码乘在逐项平方误差上；DiT 的序列仍包含补齐位置，且插值会给这些位置加噪。[采时与损失](../../../lerobot/src/lerobot/policies/groot/groot_n1_7.py#L565) · [插值符号](../../../lerobot/src/lerobot/policies/common/flow_matching.py#L246)
+在第 1 节的 LIBERO 示例中，单个样本有 $16\times7=112$ 个受监督标量。若末两帧为补齐帧，有效标量数降至 $14\times7=98$。设其中一项速度误差为 2，其余均为 0，忽略分母中的微小常数，损失约为 $4/98=0.04082$。由于分母统计整个批次的有效标量数，包含更多有效时间步或动作通道的样本在总损失中占有更大的权重。
 
-默认微调冻结语言和视觉主干，更新状态/动作投影、位置嵌入、DiT 和视觉语言特征处理层。`tune_top_llm_layers` 可单独放开保留层的末几层。策略默认保留 FP32 参数，前向开启 BF16 自动混合精度；AdamW 预设学习率 $10^{-4}$，权重衰减 $10^{-5}$，偏置与归一化参数单独免衰减。[动作头解冻范围](../../../lerobot/src/lerobot/policies/groot/groot_n1_7.py#L531) · [参数分组](../../../lerobot/src/lerobot/policies/groot/modeling_groot.py#L131) · [优化器和预热](../../../lerobot/src/lerobot/policies/groot/configuration_groot.py#L503)
+> [!NOTE] 损失掩码与注意力掩码的区别
+> 动作掩码乘在逐元素平方误差上。补齐处的示范值虽然为零，插值后仍含有噪声，且相应的动作 token 仍参与 DiT 自注意力。因此，屏蔽末两帧的损失会改变监督项数，动作头在前向计算中处理的序列长度仍为 41。
 
-## 从四次积分到八步执行
+## 4. 推理与闭环执行
 
-`predict_action_chunk` 先过滤训练标签。`get_action` 只算一次视觉语言和状态特征，默认从 `[B,40,132]` 噪声起步，四次依次使用时间桶 0、250、500、750。每次重算带噪动作特征和 DiT，更新 $X\leftarrow X+\frac14 v_\theta$。外部传入的 `noise` 也须对应模型原生形状。把 `n_action_steps` 从 40 改为 8 会缩短返回块，积分仍在原生宽度和长度上进行。[特征复用与积分](../../../lerobot/src/lerobot/policies/groot/groot_n1_7.py#L654)
+### 4.1 特征复用与 Euler 积分
 
-开头的例子可以逐层还原：
+同一轮规划的各次积分使用相同的观测。整块预测接口 `predict_action_chunk` 先滤除训练标签，底层的 `get_action` 只计算一次图文特征和状态特征，随后在每个流时间步重新编码带噪动作并计算 DiT 输出。默认的四步显式 Euler 积分从噪声出发，将区间 $[0,1]$ 等分为四段，每次在区间左端求值并更新 $X\leftarrow X+\frac14 v_\theta$（[特征复用与积分](../../../lerobot/src/lerobot/policies/groot/groot_n1_7.py#L654)）。
 
-1. [预测长度上界](../../../lerobot/src/lerobot/policies/groot/modeling_groot.py#L325)取可用长度、检查点动作长度、`chunk_size`、`n_action_steps` 的最小值，得到 16。[策略切片](../../../lerobot/src/lerobot/policies/groot/modeling_groot.py#L534)再取 `output_features[action]` 指定的前 7 维。
-2. [执行长度](../../../lerobot/src/lerobot/policies/groot/configuration_groot.py#L188)在读到 `libero_sim` 的检查点长度后再限制为至多 8，`select_action` 入队 8 步并逐次弹出。若只给出机体名而读不到 `delta_indices`，这里没有 8 步上界。
-3. 原生解码器按检查点组序反归一化；`action_decode_transform=auto` 对 `libero_sim` 启用[标量夹爪变换](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L2244) $g'=-\operatorname{sign}(2g-1)$。所以 $0.2,0.5,0.8$ 分别得到 $+1,0,-1$。若上层已转换，显式 `none` 可关掉这一步。
+```text
+predict_action_chunk(预处理后的批次, noise=None):
+    滤除动作标签，保留观测、本体编号与时间掩码
+    图文特征 ← 视觉语言主干、LayerNorm 与图文自注意力的输出
+    状态特征 ← 按本体编号编码当前状态
+    X ← 外部传入的 noise 或新采样的标准高斯噪声 [B,40,132]
+    for k in [0, 250, 500, 750]:
+        动作特征 ← 按本体编号编码 X 与时间桶 k，再加动作位置嵌入
+        隐藏状态 ← DiT(拼接状态特征与动作特征, 图文特征, k)
+        v ← 按本体编号解码隐藏状态，取末尾 40 步
+        X ← X + v / 4
+    return X[:, :预测返回长度, :D]
+```
 
-接入 [[algorithms/control/rtc|实时分块]] 时，上一块尾部可以初始化本块前缀。冻结长度取延迟步数并夹到重叠长度内；冻结段速度乘 0，过渡段按 $(1-e^{-rs})/(1-e^{-r})$ 逐步放开，默认 $r=6$。包装器把跨批次、跨通道均为零的尾行当作补齐移除，真实全零尾动作也会被截掉。[前缀构造](../../../lerobot/src/lerobot/policies/groot/modeling_groot.py#L408) · [速度权重](../../../lerobot/src/lerobot/policies/groot/groot_n1_7.py#L675)
+### 4.2 预测长度、执行步数与环境动作
 
-## 反例：相对动作逐步解码会换掉参考点
+积分完成后，策略取模型可用步数、检查点规定的本体动作长度、`chunk_size` 和 `n_action_steps` 的最小值作为返回长度，再按 `output_features[action]` 指定的动作维度截取前 $D$ 个通道。延续 LIBERO 示例，取 `chunk_size=n_action_steps=40`，并采用绝对动作。下表区分整块预测、同步执行与环境解码三个阶段（[预测长度上界](../../../lerobot/src/lerobot/policies/groot/modeling_groot.py#L325)，[策略切片](../../../lerobot/src/lerobot/policies/groot/modeling_groot.py#L534)）。
 
-假设预测时关节读数为 10，未来目标为 11、13。原生 `non_eef` 相对动作是 `[1,3]`，两项都相对 10。若执行第一步后改用新读数 11 解码第二项，就会得到 14；若第二步的统计范围也沿用第一步，还会多出一次尺度偏差。
+| 阶段 | 计算与选择规则 | 输出 |
+|---|---|---|
+| 整块预测 | 从 40 步中保留 $\min(40,16,40,40)=16$ 步，每步保留前 7 维 | `predict_action_chunk` 返回 `[B,16,7]` |
+| 同步执行 | 队列为空时，`select_action` 将预测块的前 8 步入队；队列耗尽后重新规划 | 每个控制周期弹出一步 `[B,7]` |
+| 环境解码 | 按检查点的动作组顺序反归一化，再转换第 7 维的标量夹爪命令 | 每个样本得到 7 维环境动作 |
 
-原生训练按组减去当前原始状态，以每个未来时刻自己的 `min/max` 映射到 $[-1,1]$。即使启用 `use_percentiles`，[动作统计选择器](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L2203)也只对绝对动作组选 `q01/q99`。例如可通过 `relative_exclude_joints` 保留绝对夹爪，同时按未来步归一化各关节差值。[按组转换和归一化](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L1616)
+若将 `n_action_steps` 从 40 改为 8，返回块缩短为 `[B,8,7]`，本例中同步队列的重规划间隔仍为 8 步。由于切片发生在积分之后，四次速度场求值仍然覆盖全部 40 步、每步 132 维。相应地，外部传入的 `noise` 也须与模型的原生形状 `[B,40,132]` 一致。
 
-没有可用检查点统计时，工厂会尝试用保留时间轴的相对统计或从数据集计算。原生分组还需[数据集中的动作通道名](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L969)。[统计计算](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L643)遇到包含补齐帧的块会整块剔除，每个未来时刻至少要有两个有效样本。已有绝对统计且启用相对动作时，通用回退路径会以绝对统计缩放差值并告警。[统计来源](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L1120) · [回退条件](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L1232)
+> [!WARNING] LIBERO 的执行上限与夹爪符号
+> 1. **执行步数**：只有从检查点读到 `libero_sim` 的有效动作长度后，策略才将同步执行步数进一步限制为至多 8 步。若仅指定本体标签而无法读取 `delta_indices`，这项上限不生效（[执行长度](../../../lerobot/src/lerobot/policies/groot/configuration_groot.py#L188)）。
+> 2. **夹爪命令**：`action_decode_transform=auto` 对 `libero_sim` 启用变换 $g'=-\operatorname{sign}(2g-1)$。反归一化后的夹爪值 $g$ 取 $0.2,0.5,0.8$ 时，环境分别收到 $+1,0,-1$。若上层已完成转换，应显式设置 `none`，避免重复变换（[标量夹爪变换](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L2244)）。
 
-正确顺序是：预处理观测并缓存原始状态 → `predict_action_chunk` → 立即对三维整块做后处理 → 排队执行绝对动作。`use_relative_actions=True` 时，[`select_action`](../../../lerobot/src/lerobot/policies/groot/modeling_groot.py#L547)直接拒绝调用，[原生 RTC 前缀](../../../lerobot/src/lerobot/policies/groot/modeling_groot.py#L377)也停用。原生相对解码器会拒绝二维输入，缺少匹配的原始状态也会报错。另一个边界在训练与部署之间：训练转换只接受 `non_eef` 相对组；[解码器](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L2366)还支持 `eef` 的 `xyz+rot6d`，通过[齐次矩阵相乘](../../../lerobot/src/lerobot/policies/groot/utils.py#L209)恢复绝对位姿。
+### 4.3 实时分块中的重叠区间
 
-新机体若能明确提供关节顺序、相机顺序及分组统计，这条路径能复用共享动作模型。接入时优先核对上述三个顺序和编号，再调整采样步数。外部依赖见 [`groot` 可选组](../../../lerobot/pyproject.toml#L237)：Transformers、Diffusers、dm-tree、数据集支持等；请求 FlashAttention 2 且导入失败时，[主干回退到 SDPA](../../../lerobot/src/lerobot/policies/groot/groot_n1_7.py#L277)。本地实现与处理器都随 LeRobot 提供，迁移旧模型时可对照 [N1.5 移除说明](../../../lerobot/docs/source/groot.mdx#L8)。
+采用 [[algorithms/control/rtc|实时分块]]（RTC）时，上一块尚未执行的尾部可用于初始化新块的前缀。推理延迟覆盖的动作在新块生成期间仍按原计划执行，因此重叠区间的前几步须保持不变。冻结步数取推理延迟对应的步数，并限制在 0 与重叠长度之间。积分时，各步的预测速度先乘以下表中的权重，再用于更新动作（[前缀构造](../../../lerobot/src/lerobot/policies/groot/modeling_groot.py#L408)，[速度权重](../../../lerobot/src/lerobot/policies/groot/groot_n1_7.py#L675)）。
+
+| 区间 | 速度权重 | 对轨迹的作用 |
+|---|---|---|
+| 冻结段 | 0 | 保留上一块对应的动作 |
+| 重叠区间的其余部分 | $(1-e^{-rs})/(1-e^{-r})$ | $s$ 依次取 0 与 1 之间的等距内点，$r$ 为 `rtc_ramp_rate`，默认 $r=6$；越靠后的动作允许越大的修正 |
+| 重叠区间之后 | 1 | 按完整的预测速度更新 |
+
+> [!WARNING] 全零尾部动作的截断
+> 为去除通用 RTC 接口补齐的尾行，策略在每个时间步检查整个批次的所有动作通道，只保留截至最后一个非零时间步的前缀。若真实轨迹恰好以全零动作结束，这些动作也会被截去；若剩余动作全部为零，本次推理将不使用重叠前缀。
+
+## 5. 实现细节与跨本体迁移
+
+### 5.1 相对动作的参照状态与分步统计量
+
+在原生 `non_eef` 相对动作组中，整段轨迹的各步都以**预测时刻的关节读数**为参照。设预测时读数为 10，随后两步的绝对目标为 11 和 13，则相对动作是 `[1,3]`。若第一步执行后将参照读数更新为 11，第二步便会解码为 $11+3=14$，偏离原目标 13。若还把第二步当作新动作块的首步，反归一化时就会误用第一步的统计范围，进一步引入尺度偏差。
+
+训练时，各相对动作组先减去对应组的当前原始状态，再用每个未来时间步各自的 `min/max` 将差值映射到 $[-1,1]$。即使启用 `use_percentiles`，也只有绝对动作组使用 `q01/q99`。例如，通过 `relative_exclude_joints` 将夹爪排除在相对转换之外，即可保留绝对夹爪命令，同时按时间步归一化各关节的差值（[分组转换与归一化](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L1616)，[动作统计量选择](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L2203)）。
+
+为同时保留参照状态与块内时间索引，推理时应在下一次观测预处理之前完成整块解码。原生相对动作解码器要求三维输入，若输入为二维单步动作，或缓存中缺少与动作组匹配的原始状态，解码将报错。训练端的相对转换只接受 `non_eef` 组；解码端还支持 `eef` 组的 `xyz+rot6d` 表示，此时按“参照位姿矩阵 × 相对变换矩阵”的顺序将两个齐次矩阵相乘，恢复绝对位姿（[相对动作解码](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L2366)，[齐次矩阵相乘](../../../lerobot/src/lerobot/policies/groot/utils.py#L209)）。
+
+```text
+预处理当前观测，缓存归一化前的原始状态
+相对动作块 ← predict_action_chunk(预处理后的观测)
+绝对动作块 ← 立即对三维动作块按组、按时间步反归一化，并用缓存状态还原目标
+将解码后的绝对动作入队，按控制周期逐步执行
+```
+
+> [!WARNING] 相对动作的单步执行与 RTC 限制
+> `use_relative_actions=True` 时，调用 `select_action` 会报错。上一块剩余的归一化差值仍以原观测为参照，且各步使用的统计量与新块前缀所需的统计量可能不同。直接复用这些差值会改变动作的物理含义，因此策略也会停用原生 RTC 前缀（[单步执行接口](../../../lerobot/src/lerobot/policies/groot/modeling_groot.py#L547)，[相对动作的 RTC 处理](../../../lerobot/src/lerobot/policies/groot/modeling_groot.py#L377)）。
+
+### 5.2 相对动作统计量的来源
+
+当检查点中没有可用的统计量时，处理器优先使用保留时间轴的相对动作统计量，必要时从数据集重新计算。构造原生动作分组还需要数据集中的动作通道名，以便识别各关节及保留绝对表示的通道。统计量估计与训练损失对补齐帧的处理不同：只要一个动作块含有补齐帧，统计时就剔除整块，且每个未来时间步至少需要两个有效样本（[统计来源](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L1120)，[通道名与分组](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L969)，[有效样本筛选](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L643)）。
+
+> [!WARNING] 用绝对动作统计量缩放相对差值
+> 若检查点已有绝对动作统计量，启用相对动作后又没有可用的原生相对动作配置，处理器会告警并采用通用回退路径。此时关节目标虽已转换为差值，归一化仍使用绝对动作的统计范围，因而与按未来时间步分别缩放差值的结果不同（[回退条件](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L1232)）。
+
+### 5.3 检查点加载与微调范围
+
+原始模型通过 `base_model_path` 加载，配置中带有 `type` 字段的 LeRobot 检查点则按已保存的策略恢复，并重新连接输入打包与动作解码步骤。模型加载器可以从 Hub 下载权重，原始处理器却按配置给出的本地路径读取第 1 节列出的三个文件。若使用 Hub 标识符与本地目录时得到的动作长度或幅值不同，应先检查处理器是否读到了相应本体的配置和统计量（[权重加载](../../../lerobot/src/lerobot/policies/groot/groot_n1_7.py#L919)，[处理器恢复与重新连接](../../../lerobot/src/lerobot/policies/groot/processor_groot.py#L474)）。
+
+> [!NOTE] N1.5 配置迁移与可选依赖
+> 版本识别会检查模型名称、架构等字段。LeRobot 0.7.2 拒绝加载识别为 N1.5 或含旧版 Eagle 主干特征的检查点。复用旧命令时，初始化过程会将 `chunk_size=50`、`max_action_dim=32` 等旧默认值分别映射为 40 和 132（[版本识别](../../../lerobot/src/lerobot/policies/groot/configuration_groot.py#L216)，[初始化迁移](../../../lerobot/src/lerobot/policies/groot/configuration_groot.py#L410)，[N1.5 移除说明](../../../lerobot/docs/source/groot.mdx#L8)）。
+>
+> 模型与处理器均随 LeRobot 提供，`groot` 可选依赖组包含 Transformers、Diffusers、dm-tree 和数据集支持等。若请求 FlashAttention 2 而相应模块导入失败，视觉语言主干会回退到 SDPA（[可选依赖](../../../lerobot/pyproject.toml#L237)，[注意力实现选择](../../../lerobot/src/lerobot/policies/groot/groot_n1_7.py#L277)）。
+
+新本体可通过专用的输入与输出投影复用共享动作模型。接入时应先核对本体编号、关节顺序、相机顺序及各动作组与统计量的对应关系，再调整采样步数。策略在装配模型时传入微调与采样选项，其中 `num_inference_timesteps` 和 `rtc_ramp_rate` 仅在显式设置时覆盖检查点的值。默认微调范围与优化设置如下（[动作头训练参数](../../../lerobot/src/lerobot/policies/groot/groot_n1_7.py#L531)，[参数分组](../../../lerobot/src/lerobot/policies/groot/modeling_groot.py#L131)，[优化器与预热](../../../lerobot/src/lerobot/policies/groot/configuration_groot.py#L503)）。
+
+| 项目 | 默认设置 | 可调范围或作用 |
+|---|---|---|
+| 视觉与语言主干 | 冻结 | `tune_top_llm_layers` 可单独解冻语言解码器所保留的最后几层 |
+| 动作头 | 更新状态与动作投影、速度解码器、位置嵌入、DiT 及图文特征处理层 | `tune_projector`、`tune_diffusion_model` 和 `tune_vlln` 分别控制投影层、DiT 和图文特征处理层的训练 |
+| 计算精度 | FP32 参数，前向启用 BF16 自动混合精度 | 保留参数精度，降低前向激活的显存占用 |
+| AdamW | 学习率 $10^{-4}$，权重衰减 $10^{-5}$ | 偏置与归一化参数单独分组，权重衰减为 0 |
