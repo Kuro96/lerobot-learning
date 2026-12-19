@@ -1,56 +1,73 @@
-# 从损失到权重：学习率、混合精度、随机舍入与 EMA
-[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/training/index|方法卷]] · [[algorithms/training/adaptation|下一章：冻结与适配]]
+# 训练优化：学习率调度、混合精度、随机舍入与 EMA
 
-假设一个权重当前为 1，优化器准备把它调小 $3\times10^{-6}$。若权重存储为 bfloat16，按最近值舍入后它还会是 1。再看一组梯度：若把损失放大 65,536 倍，原来正常的数值可能溢出，整个更新被跳过。两种情况下权重看起来都没动，但一次发生在写回，另一次发生在更新之前。提高损失缩放比例只会作用于其中一条路径。
+[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/training/index|数据、优化与微调卷]] · [[algorithms/training/adaptation|下一章：冻结与适配]]
 
-本文沿 [`update_policy`](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L217) 研究一次更新，从可训练参数的选择走到权重写回，再看哪些权重参与评估。模型如何组织输入和计算任务损失，见 [[architecture/training|训练主循环]]；哪些对象必须一起恢复，见 [[architecture/checkpoints|检查点与续训]]。
+策略训练通过反向传播计算任务损失的梯度，优化器再结合历史梯度与各参数组的学习率，确定参数的更新方向和幅度。低精度训练中，损失缩放用于减轻反向传播时的小梯度下溢，随机舍入与误差补偿则用于保留写回权重时可能丢失的微小位移。在 LeRobot 0.7.2 的离线训练入口 `update_policy` 中，学习率按微批调度，指数移动平均（EMA）仅在训练器判定更新成功后递推（[lerobot_train.py#L217](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L217)）。
 
-## 给每一个“步”标上单位
+## 1. 梯度累积与更新计数
 
-用 $s$ 表示已经消费的微批数，$K$ 是每次累积的批数，$u$ 是训练器判定成功的优化器更新数，$t_i$ 是第 $i$ 个参数实际参加更新的次数。从空梯度开始连续训练，若同步时缩放器总共跳过 $q$ 次更新，则有
+每个进程在一次前向和反向传播中处理的样本构成一个微批。设每个进程已处理 $s$ 个微批，每累积 $K$ 个微批同步一次梯度，损失缩放器在同步时共跳过 $q$ 次更新。记训练器判定成功的更新次数为 $u$，第 $i$ 个参数实际参与更新的次数为 $t_i$。从空梯度开始连续训练时，三种计数满足：
 
 $$
 u=\lfloor s/K\rfloor-q,\qquad t_i\leq u.
 $$
 
-例如每进程 8 条样本，4 个进程，$K=3$，第 6 批溢出。到第 12 批，名义消费 384 条，成功更新 3 次。若一个条件专家只有两次带梯度参与，按参数独立记步的优化器对它做第二次偏差修正。若 `grad` 是全零张量，优化器仍可能更新历史矩；若 `grad is None`，Praxis AdamW 则跳过该参数。
+以 4 个进程、每进程批大小为 8、$K=3$ 为例，每次同步汇总 96 条样本的梯度。处理完第 12 个微批时，名义样本数为 $12\times4\times8=384$。若仅第 6 个微批发生溢出，4 次同步中有 3 次更新成功。若某个条件专家只在其中两次获得梯度，按参数计步的优化器此时对它做第 2 次偏差修正。
 
-下面是训练器对状态的操作顺序，省略计时和日志。`prepared` 指通过 `accelerator.prepare` 的对象；累积中间步由该包装器保留梯度。
+训练器对每个微批都调用优化器的 `step` 和 `zero_grad`，由包装器在同步前保留累积梯度。设置 `step_scheduler_with_optimizer=False` 后，训练器独立推进学习率调度器（[accelerator.py#L413](../../../lerobot/src/lerobot/configs/accelerator.py#L413)）。下列伪代码用 `prepared` 表示经 `accelerator.prepare` 包装的对象，输入的组织与损失计算见 [[architecture/training|训练主循环]]。
 
 ```text
-每个微批：
-    在累积上下文和自动精度范围内计算局部标量损失
-    backward(loss)                 # 累积缩放及 fp16 损失缩放由引擎处理
-    若到同步点且裁剪阈值为正：按全局范数裁剪
-    prepared_optimizer.step()
-    prepared_optimizer.zero_grad()
-    skipped ← 同步点 且 本次溢出跳过
-    若有调度器：调度器前进一步
-    若到同步点且未跳过：
-        若模型有 update：更新模型自己的状态
-        若启用 EMA：将本次参数混入平均值
+对每个微批：
+    在梯度累积上下文中：
+        在自动混合精度上下文中计算局部标量损失 loss
+        backward(loss)                    # 引擎处理累积步数折算与 fp16 损失缩放
+        若到达同步点且裁剪阈值为正：按全局范数裁剪梯度
+        prepared_optimizer.step()
+        prepared_optimizer.zero_grad()
+        skipped ← 到达同步点 且 缩放器报告溢出
+        若有学习率调度器：推进一个微批
+    若到达同步点且 skipped 为假：
+        若模型实现了 update()：更新模型内部状态
+        若启用 EMA：用当前参数更新平均值
 ```
 
-[`step_scheduler_with_optimizer=False`](../../../lerobot/src/lerobot/configs/accelerator.py#L413)让脚本自己安排调度。用 $\lambda(s)$ 表示学习率倍率，令新训练开始时的倍率为 $\lambda(0)$。第 3 个微批结束时第一次可能执行的更新使用 $\lambda(2)$，随后调度器切到 $\lambda(3)$。[日志读取的是切换之后第 0 组的学习率](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L283)，再按日志窗口平均。用日志曲线重演一次参数更新时，要把窗口、组号和这个一步差都还原出来。
+> [!NOTE] 更新时的学习率与日志读数
+> 记已处理 $s$ 个微批时的学习率倍率为 $\lambda(s)$，新训练从 $\lambda(0)$ 开始。上例中第 3 个微批结束时，首次更新使用 $\lambda(2)$，随后调度器切换到 $\lambda(3)$。日志读取切换后第 0 组的学习率，再按窗口求均值。还原某次更新时需同时对齐组号、微批位置和日志窗口（[lerobot_train.py#L283](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L283)）。
 
-## 优化器看到的是怎样一组参数
+## 2. 参数分组与优化器预设
 
-[`TrainPipelineConfig.validate`](../../../lerobot/src/lerobot/configs/train.py#L368)默认在新训练时采用训练对象提供的优化器和调度器预设。此时改顶层 `optimizer` 字段，可能在校验中被预设替换。续训沿用恢复出来的配置；显式关闭 `use_policy_training_preset` 时，两份配置都要给齐。还有一个更深的差别：[工厂](../../../lerobot/src/lerobot/optim/factory.py#L41)随之从 `policy.get_optim_params()` 切换为 `policy.parameters()`。这会同时改变参数分组。
+优化器只更新它持有且满足更新条件的参数，参数分组决定哪些权重共享学习率和衰减系数。新训练默认启用 `use_policy_training_preset`，配置校验时 `TrainPipelineConfig.validate` 用训练对象的优化器和调度器预设替换顶层配置，因此单独修改 `optimizer` 可能无效。续训时则沿用恢复的配置（[train.py#L368](../../../lerobot/src/lerobot/configs/train.py#L368)）。
 
-| 参数入口 | 如何交给优化器 | 调整时最容易忽略的量 |
+启用预设时，优化器从 `policy.get_optim_params()` 取得参数，策略可以按组件分组或保留参数名。关闭预设后，训练器要求同时指定优化器和调度器，并改用 `policy.parameters()` 提供普通参数序列。此时即使优化器类型相同，原先由策略指定的分组也可能消失（[factory.py#L41](../../../lerobot/src/lerobot/optim/factory.py#L41)）。
+
+| 参数的组织形式 | 优化器的构造方式 | 对更新的影响 |
 |---|---|---|
-| 普通参数序列 | 共享基础学习率、衰减和矩配置 | 只有被优化器持有且满足更新条件的参数才会变化 |
-| 带 `params` 的组列表 | 每组可覆盖学习率或权重衰减 | 调度器可以按组序号选不同曲线 |
-| 参数名到参数的字典 | XVLA 根据名字决定组别 | 改名、冻结或空组会改变组成员和第 0 组含义 |
-| 组件名到参数序列的字典 | `MultiAdamConfig` 返回多个独立优化器 | 更新频率与损失由使用方分别控制 |
+| 普通参数序列 | 所有参数归入同一组 | 共享基础学习率、权重衰减和动量或矩估计的超参数 |
+| 含 `params` 的参数组列表 | 各组分别指定学习率或权重衰减 | 调度器可按组序号选择不同曲线 |
+| 参数名到参数的字典 | XVLA 按名称匹配可训练参数 | 改名或冻结参数可能改变组成员，空组会被移除 |
+| 组件名到参数序列的字典 | `MultiAdamConfig` 为每个组件构造独立的 Adam，组内 `eps` 默认取 $10^{-5}$ | 调用方分别控制各组件的损失与更新频率（[optimizers.py#L270](../../../lerobot/src/lerobot/optim/optimizers.py#L270)） |
 
-[ACT](../../../lerobot/src/lerobot/policies/act/modeling_act.py#L75)先分出其他参数与 `model.backbone`，后者指定 `optimizer_lr_backbone`。两者[默认都是 $10^{-5}$](../../../lerobot/src/lerobot/policies/act/configuration_act.py#L125)，使用 AdamW、衰减 $10^{-4}$，调度器预设为 `None`。这解释了为什么预设路径可以保持恒定学习率，而关闭预设后只填一个 AdamW 配置会被校验拦截。
+常用优化器的配置类给出基础默认值，策略预设可以按任务覆盖这些值。下表以 ACT 和 XVLA 为例，列出预设与通用配置的差异。表中的裁剪阈值由训练器使用，构造通用优化器时会从传入的参数中移除 `grad_clip_norm`（[optimizers.py#L91](../../../lerobot/src/lerobot/optim/optimizers.py#L91)）。
 
-[`MultiAdamConfig`](../../../lerobot/src/lerobot/optim/optimizers.py#L270)按组件构造多个 Adam，组内未指定 `eps` 时取 $10^{-5}$。离线 `update_policy` 直接操作单个优化器的 `step`、`zero_grad` 和 `param_groups`，分片校验也明确拒绝多优化器。要看真正分开更新的例子，可以读 [SAC 自己的优化器工厂](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L463)和[各损失的更新分支](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L224)。高斯策略的[预设说明](../../../lerobot/src/lerobot/policies/gaussian_actor/configuration_gaussian_actor.py#L181)也注明了这条独立路径。
+| 配置来源 | 基础学习率 | 动量或矩系数 | 权重衰减 | 裁剪阈值 |
+|---|---:|---|---:|---:|
+| `SGDConfig` | $10^{-3}$ | 动量为 0 | 0 | 10 |
+| `AdamConfig` | $10^{-3}$ | $(0.9,0.999)$ | 0 | 10 |
+| `AdamWConfig` | $10^{-3}$ | $(0.9,0.999)$ | $10^{-2}$ | 10 |
+| ACT 的 AdamW 预设（[configuration_act.py#L125](../../../lerobot/src/lerobot/policies/act/configuration_act.py#L125)） | 两组均为 $10^{-5}$ | $(0.9,0.999)$ | $10^{-4}$ | 10 |
+| XVLA 的 AdamW 预设（[configuration_xvla.py#L142](../../../lerobot/src/lerobot/policies/xvla/configuration_xvla.py#L142)） | $10^{-4}$ | $(0.9,0.99)$ | 0 | 10 |
 
-## 梯度、动量和权重衰减怎样合成一次更新
+> [!NOTE] ACT 的恒定学习率
+> ACT 把 `model.backbone` 以外的可训练参数放入第 0 组，视觉主干单列为第 1 组，学习率由 `optimizer_lr_backbone` 指定。调度器预设为 `None`，两组均保持各自的初始学习率。若关闭预设后只提供 AdamW 配置，训练校验会因缺少调度器配置而报错（[modeling_act.py#L75](../../../lerobot/src/lerobot/policies/act/modeling_act.py#L75)）。
 
-考虑每个进程局部批量相同、损失取样本均值的情形。$P$ 个进程各累积 $K$ 批，记每批的局部标量为 $L_{r,j}$，则同步后的梯度和裁剪结果可写为
+> [!NOTE] 多个参数组与多个优化器
+> 离线训练的 `update_policy` 直接使用单个优化器的 `step`、`zero_grad` 和 `param_groups`，分片训练的配置校验也会拒绝多优化器配置。SAC 有独立的优化器构造入口，各项损失分别触发相应的更新，高斯策略的预设也注明了这一调用路径（[sac_algorithm.py#L463](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L463)，[sac_algorithm.py#L224](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L224)，[configuration_gaussian_actor.py#L181](../../../lerobot/src/lerobot/policies/gaussian_actor/configuration_gaussian_actor.py#L181)）。
+
+## 3. 梯度裁剪、矩估计与权重衰减
+
+### 3.1 同步后的全局范数裁剪
+
+设 $P$ 个进程的局部批大小相同，进程 $r$ 在第 $j$ 个微批上计算的损失 $L_{r,j}$ 为样本损失的均值。各微批在总体均值中所占的权重相同，因此可先对所有微批的梯度求平均，再按全体参数 $\theta$ 的梯度范数统一缩放。记同步后的梯度为 $g$，裁剪阈值为 $c>0$，分母中的 $\epsilon_c$ 用于避免除零，则裁剪后的梯度 $\tilde g$ 为：
 
 $$
 g=\frac1{PK}\sum_{r=1}^{P}\sum_{j=1}^{K}\nabla_\theta L_{r,j},
@@ -58,11 +75,13 @@ g=\frac1{PK}\sum_{r=1}^{P}\sum_{j=1}^{K}\nabla_\theta L_{r,j},
 \tilde g=g\min\left(1,\frac{c}{\lVert g\rVert_2+\epsilon_c}\right).
 $$
 
-上式第二项只针对阈值 $c>0$，$\epsilon_c$ 表示数值保护。脚本在同步点调用[全参数裁剪](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L265)，其余时候跳过。先裁剪单批会改变优化目标：两个等大微批只含一个标量梯度，值为 10 与 $-2$，先平均得 4，再按阈值 1 裁剪得 1；各自先裁剪到 1 与 $-1$ 再平均就成了 0。
+裁剪系数随梯度范数而变，因此交换裁剪与求平均的顺序可能改变更新方向。设两个等大微批的标量梯度分别为 10 和 $-2$，忽略数值保护项。先求平均得到 4，再按阈值 1 裁剪，结果为 1；若分别裁剪为 1 和 $-1$ 再求平均，结果为 0。训练器仅在同步点且阈值为正时，对全体参数执行裁剪（[lerobot_train.py#L265](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L265)）。
 
-[`SGDConfig`、`AdamConfig`、`AdamWConfig`](../../../lerobot/src/lerobot/optim/optimizers.py#L91)构造前都删去 `grad_clip_norm`，因为裁剪已经由训练器管理。三者配置类的基础学习率均为 $10^{-3}$，裁剪阈值均为 10；实际策略预设经常会覆盖它们。SGD 默认动量为零，此时无衰减的更新为 $\theta\leftarrow\theta-\eta\tilde g$。带动量时，过去的方向也会参与当前位移。
+### 3.2 SGD 的动量与 Adam 的偏差修正
 
-对 [Adam](https://arxiv.org/abs/1412.6980)，先考虑无衰减、从零矩开始的一个参数。令 $h_t$ 为进入矩估计的梯度，逐元素计算
+记当前参数组的学习率为 $\eta$。在动量和权重衰减均为零时，SGD 直接沿负梯度更新，即 $\theta\leftarrow\theta-\eta\tilde g$。引入动量后，过去的梯度也参与当前方向的估计。[Adam](https://arxiv.org/abs/1412.6980) 进一步利用梯度的二阶原点矩，按各分量历史梯度的大小调节步长。
+
+以第 $i$ 个参数为例，令 $t=t_i$，记第 $t$ 次进入矩估计的梯度为 $h_t$。一阶矩 $m_t$ 与二阶矩 $v_t$ 从零开始，分别以 $\beta_1$ 和 $\beta_2$ 为衰减系数。为消除零初始化引入的偏差，先对两个矩分别作修正，再用二阶矩估计的平方根和数值保护项 $\epsilon$ 归一化一阶矩，逐元素得到更新方向 $d_t$：
 
 $$
 \begin{aligned}
@@ -74,37 +93,47 @@ d_t&=\hat m_t/(\sqrt{\hat v_t}+\epsilon).
 \end{aligned}
 $$
 
-若 $h_t$ 恒为 $h$，几何级数给出 $m_t=(1-\beta_1^t)h$，因此第一次修正后就能恢复 $h$；二阶矩同理。两项修正使用的 $t$ 必须与这个参数积累历史的次数匹配。初始 $\tilde g=0.2$，$\beta_1=0.9,\beta_2=0.999$ 时，$m_1=0.02,v_1=0.00004$，修正后 $d_1\approx1$。所以把损失乘十，在 Adam 的第一次更新中未必把位移也乘十；裁剪阈值、$\epsilon$、过去的矩和不同分量的比例都会改变结果。
+若 $h_t$ 恒为 $h$，对几何级数求和可得 $m_t=(1-\beta_1^t)h$，因此第一次修正就能恢复 $h$，二阶矩同理。分母中的指数 $t$ 必须与该参数累积历史的次数一致。例如第 1 节中的条件专家只参与了两次更新，若用训练器的计数 3 代替 2，两个修正分母都会偏大。
 
-[AdamW](https://arxiv.org/abs/1711.05101)把权重衰减从矩估计里分离。用 $\rho$ 表示衰减，$\eta$ 表示当前组的学习率，常见耦合方式将 $h_t=\tilde g_t+\rho\theta_{t-1}$ 送入上式；AdamW 使用 $h_t=\tilde g_t$，再计算
+设首次更新没有权重衰减，$\tilde g=0.2$，$\beta_1=0.9,\beta_2=0.999$，则 $m_1=0.02,v_1=0.00004$，修正后 $d_1\approx1$。此时把损失放大 10 倍，分子和分母中的梯度尺度近似相消，位移不会随之放大 10 倍。一般情况下，裁剪阈值、$\epsilon$、历史矩以及各梯度分量的相对大小都会影响位移。
+
+> [!NOTE] 零梯度与缺失梯度
+> 即使 `grad` 是全零张量，历史矩仍会按各自的衰减系数递推，先前积累的动量也可能使权重继续变化。若 `grad is None`，Praxis AdamW 会跳过该参数，其更新计数和两个矩均保持原值。分析条件专家的偏差修正时，应检查该参数实际参与更新的次数。
+
+### 3.3 AdamW 的解耦衰减与 XVLA 的分组倍率
+
+权重衰减的作用取决于它是否参与矩估计。记衰减系数为 $\rho$，常见的耦合方式将 $h_t=\tilde g_t+\rho\theta_{t-1}$ 代入上式，衰减项也会受到历史矩的归一化。[AdamW](https://arxiv.org/abs/1711.05101) 将两项分开处理：用 $h_t=\tilde g_t$ 估计更新方向，同时按学习率和衰减系数的乘积收缩原权重：
 
 $$
 \theta_t=(1-\eta\rho)\theta_{t-1}-\eta d_t.
 $$
 
-设首次更新有显式零梯度，$\theta_0=2,\rho=0.1,\eta=0.01$。耦合方式把 0.2 送入矩，得到约 1.99；解耦方式矩仍为零，权重变成 1.998。这个算例还说明“小学习率组”在解耦衰减下会自然获得更小的每步收缩量。
+设首次更新的梯度为显式零张量，$\theta_0=2,\rho=0.1,\eta=0.01$。耦合方式将 0.2 计入矩估计，归一化后的方向约为 1，更新后权重约为 1.99。解耦方式下两个矩仍为零，权重仅按比例收缩，得到 1.998。因此，在衰减系数相同的情况下，学习率较小的组每步收缩的比例也较小。
 
-### XVLA：十倍学习率差可能对应百倍收缩差
+XVLA 按名称划分可训练参数。`XVLAAdamWConfig.build` 将名称转为小写，依次匹配 `vlm` 和 `soft_prompt`，其余参数归入 `other`。VLM 组的学习率和衰减系数各乘 0.1，故启用非零衰减时，该组的 $\eta\rho$ 仅为普通组的 1%。默认衰减为 0 时，两组都没有这一收缩项（[modeling_xvla.py#L338](../../../lerobot/src/lerobot/policies/xvla/modeling_xvla.py#L338)，[optimizers.py#L188](../../../lerobot/src/lerobot/optim/optimizers.py#L188)）。
 
-[XVLA 返回带名称的可训练参数](../../../lerobot/src/lerobot/policies/xvla/modeling_xvla.py#L338)，[`XVLAAdamWConfig.build`](../../../lerobot/src/lerobot/optim/optimizers.py#L188)依次匹配小写名称中的 `vlm`、`soft_prompt`，剩余项进入 `other`。VLM 的学习率和衰减各乘 0.1，所以非零衰减时 $\eta\rho$ 只有普通组的 1%。[策略默认](../../../lerobot/src/lerobot/policies/xvla/configuration_xvla.py#L142)衰减是 0，学习率 $10^{-4}$，两个矩的系数为 $(0.9,0.99)$。
+> [!NOTE] 软提示的初始倍率与预热曲线
+> 软提示组的初始倍率取 `soft_prompt_lr_scale`，若指定 `soft_prompt_warmup_lr_scale` 则改用后者。两者分别设为 1 和 0.1 时，预设调度器对所有组应用同一余弦倍率，软提示组与普通组的非零学习率之比始终为 0.1。要使该比值逐渐升至 1，须为两组指定不同的倍率曲线。冻结 VLM 后，空组会被移除，日志中第 0 组的含义也可能改变（[configuration_xvla.py#L249](../../../lerobot/src/lerobot/policies/xvla/configuration_xvla.py#L249)）。
 
-软提示组先使用 `soft_prompt_lr_scale`，若 `soft_prompt_warmup_lr_scale` 非空，后者直接替代前者作为该组初始倍率。[预设调度器](../../../lerobot/src/lerobot/policies/xvla/configuration_xvla.py#L249)对所有组共享同一个余弦倍率。若设两者分别为 1 和 0.1，软提示组与普通组的非零学习率之比会持续为 0.1。要逐渐从 0.1 过渡到 1，需要一条随时间改变组间比例的曲线。空参数组会被滤掉；冻结 VLM 后，日志中的第 0 组也可能随之变化。
+## 4. 学习率调度的起点与衰减区间
 
-## 阅读学习率曲线：看起点、相位和分母
+训练总长度 $T$（`cfg.steps`）与预热长度 $W$ 均以微批为单位。已处理的微批数 $s$ 即从 0 开始的调度位置。若参数 $i$ 所在组的基础学习率为 $\eta_{i,0}$，倍率为 $\lambda_i(s)$，则当前学习率为 $\eta_i(s)=\eta_{i,0}\lambda_i(s)$。最后一次更新最晚使用 $\lambda(T-1)$，处理完最后一个微批后才得到 $\lambda(T)$。
 
-下面用 $T$ 表示传给调度器的 `cfg.steps`，$s$ 为从 0 开始的微批位置，$W$ 为预热长度。参数组 $i$ 的学习率是 $\eta_i(s)=\eta_{i,0}\lambda_i(s)$。注意 $\lambda(T)$ 是最后一轮调整之后的倍率，最后一次更新能用到的至多是 $\lambda(T-1)$。
+### 4.1 线性预热与余弦退火
 
-### 线性预热、余弦退火与带下限的余弦衰减
+线性预热使学习率在训练初期随微批数均匀上升。LingBot-VA 采用 `constant_with_warmup`，在 $s<W$ 时取倍率 $s/W$，预热结束后保持为 1。若 $W=0$，则从第一个微批起就使用该组的基础学习率（[schedulers.py#L87](../../../lerobot/src/lerobot/optim/schedulers.py#L87)，[configuration_lingbot_va.py#L167](../../../lerobot/src/lerobot/policies/lingbot_va/configuration_lingbot_va.py#L167)）。
 
-[`constant_with_warmup`](../../../lerobot/src/lerobot/optim/schedulers.py#L87) 在 $s<W$ 时取 $s/W$，以后为 1，$W=0$ 时从 1 开始。[LingBot-VA](../../../lerobot/src/lerobot/policies/lingbot_va/configuration_lingbot_va.py#L167)选用这条曲线。用于 [EVO1](../../../lerobot/src/lerobot/policies/evo1/configuration_evo1.py#L251) 的 [`cosine_annealing_with_warmup`](../../../lerobot/src/lerobot/optim/schedulers.py#L109)也从零预热，随后用整个剩余区间退火：
+EVO1 的 `cosine_annealing_with_warmup` 采用相同的预热方式，随后在剩余训练区间内执行余弦退火。当 $T>W$ 时，余弦相位从预热终点的 0 增至训练终点的 $\pi$，学习率倍率相应地从 1 降至 0（[schedulers.py#L109](../../../lerobot/src/lerobot/optim/schedulers.py#L109)，[configuration_evo1.py#L251](../../../lerobot/src/lerobot/policies/evo1/configuration_evo1.py#L251)）：
 
 $$
 \lambda(s)=\frac{1+\cos(\pi(s-W)/\max(1,T-W))}{2},\quad W\le s\le T.
 $$
 
-当 $T=12,W=3,K=3$ 时，四次更新机会使用的是 $s=2,5,8,11$，倍率约为 $0.667,0.883,0.413,0.030$。若第 6 批溢出，第二个倍率会被越过；第 9 批仍使用 $s=8$ 的倍率。
+延续第 1 节的例子，取 $T=12,W=3,K=3$。四次同步分别发生在第 3、6、9、12 个微批结束时，对应 $s=2,5,8,11$，倍率依次约为 $0.667,0.883,0.413,0.030$。若第 6 个微批发生溢出，倍率 0.883 就没有用于更新。调度器仍按微批推进，第 9 个微批同步时使用 $s=8$ 处的倍率 0.413。
 
-π0、XVLA 和 Praxis 等采用 [`cosine_decay_with_warmup`](../../../lerobot/src/lerobot/optim/schedulers.py#L131)。设原衰减总长度为 $D_0$，原预热长度 $W_0$，$a=\texttt{decay\_lr}/\texttt{peak\_lr}$。在正常的正长度配置下，代码先令 $D=\min(T,D_0)$；若 $T<D_0$，还把 $W$ 缩成 $\lfloor W_0 T/D_0\rfloor$，否则 $W=W_0$。将源码里的预热代数式展开得到
+### 4.2 余弦衰减的下限与相位
+
+π0、XVLA 和 Praxis 共用 `cosine_decay_with_warmup`。记原定衰减终点为 $D_0$，预热长度为 $W_0$，下限倍率为 $a=\texttt{decay\_lr}/\texttt{peak\_lr}$。实际终点为 $D=\min(T,D_0)$。若 $T<D_0$，预热缩短至 $\lfloor W_0 T/D_0\rfloor$，否则 $W=W_0$（[schedulers.py#L131](../../../lerobot/src/lerobot/optim/schedulers.py#L131)）：
 
 $$
 \lambda(s)=
@@ -114,100 +143,177 @@ a+(1-a)\dfrac{1+\cos(\pi\min(s,D)/D)}{2}, & s\ge W.
 \end{cases}
 $$
 
-这里余弦使用绝对位置 $s$。若 $T=10,D_0=20,W_0=4,a=0.1$，实际 $W=2,D=10$，前两项为 $1/3,2/3$，第三项直接是 $0.1+0.9(1+\cos(0.2\pi))/2\approx0.914$。它在切换处没有强制经过 1。若 $W$ 缩成 0，直接进入余弦分支。`peak_lr` 在这段函数中只参与倍率之比，只有当组的基础学习率等于 `peak_lr` 时，尾部绝对值才等于 `decay_lr`。
+这条曲线按绝对位置 $s$ 计算余弦相位，预热结束时倍率未必等于 1。取 $T=10,D_0=20,W_0=4,a=0.1$，实际有 $W=2,D=10$。前两项为 $1/3,2/3$，第三项已进入余弦分支，取值为 $0.1+0.9(1+\cos(0.2\pi))/2\approx0.914$。若 $W$ 缩短为 0，则从第一个微批起就使用余弦分支。
 
-### LaWAM 与 MolmoAct2：余弦时间从预热结束算起
+LaWAM 与 MolmoAct2 各自在策略目录中注册调度器，均从预热结束处计算余弦进度 $p$。设 $0<W<D$，两者预热后都按 $\lambda=a+(1-a)(1+\cos(\pi p))/2$ 衰减。下表将三种曲线的实际参数统一为 $W=2,D=10,a=0.1$，比较 $s=0,1,2$ 时的倍率。即使基础学习率相同，首次非零更新也可能出现在不同的微批。
 
-有两种调度器直接注册在策略目录里。两者都保留配置指定的结束位置 $D$，短实验也沿用原曲线。设 $0<W<D$，预热之后都按 $\lambda=a+(1-a)(1+\cos(\pi p))/2$ 衰减，差异在于位置编号。
+| 调度方式 | 预热倍率 | 余弦进度与终点 | 前三个倍率（近似值） |
+|---|---|---|---|
+| π0、XVLA、Praxis | $(s+1)/(W+1)$ | 按绝对位置取 $\min(s,D)/D$ | `[0.333,0.667,0.914]` |
+| LaWAM | $s/W$ | 从 $s=W$ 起，将 $(s-W)/(D-W)$ 限制在 $[0,1]$ 内（[configuration_lawam.py#L31](../../../lerobot/src/lerobot/policies/lawam/configuration_lawam.py#L31)） | `[0,0.5,1]` |
+| MolmoAct2 | 令 $z=s+1$，当 $z<W$ 时取 $z/W$ | 当 $W\le z<D$ 时取 $p=(z-W)/(D-W)$，此后倍率保持为 $a$（[configuration_molmoact2.py#L250](../../../lerobot/src/lerobot/policies/molmoact2/configuration_molmoact2.py#L250)） | `[0.5,1,0.966]` |
 
-- [LaWAM](../../../lerobot/src/lerobot/policies/lawam/configuration_lawam.py#L31) 丢弃传入的 `num_training_steps`，先用 $s/W$，从 $s=W$ 起把 $(s-W)/(D-W)$ 限制到 $[0,1]$ 得到 $p$。默认[预热 1,500 步，结束于 25,000 步](../../../lerobot/src/lerobot/policies/lawam/configuration_lawam.py#L165)，基础学习率 $10^{-4}$，下限 $5\times10^{-7}$。
-- [MolmoAct2](../../../lerobot/src/lerobot/policies/molmoact2/configuration_molmoact2.py#L250) 取 $z=s+1$，以适配参考训练器先加计数再求倍率的顺序。$z<W$ 用 $z/W$，$W\le z<D$ 用 $p=(z-W)/(D-W)$，此后保持 $a$。代码还把预热长度限制在 $D$ 之内。[默认配置](../../../lerobot/src/lerobot/policies/molmoact2/configuration_molmoact2.py#L374)为 $W=200,D=24000,a=0.1$，即使只运行 3,000 批，曲线也只走到原来的第 3,000 批附近。
+> [!NOTE] 缩短训练时的衰减终点与学习率下限
+> LaWAM 与 MolmoAct2 都保留预设的衰减终点。LaWAM 忽略传入的 `num_training_steps`；MolmoAct2 将预热长度限制在 $D$ 以内，并沿用参考训练器先递增计数再求倍率的顺序。按 MolmoAct2 的默认配置训练 3,000 个微批时，只会使用原曲线的前 3,000 个位置。
+>
+> | 策略 | 默认调度参数 | 学习率下限 |
+> |---|---|---|
+> | LaWAM | 预热 1,500 个微批，衰减终点为 25,000 | 基础学习率为 $10^{-4}$ 时，下限为 $5\times10^{-7}$（[configuration_lawam.py#L165](../../../lerobot/src/lerobot/policies/lawam/configuration_lawam.py#L165)） |
+> | MolmoAct2 | $W=200,D=24000,a=0.1$ | 各组基础学习率的 10%（[configuration_molmoact2.py#L374](../../../lerobot/src/lerobot/policies/molmoact2/configuration_molmoact2.py#L374)） |
+>
+> 三种调度方式都以 `decay_lr` 除以 `peak_lr` 得到下限倍率 $a$。到达衰减终点时，各组的实际学习率等于该组的基础学习率乘以 $a$。当下限为正时，只有基础学习率等于 `peak_lr` 的组，其最终学习率才等于 `decay_lr`。
 
-把前面的小算例统一成 $W=2,D=10,a=0.1$，在 $s=0,1,2$，LaWAM 给出 `[0,0.5,1]`，MolmoAct2 约为 `[0.5,1,0.966]`，共享的 π0 曲线约为 `[0.333,0.667,0.914]`。即使三份训练配置写着相同的预热长度、衰减长度和学习率，第一次真正改变权重的更新也可能错开。
+### 4.3 VQ-BeT 的两阶段调度
 
-### VQ-BeT：模型换阶段时，倍率突然回到零
-
-[`VQBeTSchedulerConfig`](../../../lerobot/src/lerobot/optim/schedulers.py#L64)在前 $V=\texttt{num\_vqvae\_training\_steps}$ 个微批保持倍率 1。之后设 $z=s-V$，先按 $z/W$ 预热，再取
+动作离散化与动作预测对应 [[algorithms/imitation/vqbet|VQ-BeT]] 的两个训练阶段。调度器 `VQBeTSchedulerConfig` 在前 $V=\texttt{num\_vqvae\_training\_steps}$ 个微批保持倍率 1。进入第二阶段后，以 $z=s-V$ 表示该阶段的微批位置，先按 $z/W$ 预热，再按下式衰减。这里的 $c$ 表示余弦周期数（[schedulers.py#L64](../../../lerobot/src/lerobot/optim/schedulers.py#L64)）：
 
 $$
 \lambda(s)=\max\left(0,\frac{1+\cos(2\pi c\,(z-W)/\max(1,T-W))}{2}\right),
 $$
 
-其中 `num_cycles` 默认 $c=0.5$。当 $W>0$，第一个后续位置 $s=V$ 的倍率为 0。分母仍是 $T-W$；假设 $T=100,V=20,W=10$，走到 $s=100$，余弦进度只有 $70/90$，倍率约为 0.117。
+周期数 `num_cycles` 默认为 $c=0.5$。当 $W>0$ 时，第二阶段的起点 $s=V$ 对应倍率 0。余弦进度的分子扣除了第一阶段和预热阶段的长度，分母仍按 $T-W$ 计算。例如 $T=100,V=20,W=10$ 时，到达 $s=100$ 的余弦进度仅为 $70/90$，倍率约为 0.117。
 
-这里还有一个独立状态。[模型选择阶段](../../../lerobot/src/lerobot/policies/vqbet/modeling_vqbet.py#L165)看 `discretized`，而[离散化函数](../../../lerobot/src/lerobot/policies/vqbet/modeling_vqbet.py#L476)每次调用就递增 `optimized_steps`，达到阈值后冻结码本。累积、溢出都可能使这个计数多于实际更新数，且该分支没有 `self.training` 条件，在第一阶段进行留出验证也会触发。`discretized` [注册为缓冲区，`optimized_steps` 则是普通整数](../../../lerobot/src/lerobot/policies/vqbet/modeling_vqbet.py#L783)。若在离散化结束前中断，恢复模型时应特别核对阶段进度和已恢复的学习率位置。算法背景见 [[algorithms/imitation/vqbet|VQ-BeT]]。
+> [!WARNING] 离散化进度与调度位置可能不同步
+> 模型按 `discretized` 选择阶段。每次调用离散化函数都会递增 `optimized_steps`，达到阈值后冻结码本。梯度累积和溢出都可能使调用次数超过实际更新次数。由于该分支没有 `self.training` 条件，第一阶段的留出验证也会推进计数（[modeling_vqbet.py#L165](../../../lerobot/src/lerobot/policies/vqbet/modeling_vqbet.py#L165)，[modeling_vqbet.py#L476](../../../lerobot/src/lerobot/policies/vqbet/modeling_vqbet.py#L476)）。
+>
+> 阶段标志 `discretized` 注册为模型缓冲区，`optimized_steps` 则是普通整数。若在离散化完成前中断训练，恢复时应分别核对离散化调用次数、码本冻结状态与学习率调度位置，以确定第二阶段的预热是否与模型切换同步（[modeling_vqbet.py#L783](../../../lerobot/src/lerobot/policies/vqbet/modeling_vqbet.py#L783)）。
 
-### FLUX 3 Action：新头与主干的两个起点
+### 4.4 FLUX 3 Action 的分组预热
 
-[`frozen_warmup_constant`](../../../lerobot/src/lerobot/optim/schedulers.py#L197)把第 0 组当主干，余下各组当头部。设冻结长度为 $F$，主干与头部预热长度为 $W_b,W_h$。只要 $F$ 或 $W_b$ 为正，主干在 $s\le F$ 时取零；之后使用 $\min(1,(s-F)/W_b)$。头部从 $\min(1,(s+1)/(W_h+1))$ 起步。对应预热长度为零时，越过冻结判断后直接取 1。
+FLUX 3 Action 可以先训练新加入的动作头，再逐步提高主干的学习率。调度器 `frozen_warmup_constant` 将第 0 组视为主干，其余组视为头部。设主干冻结长度为 $F$，主干和头部的预热长度分别为 $W_b,W_h$。下表以 $F=2,W_b=2,W_h=1$ 为例，给出关闭衰减和冷却时各组的倍率（[schedulers.py#L197](../../../lerobot/src/lerobot/optim/schedulers.py#L197)）。
 
-若启用线性衰减，主干按 $s-F$、头部按 $s$ 分别计算 $\max(0,1-\text{进度步数}/D)$。末尾冷却另按全局位置算倍率。预热、衰减、冷却三项相乘，可以重叠。比如 $F=2,W_b=2,W_h=1$，关闭另两项，位置 0 到 4 的主干倍率是 `[0,0,0,0.5,1]`，头部是 `[0.5,1,1,1,1]`。这段冻结通过零学习率实现，仍可能累积梯度和矩。
+| 参数组 | 冻结与预热规则 | 位置 0 至 4 的倍率 |
+|---|---|---|
+| 主干 | 若 $F$ 或 $W_b$ 为正，$s\le F$ 时取 0；此后按 $\min(1,(s-F)/W_b)$ 预热 | `[0,0,0,0.5,1]` |
+| 头部 | 从第一个微批起按 $\min(1,(s+1)/(W_h+1))$ 预热 | `[0.5,1,1,1,1]` |
 
-要区分调度器类的默认值与[策略实际预设](../../../lerobot/src/lerobot/policies/flux3/configuration_flux3.py#L167)。后者把这些阶段长度都设成 0，主干基础率 $10^{-4}$，头部默认 5 倍。[参数组装配](../../../lerobot/src/lerobot/policies/flux3/modeling_flux3.py#L224)只在头部集合非空时才追加第二组。若关闭策略预设并把所有参数放到同一组，调度器只会应用主干曲线。
+若某组的预热长度为零，满足冻结期结束条件后，该组的预热倍率直接取 1。启用长度为 $D$ 的线性衰减时，主干以 $s-F$、头部以 $s$ 为进度步数，分别计算 $\max(0,1-\text{进度步数}/D)$。末尾冷却按全局位置计算。预热、衰减和冷却的倍率相乘，因此这些阶段可以重叠。
 
-### 预热、稳定、衰减与外部调度器
+> [!NOTE] 零学习率冻结与策略预设
+> 零学习率使主干权重保持原值，梯度和历史矩仍可能累积。FLUX 3 Action 的策略预设将冻结、预热、衰减和冷却长度都设为 0，覆盖调度器类的默认值。主干基础学习率为 $10^{-4}$，头部默认为其 5 倍。只有头部参数非空时才追加第 1 组；关闭预设并把所有参数合为一组后，全组都使用主干曲线（[configuration_flux3.py#L167](../../../lerobot/src/lerobot/policies/flux3/configuration_flux3.py#L167)，[modeling_flux3.py#L224](../../../lerobot/src/lerobot/policies/flux3/modeling_flux3.py#L224)）。
 
-[`warmup_stable_decay`](../../../lerobot/src/lerobot/optim/schedulers.py#L275)接收预热、稳定、衰减三段长度，稳定长度留空时用 $T-W-D$。预热和衰减分别可以选 `linear`、`cosine`、`1-sqrt`。以局部进度 $p$ 为例，平方根预热取 $1-\sqrt{1-p}$，衰减取 $1-\sqrt p$。阶段函数 $f$ 再映射为 $m+(1-m)f$，$m$ 是 `min_lr_ratio`，阶段结束后保持 $m$。若 $T<W+D$，自动推导的稳定长度为负，切到衰减时可能已经有一段进度；该类没有上一种余弦衰减的自动缩短逻辑。
+### 4.5 预热、稳定与衰减三阶段调度
 
-[Cosmos3 的配置](../../../lerobot/src/lerobot/policies/cosmos3/configuration_cosmos3.py#L540)显式指定稳定长度 0，衰减长度是目标结束位置减去预热长度，选择线性衰减。默认预热 500，目标结束位置 16,000，所以实际衰减跨 15,500 个微批。另一个 [`diffuser`](../../../lerobot/src/lerobot/optim/schedulers.py#L51) 配置将名字、预热和总步数交给 `get_scheduler`，用于如 [Diffusion Policy 的学习率预设](../../../lerobot/src/lerobot/policies/diffusion/configuration_diffusion.py#L224)。这条曲线决定优化器的学习率；生成动作时的去噪时间表另见 [[algorithms/imitation/diffusion|扩散策略]]。
+三阶段调度器 `warmup_stable_decay` 分别指定预热、稳定和衰减的长度，其中 $D$ 表示衰减阶段的长度。预热与衰减可以独立选择 `linear`、`cosine` 或 `1-sqrt`。以阶段内的相对进度 $p$ 为例，平方根预热取 $1-\sqrt{1-p}$，衰减取 $1-\sqrt p$（[schedulers.py#L275](../../../lerobot/src/lerobot/optim/schedulers.py#L275)）。
 
-## 混合精度要分开看算子、梯度和权重
+设最低倍率 `min_lr_ratio` 为 $m$，预热与衰减的阶段函数 $f$ 经 $m+(1-m)f$ 映射到实际倍率，稳定期保持 1，衰减结束后保持 $m$。Cosmos3 将稳定长度显式设为 0，默认预热 500 个微批，目标结束位置为 16,000，扣除预热后，线性衰减跨越 15,500 个微批（[configuration_cosmos3.py#L540](../../../lerobot/src/lerobot/policies/cosmos3/configuration_cosmos3.py#L540)）。
 
-[`AcceleratorConfig`](../../../lerobot/src/lerobot/configs/accelerator.py#L335)接受 `no`、`bf16` 和 `fp16`。单进程和 DDP 使用引擎的自动混合精度；分片路径还要看 [FSDP2 的 `MixedPrecisionPolicyConfig`](../../../lerobot/src/lerobot/configs/accelerator.py#L45)。`param_dtype` 决定收集后的参数类型，`reduce_dtype` 对应梯度归约，`output_dtype` 对应单元输出，`cast_forward_inputs` 控制浮点输入转换。保留默认配置时交给引擎推导；显式替换且开启混合精度时必须给出 `param_dtype`。任何一个相关字段要求 float16 时，顶层也要求 `fp16` 以启用损失缩放。
+> [!WARNING] 自动推导的稳定长度可能为负
+> 省略稳定长度时，调度器用 $T-W-D$ 计算剩余区间。若 $T<W+D$，预热长度和衰减长度仍保留原值，推算出的衰减起点便早于预热终点。实际从预热切换到衰减时，进度可能已经大于零，因而会跳过衰减曲线的起始部分。
 
-fp16 的主要风险之一是小梯度下溢。令缩放值为 $S_g$，反传 $S_gL$ 会产生 $S_gg$，更新前再除以同一个因子。这样小梯度在反传中更容易保留；若发生溢出，就要跳过本次更新并降低比例。假设原梯度范数为 0.25，裁剪阈值 1，缩放值 65,536。缩放后的范数是 16,384，若此时先裁剪，再还原，结果约为 $1.53\times10^{-5}$；正确顺序会保留 0.25。因此脚本使用引擎的裁剪入口，[现有跨精度对照](../../../lerobot/tests/distributed/test_multigpu_training.py#L770)也专门比较还原后的范数。
+扩散策略还可通过 `diffuser` 配置调用外部调度器，将曲线名称、预热长度和训练总步数传给 `get_scheduler`。这里的时间变量是训练所用的微批位置，曲线控制优化器的学习率；生成动作时的去噪时间表描述的是采样过程，详见 [[algorithms/imitation/diffusion|扩散策略]]（[schedulers.py#L51](../../../lerobot/src/lerobot/optim/schedulers.py#L51)，[configuration_diffusion.py#L224](../../../lerobot/src/lerobot/policies/diffusion/configuration_diffusion.py#L224)）。
 
-[`GradScalerConfig`](../../../lerobot/src/lerobot/configs/accelerator.py#L204)默认 `init_scale=65536`、回退因子 0.5、增长因子 2、增长间隔 2,000。连续两次溢出可把比例降到 16,384。跳过时，脚本仍推进调度器，却会跳过模型的 `update()`、EMA 和无穷大或 NaN 的范数记录。若某个窗口没有记录到有效范数，先查裁剪是否开启、窗口是否经过同步点，再看 `grad_scale`。CPU 配置请求 fp16 会在[训练校验](../../../lerobot/src/lerobot/configs/train.py#L434)被拒绝。
+## 5. 混合精度与损失缩放
 
-`mixed_precision` 也不能单独描述模型内部数值。例如 [Praxis 计算窗口损失](../../../lerobot/src/lerobot/policies/praxis/modeling_praxis.py#L911)时主动关掉外层 autocast，保留路由的 FP32 运算，并为反传设置相应的数值环境。策略权重本身可以是 bfloat16。复核评估精度时还要区分入口：[训练中的环境评估](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L966)用 `accelerator.autocast()`，[独立评估](../../../lerobot/src/lerobot/scripts/lerobot_eval.py#L936)则按 `cfg.policy.use_amp` 选择是否进入 `torch.autocast`。两条路径都要再看具体模型内部的精度设置。
+### 5.1 算子、梯度归约与权重存储的精度
 
-## Praxis AdamW：一次微小更新如何留在 bfloat16 中
+前向算子、梯度归约和权重存储可采用不同的浮点格式。`AcceleratorConfig` 的 `mixed_precision` 可选 `no`（默认）、`bf16` 或 `fp16`。单进程与分布式数据并行（DDP）训练由引擎控制自动混合精度；FSDP2 还可通过 `MixedPrecisionPolicyConfig` 分项配置（[accelerator.py#L335](../../../lerobot/src/lerobot/configs/accelerator.py#L335)，[accelerator.py#L45](../../../lerobot/src/lerobot/configs/accelerator.py#L45)）。
 
-本地 [Praxis AdamW](../../../lerobot/src/lerobot/optim/praxis_adamw.py#L15)沿用 Praxis 微调实现的随机舍入。[策略预设](../../../lerobot/src/lerobot/policies/praxis/configuration_praxis.py#L181)采用学习率 $3\times10^{-6}$、$\beta=(0.9,0.95)$、$\epsilon=10^{-8}$、权重衰减 $10^{-4}$、裁剪阈值 1；[参数传递](../../../lerobot/src/lerobot/policies/praxis/configuration_praxis.py#L360)还使用策略自身的 `seed`。直接构造[底层 AdamW 类](../../../lerobot/src/lerobot/optim/praxis_adamw.py#L126)时，学习率形参的默认值却是 $5\times10^{-5}$。
+| FSDP2 配置字段 | 默认值 | 作用范围 |
+|---|---|---|
+| `param_dtype` | `None` | 收集各分片后用于前向与反向传播的参数类型 |
+| `reduce_dtype` | `None` | 跨进程归约梯度时的计算类型 |
+| `output_dtype` | `None` | 每个分片单元的浮点输出类型 |
+| `cast_forward_inputs` | `True` | 是否将前向的浮点输入转换为 `param_dtype` |
 
-### 从一个标量算出舍入概率
+> [!WARNING] 混合精度配置的校验条件
+> 上表各项均取默认值时，引擎根据顶层配置推导分片精度。显式替换分片精度策略且开启混合精度时，必须指定 `param_dtype`。三个类型字段中只要有一个设为 float16，顶层就须选择 `fp16` 以启用损失缩放。若训练设备为 CPU，配置校验会拒绝 `fp16`（[train.py#L434](../../../lerobot/src/lerobot/configs/train.py#L434)）。
 
-bfloat16 在 $[1,2)$ 的间距是 $2^{-7}$，在 $[0.5,1)$ 的间距是 $2^{-8}$。从 1 向下走 $3\times10^{-6}$，两侧可表示的数是 $a=1-2^{-8}$ 和 $b=1$。若每次都舍入到最近值，写回的仍是 1。对 $a\le x\le b$，随机变量 $Q(x)$ 取值为
+### 5.2 损失缩放与梯度裁剪的顺序
+
+在 fp16 反向传播中，过小的梯度可能下溢为零。设损失为 $L$，梯度为 $g$，缩放因子为 $S_g$。对 $S_gL$ 反向传播得到 $S_gg$，使小梯度更容易落在可表示的范围内。更新前再除以同一个因子，便能恢复原有尺度。由于裁剪阈值针对原始梯度，训练器通过引擎先还原梯度再裁剪，跨精度对照也比较还原后的范数（[test_multigpu_training.py#L770](../../../lerobot/tests/distributed/test_multigpu_training.py#L770)）。
+
+设梯度范数为 0.25，裁剪阈值为 1，缩放因子为 65,536。反向传播得到的梯度范数为 16,384。先还原梯度时，范数恢复为 0.25，低于阈值，裁剪不改变梯度。若颠倒顺序，先把 16,384 裁剪至 1，再除以 65,536，最后的范数仅约为 $1.53\times10^{-5}$。
+
+放大损失也会增加溢出的风险，原本有限的梯度乘以 65,536 后可能超出 fp16 的表示范围。动态缩放器在检测到溢出时跳过本次更新并减小缩放因子；连续多次更新没有溢出时，再逐步增大缩放因子。下表列出 `GradScalerConfig` 的默认值（[accelerator.py#L204](../../../lerobot/src/lerobot/configs/accelerator.py#L204)）。
+
+| 设置 | 默认值 | 对缩放因子的影响 |
+|---|---:|---|
+| 初始值 | `init_scale=65536` | 首次反向传播将损失放大 65,536 倍 |
+| 回退因子 | 0.5 | 从初始值连续溢出两次后，缩放因子降至 16,384 |
+| 增长因子 | 2 | 达到增长间隔时，缩放因子翻倍 |
+| 增长间隔 | 2,000 | 连续 2,000 次更新未溢出后提高缩放因子 |
+
+> [!NOTE] 梯度范数的日志窗口
+> 缩放器跳过更新时，学习率调度器仍会前进，模型的 `update()` 和 EMA 暂停一次，训练器也会略过本次无穷大或 NaN 的梯度范数。若某个日志窗口缺少有效的 `grad_norm`，可先确认是否启用了全局裁剪、窗口内是否有同步点，再检查 `grad_scale` 是否因溢出而下降。
+
+## 6. Praxis AdamW 的随机舍入
+
+### 6.1 bfloat16 的表示间距与舍入概率
+
+即使梯度完全保留，更新后的权重也可能与原值舍入到同一个浮点数。bfloat16 在 $[1,2)$ 内相邻数的间距为 $2^{-7}$，在 $[0.5,1)$ 内则为 $2^{-8}$。从 1 减去 $3\times10^{-6}$，候选值落在 $a=1-2^{-8}$ 与 $b=1$ 之间，按最近值舍入后仍为 1。由于损失缩放在计算位移前已被还原，提高缩放因子无法缩小权重的表示间距。
+
+Praxis AdamW 在写回 bfloat16 权重时采用随机舍入，使候选值越接近某个端点，写回该端点的概率越大。设 $a,b$ 是相邻的两个可表示数，$x$ 是以 FP32 计算的候选值。对于 $a\le x\le b$，按下式给随机变量 $Q(x)$ 分配概率（[praxis_adamw.py#L15](../../../lerobot/src/lerobot/optim/praxis_adamw.py#L15)）：
 
 $$
 \Pr(Q(x)=a)=\frac{b-x}{b-a},\qquad
 \Pr(Q(x)=b)=\frac{x-a}{b-a}.
 $$
 
-代入便有 $\mathbb E[Q(x)]=x$，方差为 $(x-a)(b-x)$。忽略构造候选值时的 FP32 舍入，例子中向下走一格的概率约为 $3\times10^{-6}\times256=0.000768$。若有一百万个同样的候选值，预计约 768 个向下移动一格。单个权重在某次更新后保持原值很常见；期望保持针对的是送入舍入函数的候选值。
+由两端点的加权和可得 $\mathbb E[Q(x)]=x$，方差为 $(x-a)(b-x)$。忽略构造候选值时的 FP32 舍入，上例中向下移动一个间距的概率约为 $3\times10^{-6}\times256=0.000768$。在一百万个相同的候选值中，预计约有 768 个向下移动，其余仍为 1。尽管单个权重在这次更新中很可能保持原值，其位移的期望仍为 $-3\times10^{-6}$。
 
-[`round_stochastic_`](../../../lerobot/src/lerobot/optim/praxis_adamw.py#L84)用位操作实现这条规则。把 FP32 位模式看成整数，低 16 位为 $l$，加上 $[0,2^{16})$ 内均匀整数，再清掉低 16 位。发生进位的概率是 $l/2^{16}$，进位使幅值向远离零的相邻数移动。函数最后还原 NaN 标记。这里处理的是浮点数的低位；直接在数值域加固定幅度的均匀噪声会忽略指数不同带来的格距变化。
+> [!NOTE] 浮点数低位与进位概率
+> 随机舍入函数 `round_stochastic_` 将 FP32 的位模式视为整数，设其低 16 位的值为 $l$。加上从 $[0,2^{16})$ 均匀抽取的整数后清除低 16 位，进位的概率为 $l/2^{16}$。进位时结果移向远离零的相邻数，最后还原 NaN。位运算能适应不同指数下的表示间距，直接在数值上叠加固定幅度的均匀噪声则会忽略这种差异（[praxis_adamw.py#L84](../../../lerobot/src/lerobot/optim/praxis_adamw.py#L84)）。
 
-### 看一次参数更新的完整数据流
+### 6.2 矩估计与权重写回
 
-[`_update`](../../../lerobot/src/lerobot/optim/praxis_adamw.py#L157)首次见到有梯度的参数才创建 `step`、`exp_avg` 和 `exp_avg_sq`。这处本地改动很重要：优化器建立早于 FSDP2 分片，若在构造时就分配两份整模型矩，就会失去分片后的内存收益。随后针对每个局部块：
+Praxis 的微调预设将策略自身的 `seed` 传给优化器，用于生成舍入所需的随机数。策略预设与直接构造底层 AdamW 时的默认学习率不同；两条路径所用的矩系数、数值保护项和权重衰减相同。裁剪由外层训练器负责（[configuration_praxis.py#L181](../../../lerobot/src/lerobot/policies/praxis/configuration_praxis.py#L181)，[configuration_praxis.py#L360](../../../lerobot/src/lerobot/policies/praxis/configuration_praxis.py#L360)，[praxis_adamw.py#L126](../../../lerobot/src/lerobot/optim/praxis_adamw.py#L126)）。
 
-1. 把梯度和旧矩提升到 FP32，计算新的 $m,v$。矩按参数自身的类型写回；本次方向仍使用刚算出的 FP32 中间值。
-2. 用该参数自己的 `step` 做偏差修正，先乘 $(1-\eta\rho)$，再减去修正后的梯度方向。
-3. 仅对 bfloat16 参数执行上述随机舍入；最后复制回参数。由此可见平均意义下保留的是本次参数写回，矩的低精度存储误差仍会传到下一步。
+| 构造方式 | 默认学习率 | 矩系数 | 数值保护项 | 权重衰减 | 裁剪阈值 |
+|---|---:|---|---|---:|---|
+| Praxis 策略预设 | $3\times10^{-6}$ | $\beta=(0.9,0.95)$ | $\epsilon=10^{-8}$ | $10^{-4}$ | 1 |
+| 直接构造底层 AdamW | $5\times10^{-5}$ | $\beta=(0.9,0.95)$ | $\epsilon=10^{-8}$ | $10^{-4}$ | 由调用方设置 |
 
-还有一个比 bfloat16 格距更早发生的舍入。[源码指出](../../../lerobot/src/lerobot/optim/praxis_adamw.py#L115)当 $\eta\rho$ 低于约 $3\times10^{-8}$ 时，FP32 中的 $1-\eta\rho$ 会舍入成 1。默认峰值对应的积只有 $3\times10^{-10}$，这条乘法里的衰减在该精度下消失。后面的随机舍入无法恢复一个在候选值形成前已经消失的项。
+优化器在 FSDP2 对模型分片之前就已构造。若此时为全模型分配两份矩张量，各进程都要承担完整的存储开销。LeRobot 将分配推迟到参数首次获得梯度时，由 `_update` 创建计数器 `step`，并按参数的分片布局创建 `exp_avg` 和 `exp_avg_sq`。每次更新先递增该参数的计数，再按局部块计算（[praxis_adamw.py#L157](../../../lerobot/src/lerobot/optim/praxis_adamw.py#L157)）。
 
-### 分片改变后，怎样给同一个元素同一份噪声
+| 步骤 | 本次计算 | 结果的精度与用途 |
+|---|---|---|
+| 1. 更新矩 | 将梯度与旧矩转换到 FP32，计算新矩 $m,v$ | 两个矩按参数自身的类型写回 |
+| 2. 修正偏差 | 按该参数的 `step` 修正刚计算的两个矩 | 用 FP32 中间值求本次更新方向 $d_t$ |
+| 3. 计算候选值 | 原权重先乘 $(1-\eta\rho)$，再减去 $\eta d_t$ | 候选值暂存为 FP32 |
+| 4. 写回权重 | 仅对 bfloat16 参数执行随机舍入 | 将结果复制回原参数 |
 
-[`_local_flat`](../../../lerobot/src/lerobot/optim/praxis_adamw.py#L52)只接受普通张量，或恰有一个网格维沿张量第 0 维分片、其余维复制的 DTensor。设全局形状 `[10,4]`，三个分片按每片最多 $\lceil10/3\rceil=4$ 行分配，本地行数依次为 4、4、2，扁平起点为 0、16、32。HSDP 中同一片的副本具有相同起点。
+> [!WARNING] 随机舍入的无偏性仅针对候选值
+> 当 $\eta\rho$ 低于约 $3\times10^{-8}$ 时，FP32 中的 $1-\eta\rho$ 会舍入为 1。策略默认峰值学习率与衰减系数的乘积只有 $3\times10^{-10}$，因此计算候选值时这项衰减已经消失。后续随机舍入无法恢复该项，两个矩以低精度存储引入的误差也会传至下一步（[praxis_adamw.py#L115](../../../lerobot/src/lerobot/optim/praxis_adamw.py#L115)）。
 
-[分块生成噪声](../../../lerobot/src/lerobot/optim/praxis_adamw.py#L177)按全局位置而非进程编号确定。块上限 `SR_BLOCK` 为 $2^{24}$ 个元素，第 $i$ 个参数的第 $t_i$ 次更新，元素 $e$ 所在块的种子由以下四个量推导：
+### 6.3 参数分片与舍入噪声
+
+为使同一元素在改变分片方式后仍取得相同的舍入噪声，Praxis 用元素在全局张量中的展平索引定位随机数。设全局形状为 `[10,4]`，沿第 0 维分成 3 片，每片最多 $\lceil10/3\rceil=4$ 行。每行有 4 个元素，因此各片的展平起点等于全局起始行号乘以 4：
+
+| 分片编号 | 局部形状 | 全局展平起点 | 对应的随机数切片 |
+|---|---|---:|---|
+| 0 | `[4,4]` | 0 | `[0:16]` |
+| 1 | `[4,4]` | 16 | `[16:32]` |
+| 2 | `[2,4]` | 32 | `[32:40]` |
+
+随机数按全局索引分块生成，每块最多包含 `SR_BLOCK` 即 $2^{24}$ 个元素。设 $e$ 为第 $i$ 个参数中某元素的全局展平索引。在该参数的第 $t_i$ 次更新中，策略种子、参数更新次数、参数编号和全局块号共同确定该元素所在块的随机种子（[praxis_adamw.py#L177](../../../lerobot/src/lerobot/optim/praxis_adamw.py#L177)）：
 
 $$
 \operatorname{derive\_seed}\left(\text{seed},t_i,i,
 \left\lfloor e/2^{24}\right\rfloor\right).
 $$
 
-各进程生成所在全局块的序列，再切取覆盖本地元素的区间。上例中第三片取完整 40 元素序列的 `[32:40]`。这样重新切片时，元素 35 仍取序列中的第 35 号位置。代价是同一块可能由多个进程重复生成。参数编号按组内遍历顺序递增，连本次没有梯度的参数也占位置；重排组会改变后续编号。另一个独立随机源是 [Praxis 窗口损失](../../../lerobot/src/lerobot/policies/praxis/modeling_praxis.py#L918)，种子包含训练前向次数、rank 和批内位置。即使舍入噪声保持一致，改并行规模仍可能改变训练样本的随机扰动。
+各进程先生成所在全局块的完整序列，再切取本地元素对应的区间。上例中第三片从长度为 40 的序列中取 `[32:40]`。重新分片后，全局索引为 35 的元素仍使用序列中索引为 35 的随机数。混合分片数据并行（HSDP）中同一分片的副本也获得相同噪声，代价是多个进程可能重复生成同一块的序列。
 
-## MolmoAct2：把上一次没写进去的位移带到下一步
+> [!NOTE] 分片布局与随机数的可重复性
+> 局部展平函数 `_local_flat` 接受普通张量，也接受满足以下条件的 DTensor：恰有一个设备网格维度沿张量第 0 维分片，其余网格维度均为复制。相同分片的各副本具有相同的全局起点（[praxis_adamw.py#L52](../../../lerobot/src/lerobot/optim/praxis_adamw.py#L52)）。
+>
+> 参数编号按参数组及组内参数的遍历顺序递增，本次没有梯度的参数也占一个编号，因此重排参数组会改变舍入噪声。窗口损失另用一组随机数，其种子还包含训练前向次数、进程编号（rank）和批内位置。即使舍入噪声相同，改变并行规模仍可能改变训练样本的随机扰动（[modeling_praxis.py#L918](../../../lerobot/src/lerobot/policies/praxis/modeling_praxis.py#L918)）。
 
-[MolmoAct2 的优化器预设](../../../lerobot/src/lerobot/policies/molmoact2/configuration_molmoact2.py#L490)把公共的 `grad_clip_norm` 设为 0，把策略设置的阈值传入 `group_grad_clip_norm`。它在[自己的 `step` 中](../../../lerobot/src/lerobot/policies/molmoact2/configuration_molmoact2.py#L176)逐组裁剪有梯度的参数，视觉、语言、连接器、动作专家因而能各自限制范数。若两组的梯度范数是 3 和 0.4，阈值为 1，逐组裁剪后是 1 和 0.4；全局裁剪会让第二组也缩小到约 0.132。公共训练器的 `grad_norm` 没有覆盖这次组内裁剪。
+## 7. MolmoAct2 的分组裁剪与误差补偿
 
-若任一组范数非有限，[各进程用最大值归约异常标记](../../../lerobot/src/lerobot/policies/molmoact2/configuration_molmoact2.py#L160)，清空梯度并提前返回，矩和参数计数保持原位。这个内部返回没有把跳过标志传给训练器。在没有缩放器报告溢出的路径上，外层可能仍执行 EMA，因而本章开头的 $u$ 与真实参数写回次数还会产生差距。
+### 7.1 按组件限制梯度范数
 
-其余更新按参数类型分流。非 bfloat16 参数沿用原生 AdamW；对有梯度的 bfloat16 参数，[补偿分支](../../../lerobot/src/lerobot/policies/molmoact2/configuration_molmoact2.py#L123)保留低精度矩，并额外维护同形的 bfloat16 残差 $r$。把应用衰减和 Adam 方向的 FP32 临时结果记为 $x$，简写为
+全局裁剪时，一个组件的梯度过大也会使其他组件的梯度缩小。MolmoAct2 将训练器的 `grad_clip_norm` 设为 0，把策略的裁剪阈值传给 `group_grad_clip_norm`。优化器在 `step` 中对视觉、语言、连接器和动作专家各组有梯度的参数分别裁剪（[configuration_molmoact2.py#L490](../../../lerobot/src/lerobot/policies/molmoact2/configuration_molmoact2.py#L490)，[configuration_molmoact2.py#L176](../../../lerobot/src/lerobot/policies/molmoact2/configuration_molmoact2.py#L176)）。
+
+设两组梯度的范数分别为 3 和 0.4，裁剪阈值为 1。逐组裁剪只缩小第一组，结果为 1 和 0.4。若改用全局裁剪，两组的范数都要除以 $\sqrt{3^2+0.4^2}$，第二组的范数随之降至约 0.132。训练器的 `grad_norm` 记录全局裁剪时的范数，无法反映优化器内部的分组裁剪。
+
+> [!WARNING] 优化器内部跳过更新时的 EMA 计数
+> 若任一组的梯度范数为无穷大或 NaN，各进程对异常标志做最大值归约，随后统一清空梯度并提前返回，历史矩和参数计数保持原值。优化器没有向训练器传递这次跳过的标志。若缩放器也未报告溢出，外层仍可能执行 EMA，因此训练器计数 $u$ 可能超过参数实际写回的次数（[configuration_molmoact2.py#L160](../../../lerobot/src/lerobot/policies/molmoact2/configuration_molmoact2.py#L160)）。
+
+### 7.2 用残差累积写回误差
+
+MolmoAct2 对非 bfloat16 参数使用原生 AdamW，对有梯度的 bfloat16 参数则保留低精度矩，并额外维护与参数同形的 bfloat16 残差 $r$。每次更新先将上次残差加回权重，再施加权重衰减和 Adam 更新。记所得 FP32 临时值为 $x$，用 $Q_{\rm bf16}$ 表示向 bfloat16 的舍入，则本次写回的权重与残差分别为（[configuration_molmoact2.py#L123](../../../lerobot/src/lerobot/policies/molmoact2/configuration_molmoact2.py#L123)）：
 
 $$
 x_t=(\theta_{t-1}+r_{t-1})(1-\eta\rho)-\eta d_t,\quad
@@ -215,22 +321,52 @@ x_t=(\theta_{t-1}+r_{t-1})(1-\eta\rho)-\eta d_t,\quad
 r_t=Q_{\rm bf16}(x_t-\theta_t).
 $$
 
-如从 1 减去 $3\times10^{-6}$，参数仍是 1 时，残差约为 $-3\times10^{-6}$，下次先把它加回来。Praxis 通过概率保留候选值的期望；这里通过额外状态积累舍入误差，残差自身也受存储精度约束。两种实现都保留了低精度权重，但对随机性、显存和检查点的要求不同。若要精确恢复该优化器，应把 `compensation` 与两个矩一同保留。模型各组件的精度和可训练范围见 [[algorithms/training/adaptation|微调方法]]。
+仍以从 1 减去 $3\times10^{-6}$ 为例。若写回后权重仍为 1，残差约为 $-3\times10^{-6}$，下次更新便从略小于 1 的有效权重开始。连续同向的小位移可以借助残差逐步累积，累积精度则受残差自身的 bfloat16 表示间距限制。各组件的精度与可训练范围见 [[algorithms/training/adaptation|微调方法]]。
 
-## EMA：推理时选择哪一段训练历史
+| 写回方式 | 保留微小位移的机制 | 显存与续训要求 |
+|---|---|---|
+| Praxis 随机舍入 | 按相邻数的距离分配概率，使写回值的期望等于候选值 | 分块生成噪声；重现舍入序列需保持种子、参数编号和更新计数一致 |
+| MolmoAct2 误差补偿 | 显式记录本次写回误差，下一步先加回该误差 | 每个参与更新的 bfloat16 参数多存一份同形残差；续训时须随两个矩一同恢复 `compensation` |
 
-EMA 在优化器之后维护一套可训练参数的平均值。设成功更新后的实时权重为 $\theta_u$，平均值为 $\bar\theta_u$，则
+## 8. EMA 的衰减系数与历史权重
+
+学习率和优化器决定本次参数位移，EMA 则在优化器更新后维护一套用于评估的平均权重。训练入口默认设置 `ema=None`。启用 EMA 后，记训练器判定第 $u$ 次更新成功时的实时权重为 $\theta_u$，平均权重为 $\bar\theta_u$。衰减系数 $d_u$ 决定上一次平均值的保留比例，新权重的贡献为 $1-d_u$：
 
 $$
 \bar\theta_u=d_u\bar\theta_{u-1}+(1-d_u)\theta_u.
 $$
 
-[`EMA.step`](../../../lerobot/src/lerobot/optim/ema.py#L151)先递增 `num_updates`，再令 $k=u-\texttt{update\_after\_step}$。$k\le1$ 时取 $d_u=0$，等价于直接复制。若 `update_after_step=2`，前 3 次都复制，第 4 次才真正混合。平均对象在准备后的模型上建立，只追踪当时 `requires_grad=True` 的命名参数，保留 FP32 和对应的分片布局。冻结参数、普通缓冲区和后续才加入的参数需要另查它们自己的保存方式。
+为避免最初几次更新长期受初始值支配，`EMA.step` 先递增 `num_updates`，再计算 $k=u-\texttt{update\_after\_step}$。当 $k\le1$ 时取 $d_u=0$，即直接复制实时权重。例如设 `update_after_step=2`，前 3 次均复制当前权重，第 4 次才按指定的衰减方式混合新旧权重（[ema.py#L151](../../../lerobot/src/lerobot/optim/ema.py#L151)）。
 
-三种衰减对早期权重的记忆不同：
+| 衰减方式 | $k>1$ 时的保留比例 | 默认值与约束 |
+|---|---|---|
+| 常数 `constant` | 固定为 $d$ | $d=0.999$（[ema.py#L92](../../../lerobot/src/lerobot/optim/ema.py#L92)） |
+| 预热 `warmup` | 将 $1-(1+(k-1)/\texttt{inv\_gamma})^{-\texttt{power}}$ 限制在 `min_decay` 与 `max_decay` 之间 | `inv_gamma` 为 1，`power` 为 0.75，下限为 0，上限为 0.9999（[ema.py#L63](../../../lerobot/src/lerobot/optim/ema.py#L63)） |
+| 幂函数 `power` | 按有效更新次数计算 $d_k=(1-1/k)^{\gamma+1}$ | $\sigma=\texttt{sigma\_rel}$ 默认为 0.1，要求 $0<\sigma\le1/\sqrt{12}$（[ema.py#L108](../../../lerobot/src/lerobot/optim/ema.py#L108)） |
 
-- [常数 `constant`](../../../lerobot/src/lerobot/optim/ema.py#L92) 默认 $d=0.999$，稳态下距今 $j$ 步的贡献为 $(1-d)d^j$，半衰期 $\ln(0.5)/\ln(d)\approx693$ 次成功更新。若 $d=0.9$，起始三次权重为 2、4、8，则平均值依次为 2、2.2、2.78。
-- [预热 `warmup`](../../../lerobot/src/lerobot/optim/ema.py#L63) 使用 $1-(1+(k-1)/\texttt{inv\_gamma})^{-\texttt{power}}$，再夹在 `min_decay` 与 `max_decay` 之间。默认参数为 1、0.75、0、0.9999。第 2 次就有 $d\approx0.405$，对快速变化的早期权重比常数 0.999 更敏感。
-- [幂函数 `power`](../../../lerobot/src/lerobot/optim/ema.py#L108) 沿用 [EDM2](https://arxiv.org/abs/2312.02696) 的平均轮廓，$d_k=(1-1/k)^{\gamma+1}$。令 $\sigma=\texttt{sigma\_rel}$，代码求系数为 $(1,7,16-\sigma^{-2},12-\sigma^{-2})$ 的三次多项式各根，取最大实部为 $\gamma$。从 $j+1$ 到 $k$ 的连续保留倍率相乘，恰好约去中间项，得到 $(j/k)^{\gamma+1}$。记忆跨度会随训练历史增长。配置限制 $0<\sigma\le1/\sqrt{12}$，默认 0.1。
+常数衰减下，每经过一次更新，先前权重的贡献就乘以 $d$。稳态下，距今 $j$ 次更新的权重所占比例为 $(1-d)d^j$。取默认值 $d=0.999$，贡献的半衰期为 $\ln(0.5)/\ln(d)\approx693$ 次成功更新。若改取 $d=0.9$，从第一次更新起依次输入权重 2、4、8，平均值便依次为 2、2.2、2.78。
 
-训练入口默认 `ema=None`。启用后，[留出集前向](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L903)仍使用实时权重，[环境评估](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L962)则临时交换成平均权重。训练完成时，[发布逻辑](../../../lerobot/src/lerobot/common/train_utils.py#L734)将 EMA 放在 `main`，实时权重放在 `live`。要判断平滑是否改善行为，可在同一个检查点上固定策略处理器、任务和环境随机种子，分别评估 `pretrained_model/` 与 `pretrained_model_ema/`。若差异来自训练任务损失与闭环成功率的口径，单独比较两条训练曲线很难把它分离出来。
+预热衰减使平均值在训练初期更快地跟随实时权重。以默认参数为例，第 2 次有效更新时 $d\approx0.405$，新权重约占 59.5%；常数衰减取 0.999 时，新权重只占 0.1%。随着更新次数增加，预热衰减逐渐提高历史平均值的占比，直至达到配置的上限。
+
+幂函数衰减沿用 [EDM2](https://arxiv.org/abs/2312.02696) 的加权方式。给定 $\sigma$，取系数为 $(1,7,16-\sigma^{-2},12-\sigma^{-2})$ 的三次多项式各根中最大的实部作为 $\gamma$。从第 $j+1$ 次到第 $k$ 次的保留比例连乘时，相邻因子的分子分母依次约去，得到 $(j/k)^{\gamma+1}$。因此，只要 $j/k$ 相同，历史平均值的保留比例就相同，有效平均区间会随训练历史增长。
+
+> [!NOTE] 平均权重的保存范围
+> EMA 在模型经训练引擎准备完毕后建立，仅跟踪此时 `requires_grad=True` 的命名参数。平均值以 FP32 保存，分片布局与对应参数一致。冻结参数、普通缓冲区和随后加入的参数需按模型自身的保存方式恢复。优化器、调度器和 EMA 状态的恢复流程见 [[architecture/checkpoints|检查点与续训]]。
+
+## 9. 更新诊断与评估对照
+
+若某个权重在相邻两次同步后取值相同，可先比较训练器的成功更新次数 $u$ 与该参数的更新次数 $t_i$。若 $u$ 未增加，先检查缩放器的溢出记录。若 $u$ 增加而 $t_i$ 保持原值，应检查参数是否获得梯度，以及优化器是否提前返回。若两者均增加，再核对该组更新时的学习率，并比较 FP32 候选值与写回值，区分零学习率冻结和低精度舍入。
+
+比较策略表现时，还需同时确定评估所用的权重与计算精度。启用 EMA 后，训练中的留出集损失与环境成功率可能分别来自两套权重。独立评估则由加载的检查点和策略配置共同决定，下表列出各入口在 LeRobot 0.7.2 中的选择。
+
+| 入口 | 评估或发布的权重 | 精度设置或发布位置 |
+|---|---|---|
+| 训练中的留出集前向 | 实时权重 | 使用 `accelerator.autocast()`（[lerobot_train.py#L903](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L903)） |
+| 训练中的环境评估 | 临时换入 EMA 权重，评估结束后恢复实时权重（[lerobot_train.py#L962](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L962)） | 使用 `accelerator.autocast()`（[lerobot_train.py#L966](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L966)） |
+| 独立评估 | 从指定的模型目录载入权重 | 由 `cfg.policy.use_amp` 决定是否启用 `torch.autocast`（[lerobot_eval.py#L936](../../../lerobot/src/lerobot/scripts/lerobot_eval.py#L936)） |
+| 训练结束后发布 | 同时发布 EMA 权重和实时权重 | `main` 保存 EMA 权重，`live` 保存实时权重（[train_utils.py#L734](../../../lerobot/src/lerobot/common/train_utils.py#L734)） |
+
+> [!NOTE] 模型内部的精度设置
+> 评估入口的自动混合精度设置只规定外层计算环境，模型内部还可为特定算子选择精度。例如 Praxis 的权重可以存为 bfloat16，计算窗口损失时却会关闭外层自动混合精度，使路由计算保持 FP32，反向传播也采用相应的数值设置（[modeling_praxis.py#L911](../../../lerobot/src/lerobot/policies/praxis/modeling_praxis.py#L911)）。
+
+要测量 EMA 对闭环行为的影响，可选取同一个检查点，固定策略处理器、任务、环境随机种子与评估精度，分别加载 `pretrained_model/` 和 `pretrained_model_ema/`，比较两组的闭环成功率。若还需考察预测误差，可对两套权重使用同一留出集分别计算任务损失，从而将权重平滑的影响与评估指标的差异分开。

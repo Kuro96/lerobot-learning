@@ -1,84 +1,123 @@
 # 动作调度：延迟估计、队列合并、重锚与插值
-[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/training/index|方法卷]] · [[algorithms/control/planning|下一章：分层控制]]
 
-一张照片拍下时，控制器已提交 12 个动作。工作线程开始预测时，游标到了 13；结果回来时，游标到了 15。新块应从第几行开始？在 LeRobot 中，答案可能是第 0、2 或 3 行。区别来自一件具体的事：**用哪一刻的动作进度解释新块的起点**。
+[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/control/index|推理调度与真机控制卷]] · [[algorithms/control/planning|下一章：分层控制]]
 
-本章从机器人一侧读 [ChunkRuntime](../../../lerobot/src/lerobot/inference/execution.py#L143)。本地异步推理和远端推理共同使用它；模型怎样根据旧动作生成新块，见 [[algorithms/control/rtc|实时动作分块]]。同步策略在 `select_action` 内部维护的播放队列另见 [[architecture/inference|推理引擎]]。
+异步推理期间，控制器继续执行旧动作块，因此新块返回时，部分预测所对应的控制时刻可能已经过去。普通动作块可以顺序追加，也可以按采集观测时的执行进度对齐；[[algorithms/control/rtc|实时动作分块]]（RTC）则将预约推理时剩余的旧动作作为生成新块的条件前缀。LeRobot 0.7.2 的本地异步推理与远端推理共用 `ChunkRuntime`，由它在机器人侧估计延迟、调度推理请求并合并动作队列（[execution.py#L143](../../../lerobot/src/lerobot/inference/execution.py#L143)）。
 
-## 游标记录哪一个时刻
+## 1. 动作提交与时间基准
 
-策略频率为 $f$，动作间隔 $\Delta=1/f$。若插值倍率为 $N$，电机周期约为 $\Delta/N$。系统在三个时刻记录进度：
+设策略频率为 $f$，相邻策略动作的时间间隔为 $\Delta=1/f$。当插值倍率为 $N$ 时，电机控制周期约为 $\Delta/N$，一个策略动作可以对应多个电机周期。控制器每从队列取出一个目标并将其传给插值器，就完成一次**提交**。调度器用游标 `cursor` 记录累计提交的目标数，并在一次异步推理的三个时刻记录执行状态：
 
-| 时刻 | 记录 | 用途 |
+| 时刻 | 记录的状态 | 调度依据 |
 |---|---|---|
-| 采集观测 $t_o$ | 本地采集时刻、任务版本；`aligned` 还记游标 $C_o$ 和执行代次 | 计算来源年龄；把新轨迹第 0 行对齐观测 |
-| 预约推理 $t_s$ | 当前队列快照、游标 $C_s$、预计延迟、请求 ID、代次 | 固定本次条件前缀和周转计时起点 |
-| 接收结果 $t_r$ | 当前游标 $C_r$、当前任务版本和本地时刻 | 校验迟到结果、选择后缀、决定是否替换 |
+| 采集观测 $t_o$ | 本地采集时间、任务版本；`aligned` 另记游标 $C_o$ 和执行代次 | 计算来源观测的年龄，确定对齐模式下新块第 0 行对应的时刻 |
+| 预约推理 $t_s$ | 队列快照、游标 $C_s$、预计延迟、请求 ID 和执行代次 | 确定本次推理的条件前缀，开始计算请求周转时间 |
+| 接收结果 $t_r$ | 当前游标 $C_r$、任务版本和本地时间 | 校验请求是否仍然有效，确定新块的可用后缀及合并方式 |
 
-[队列的 `get_with_provenance`](../../../lerobot/src/lerobot/policies/rtc/action_queue.py#L107) 在锁内取出一个目标，把 `last_index` 和 `cursor` 各加一。此时目标已交给插值器，可能还有若干电机周期才到达。`cursor` 计的是这种**提交**，既不按插值次数递增，也不等待关节反馈。`last_index` 是当前存储中的下标，合并时能回到零；`cursor` 跨块累计，直到 `clear()` 才归零并改变队列代次。
+每次提交时，队列在同一把锁内取出目标及其来源，将 `last_index` 和 `cursor` 各加一。此时关节可能还需几个电机周期才能到达目标，后续插值和关节反馈均不改变游标。`last_index` 指向当前存储中的下一行，合并后可回到零；`cursor` 跨块累计，直到 `clear()` 清空队列时才归零，队列代次也随之更新（[action_queue.py#L107](../../../lerobot/src/lerobot/policies/rtc/action_queue.py#L107)）。
 
-[一次快照](../../../lerobot/src/lerobot/policies/rtc/action_queue.py#L129) 同时复制剩余的模型动作、后处理动作和逐行来源。模型动作供下次续写，后处理动作供执行与相对动作重锚，来源保存任务、观测时间和请求身份。若分别读取这三项，在两次读取之间恰好弹出一个动作，就会把第 $i$ 行的模型值与第 $i+1$ 行的绝对目标配成一对。
+预约时的队列快照同时复制剩余动作的两种表示及逐行来源。模型坐标下的动作供下一次推理续写，后处理得到的绝对目标供执行和相对动作重锚，来源信息则记录任务、观测时间与请求身份。若分次读取时恰有一个动作出队，第 $i$ 行的模型输出就可能与第 $i+1$ 行的绝对目标错配（[action_queue.py#L129](../../../lerobot/src/lerobot/policies/rtc/action_queue.py#L129)）。
 
-## 何时发下一次请求
+## 2. 请求周转时间与补充阈值
 
-记未提交行数为 $Q$，用户配置的提前量为 $F$ 秒。`ChunkRuntime` 通过完整的请求周转时间 $L=t_r-t_s$ 决定是否需要更早补充。它包含预约以后的预处理、推理、后处理；远端还包含传输与排队。观测到预约的时间 $t_s-t_o$ 另外计入来源年龄。
+### 2.1 有效提前量
 
-调度器在第一个有效计时样本到来前取 $\hat L=0$，第一笔完成后暂用其耗时，有后续样本后改用最近至多 100 笔后续周转的最大值。于是 [有效提前量](../../../lerobot/src/lerobot/inference/execution.py#L222) 和 [普通触发条件](../../../lerobot/src/lerobot/inference/execution.py#L357) 为
+记队列中尚未提交的动作行数为 $Q$，配置的提前量为 $F$ 秒。队列还能按额定频率执行 $Q\Delta$ 秒，这一估计不计入已提交端点剩余的插值时间。为使下一块动作在队列耗尽前到达，调度器根据完整的请求周转时间 $L=t_r-t_s$ 调整提前量。本地与远端配置分别以动作步数和秒数指定提前量：
+
+| 推理方式 | 配置项 | 默认值 | 提前量换算 |
+|---|---|---:|---|
+| 本地异步推理 | `queue_threshold` | 30 步 | `queue_threshold / fps` 秒（[rtc.py#L162](../../../lerobot/src/lerobot/inference/rtc.py#L162)） |
+| 远端推理 | `refill_seconds` | 0.5 秒 | 直接取配置值（[factory.py#L113](../../../lerobot/src/lerobot/inference/factory.py#L113)） |
+
+周转时间包括预约后的预处理、模型推理与后处理，远端请求还包括传输和排队。观测从采集到预约的等待时间 $t_s-t_o$ 只计入来源年龄，因此结果返回时的来源年龄为 $t_r-t_o=(t_s-t_o)+L$。即使两次请求的周转时间相同，采集后等待较久的观测也会更早达到允许的年龄上限。
+
+首个有效计时样本到来前，周转时间估计值为 $\hat L=0$。首笔请求完成后，调度器暂用其耗时；从第二笔开始，排除首笔冷启动样本，取其余样本中最近至多 100 笔的最大值。为给动作切换预留一个策略周期，有效提前量及常规补充条件为（[execution.py#L222](../../../lerobot/src/lerobot/inference/execution.py#L222)，[execution.py#L357](../../../lerobot/src/lerobot/inference/execution.py#L357)）：
 
 $$
 F_{\mathrm{eff}}=\max(F,\hat L+\Delta),\qquad
 Q\Delta\le F_{\mathrm{eff}}+10^{-9}.
 $$
 
-这里 $Q$ 只计队列未来的动作，已提交端点剩余的插值时间没有加进去。[本地](../../../lerobot/src/lerobot/inference/rtc.py#L162) 用 `queue_threshold / fps` 换算，默认阈值为 30 步；[远端](../../../lerobot/src/lerobot/inference/factory.py#L113) 直接用 `refill_seconds`，默认 0.5 秒。调小配置只能降到周转时间加一步的下限。`aligned` 若已满足整段可播放时长，可能每前进一个端点就再次申请推理，远端引擎会 [发出对应提示](../../../lerobot/src/lerobot/remote_inference/engine.py#L357)。
+以 $f=25$ Hz、$\Delta=40$ ms、$F=80$ ms 为例。首次周转耗时 240 ms，第二次降至 85 ms，此后出现一次 180 ms 的慢请求。由于队列按整步提交，实际触发时的剩余时长可能略短于有效提前量。下表假设其余预约条件均已满足，且窗口内没有更慢的后续请求。
 
-例如 $f=25$ Hz，$\Delta=40$ ms，设 $F=80$ ms。首次周转 240 ms 时，$F_{\mathrm{eff}}=280$ ms，剩 7 步就可申请。第二次周转 85 ms 后，冷启动样本退出估计，$F_{\mathrm{eff}}=125$ ms；剩 4 步尚有 160 ms，剩 3 步才触发。若之后出现一次 180 ms 的慢请求，阈值升到 220 ms，最多可影响接下来 100 笔估计。这个取舍给抖动留下余量，同时使较旧的观测有更多机会参与后续动作。
+| 已完成的请求 | 周转时间估计 | 有效提前量 | 从剩余时长判断触发时机 |
+|---|---:|---:|---|
+| 首次，240 ms | 240 ms | $F_{\mathrm{eff}}=280$ ms | 剩 7 步时为 280 ms，可以预约 |
+| 第二次，85 ms | 85 ms | $F_{\mathrm{eff}}=125$ ms | 剩 4 步时为 160 ms，剩 3 步时为 120 ms，触发预约 |
+| 后续一次，180 ms | 180 ms | 220 ms | 剩 6 步时为 240 ms，剩 5 步时为 200 ms，触发预约 |
 
-调度器最多保留一个 `pending`。故障、停用、等待或已有在途请求时均停止预约。满足播放阈值后，[`begin`](../../../lerobot/src/lerobot/inference/execution.py#L386) 才检查采样时刻和剩余动作。`aligned` 同一任务还要求采集游标和时间都前进；任务版本变化可绕过播放阈值、沿用相同游标，仍须用较新的观测。普通 `append` 会看队列来源：已混有两次请求，或当前端点和单一排队来源不同，都说明已有一块后继在等待，暂不再追加。
+窗口内的一次慢请求最多可影响接下来 100 次估计。取最大值能为延迟抖动留出余量，但提前预约也意味着新块可能依据更早的观测生成。将 $F$ 调低至 $\hat L+\Delta$ 以下，触发时机就不再改变。若有效提前量已覆盖整个执行切片，`aligned` 模式下每提交一个端点并采得新观测，都可能再次预约推理，远端引擎会对此发出提示（[engine.py#L357](../../../lerobot/src/lerobot/remote_inference/engine.py#L357)）。
 
-### 三种“延迟统计”各回答什么
+### 2.2 预约条件与在途请求
 
-- [调度用的 `turnarounds`](../../../lerobot/src/lerobot/inference/execution.py#L444) 在任务版本等身份校验后、检查新块能否使用之前记录。因 trained 覆盖不足而拒绝的请求也能修正下一次估计。
-- [LatencyWindow](../../../lerobot/src/lerobot/inference/latency.py#L23) 是可选诊断窗口，按完成时刻保留最近若干秒的调用，包括首笔。设为零即关闭。控制循环中量到的异步 `get_action` 耗时往往只是出队耗时。
-- [RTC 包的 LatencyTracker](../../../lerobot/src/lerobot/policies/rtc/latency_tracker.py#L32) 提供分位数，`max_latency` 则从上次重置起累计最大值。将它的 `p95()` 代入上式会得到另一套补充策略。
+调度器最多保留一个在途请求 `pending`。发生故障、引擎停用、控制器处于等待状态或已有请求在途时，调度器暂停预约。通过调度检查后，`begin` 校验观测的采集时间和有效期，再根据同一份队列快照确定剩余动作及预计延迟。两种普通动作块的合并方式还分别约束观测和队列来源（[execution.py#L386](../../../lerobot/src/lerobot/inference/execution.py#L386)）。
 
-## 预计延迟与已走步数
+| 合并方式 | 预约条件及其作用 |
+|---|---|
+| `aligned`，任务版本不变 | 采集游标和采集时间均须较上次前进，使新请求对应新的执行进度 |
+| `aligned`，任务版本变化 | 可绕过剩余时长阈值并沿用相同游标，但观测的采集时间仍须晚于上次 |
+| `append` | 若队列中已有两个请求的动作，或队列仅有一个来源但与当前端点的请求不同，说明已有后继块等待执行，暂停追加 |
 
-设快照中有 $R$ 个旧动作，训练最大延迟为 $D$。令 $k=\lceil\hat L/\Delta\rceil$。[`estimate_delay`](../../../lerobot/src/lerobot/inference/execution.py#L120) 在没有剩余动作时返回 0；有剩余动作时，guided 用 $k$，trained 用 $\min(k,D,R)$，其中 $k=0$ 时 trained 先用 $D$ 代替 $k$。普通块调用策略时不带 RTC 参数。这个估计只是在**发起时**决定传入多少延迟。
+> [!NOTE] 调度与诊断使用的延迟统计
+> 调度器在核对请求身份、执行代次和任务版本后记录周转时间，再检查新块是否可用。因此，即便 Trained RTC 因前缀覆盖不足而拒收结果，其周转时间仍可更新调度估计。相比之下，控制循环中异步 `get_action` 的耗时往往只反映出队开销（[execution.py#L444](../../../lerobot/src/lerobot/inference/execution.py#L444)）。
+>
+> | 统计项 | 样本范围与用途 |
+> |---|---|
+> | `turnarounds` | 保存最近至多 100 笔非冷启动样本，以窗口最大值估计补充所需时间 |
+> | `LatencyWindow` | 按完成时刻保留最近若干秒的调用，包括首笔；窗口设为 0 即关闭诊断（[latency.py#L23](../../../lerobot/src/lerobot/inference/latency.py#L23)） |
+> | RTC 的 `LatencyTracker` | 提供分位数，`max_latency` 为上次重置以来的累计最大值；改用 `p95()` 估计 $\hat L$ 会改变补充时机（[latency_tracker.py#L32](../../../lerobot/src/lerobot/policies/rtc/latency_tracker.py#L32)） |
 
-结果到达后，调度器得到两个独立数字：
+## 3. 延迟步数与队列合并
+
+### 3.1 预约时的延迟估计
+
+普通动作块在调用策略时省略 RTC 参数。RTC 则需预估新块生成期间会执行多少步旧动作，以便模型据此约束新轨迹。设预约快照中剩余 $R$ 步旧动作，训练所支持的最大延迟为 $D$ 步，将周转时间估计换算为 $k=\lceil\hat L/\Delta\rceil$ 步。记传给 RTC 的预计延迟为 $d$，其取值由执行模式和可用前缀共同决定（[execution.py#L120](../../../lerobot/src/lerobot/inference/execution.py#L120)）。
+
+| 执行模式 | 无剩余动作时 | 有剩余动作时 |
+|---|---|---|
+| Guided RTC | $d=0$ | 取估计步数 $k$ |
+| Trained RTC | $d=0$ | 取 $\min(k,D,R)$；若 $k=0$，先用 $D$ 代替 $k$，即取 $\min(D,R)$ |
+
+### 3.2 返回时的执行进度与裁剪
+
+结果返回时，调度器先核对在途请求对象、执行代次、任务版本、来源年龄和动作张量。此时可以分别从经过的时间和游标的变化衡量执行进度：$m$ 表示按额定频率折算的步数，$p$ 表示从预约到返回实际提交给插值器的端点数（[execution.py#L434](../../../lerobot/src/lerobot/inference/execution.py#L434)）：
 
 $$
 m=\left\lceil\frac{t_r-t_s}{\Delta}\right\rceil,\qquad p=C_r-C_s.
 $$
 
-$m$ 是按额定频率估算的进度，$p$ 是执行侧真正交给插值器的端点数。若采集阻塞或插值仍在进行，$m$ 可以大于 $p$；若提交正好跨越周期边界，也可能出现相反关系。[接收逻辑](../../../lerobot/src/lerobot/inference/execution.py#L434) 先核对在途请求对象、代次、任务版本、来源年龄和动作张量，再进入下列路径。
+当采集阻塞控制循环，或插值器仍在输出中间值时，经过的时间可能对应多个策略周期，实际提交的端点却较少，即 $m>p$。若提交集中在周期边界附近，也可能出现 $p>m$。因此，预约时的预计延迟 $d$ 用于构造模型条件，返回时则依据各自的时间基准确定新块应裁去的行数。
 
-| 执行方式 | 丢弃前几行 | 旧队列未提交部分 |
-|---|---|---|
-| 普通块 `append` | 0 | 保留，末尾追加新块的执行切片 |
-| 普通块 `aligned` | $C_r-C_o$ | 换成对齐后的新后缀，可混合指定列 |
-| RTC | $\min(m,p)$ | 模型坐标与执行坐标同步替换为新后缀 |
+| 执行方式 | 从新块开头裁去的行数 | 对尚未提交动作的处理 |
+|---|---:|---|
+| 普通块 `append` | 0 | 保留旧队列，将新块的执行切片追加到末尾 |
+| 普通块 `aligned` | $C_r-C_o$ | 以采集观测为起点，用对齐后的新后缀替换旧队列，可按列混合 |
+| RTC | $\min(m,p)$ | 以预约时的条件前缀为起点，同步替换模型坐标和执行坐标下的剩余动作 |
 
-回到开头的例子：$C_o=12,C_s=13,C_r=15$，若 $\Delta=40$ ms、周转 95 ms，则 $m=3,p=2$。新块记为 `b0…b7`，返回时旧队列还有 `a15,a16`。三种结果是：
+**计算示例**：设 $C_o=12,C_s=13,C_r=15$，$\Delta=40$ ms，请求周转时间为 95 ms，则 $m=3,p=2$。新块依次包含 `b0` 至 `b7`，返回时旧队列尚有 `a15`、`a16`。假设新块各行均在执行切片内，身份、时限和前缀覆盖检查均已通过，且未启用混合，合并后的队列分别为：
 
 ```text
 append    a15 a16 b0 b1 b2 b3 b4 b5 b6 b7
-aligned           b3 b4 b5 b6 b7
-RTC               b2 b3 b4 b5 b6 b7
+aligned   b3  b4  b5 b6 b7
+RTC       b2  b3  b4 b5 b6 b7
 ```
 
-假定每行都在执行切片内，所有身份与时限检查通过。RTC 的索引从**预约时拿到的前缀**计算；aligned 多算了拍照至预约间已经提交的一步。首次推理很慢但没有端点提交时，$p=0$，RTC 仍从第 0 行开始。见 [启动与游标的边界案例](../../../lerobot/tests/inference/test_execution.py#L47)。
+从采集到预约，控制器已提交一步动作；从预约到结果返回，又提交了两步。`aligned` 计入这两段进度，因此从第 3 行开始。RTC 以预约时的快照为准，只裁去后两步，从第 2 行开始。同理，首次推理即使耗时很长，只要期间没有提交端点，即 $p=0$，RTC 仍从第 0 行开始（[test_execution.py#L47](../../../lerobot/tests/inference/test_execution.py#L47)）。
 
-### 为什么 trained 同时取最大值和最小值
+### 3.3 Trained RTC 的前缀覆盖条件
 
-有旧前缀的 trained 请求先要求 $\max(m,p)\le\min(d,D)$。这是对模型条件覆盖范围的检查。上例若 $d=2,D=4$，估算已有三步，模型只固定了两步，整块拒收。若 $d=3$，覆盖检查通过；实际裁剪仍用 $\min(m,p)=2$，避免仅因计时就跳过尚未提交的动作。[本地工作线程](../../../lerobot/src/lerobot/inference/rtc.py#L650) 在同代、同任务下连续五次此类丢弃会报告故障；远端引擎 [单独记录接受或拒绝](../../../lerobot/src/lerobot/remote_inference/engine.py#L825)，两者都受来源年龄、期限与耗尽机制约束。
+对于带有旧前缀的 Trained RTC 请求，模型固定的前缀和训练支持的最大延迟都必须覆盖推理期间的进度。调度器取两种进度估计中的较大值，要求 $\max(m,p)\le\min(d,D)$。通过检查后，裁剪只取两种估计中的较小值，避免单凭计时跳过尚未提交的动作（[execution.py#L480](../../../lerobot/src/lerobot/inference/execution.py#L480)）。
 
-普通追加与 RTC 替换由 [ActionQueue.merge](../../../lerobot/src/lerobot/policies/rtc/action_queue.py#L260) 完成。在 RTC 模式中，即便远端配置的 `chunk_merge` 字符串是 `append`，`queue.cfg.enabled` 仍使它走替换分支。若裁剪会吃掉整个 RTC 块，运行时判为故障；`aligned` 遇到空后缀则丢弃本次结果、保留仍有效的未来动作。两者分别见 [RTC 裁剪检查](../../../lerobot/src/lerobot/inference/execution.py#L480) 和 [对齐检查](../../../lerobot/src/lerobot/inference/execution.py#L539)。
+沿用上例，若 $d=2,D=4$，按时间折算的 3 步超出了模型固定的 2 步前缀，调度器拒收整块。若 $d=3$，覆盖检查通过，实际裁剪仍为 $\min(m,p)=2$。在同一执行代次和任务版本下，本地工作线程连续 5 次因覆盖不足丢弃结果会报告故障；远端引擎逐次记录接受或拒绝的结果，两端均受来源年龄、请求期限和队列耗尽条件约束（[rtc.py#L650](../../../lerobot/src/lerobot/inference/rtc.py#L650)，[engine.py#L825](../../../lerobot/src/lerobot/remote_inference/engine.py#L825)）。
 
-## 对齐后的混合：同一将来时刻才能相加
+> [!WARNING] RTC 的替换规则与空后缀
+> 普通追加和 RTC 替换共用 `ActionQueue.merge`。在 RTC 模式下，即使远端配置显示 `chunk_merge=append`，`queue.cfg.enabled` 仍会使队列执行替换。若裁剪耗尽整个 RTC 块，运行时会锁定故障；普通块的 `aligned` 模式遇到空后缀时仅丢弃本次结果，保留仍有效的未来动作（[action_queue.py#L260](../../../lerobot/src/lerobot/policies/rtc/action_queue.py#L260)，[execution.py#L539](../../../lerobot/src/lerobot/inference/execution.py#L539)）。
 
-远端 `mode=chunk` 的 `chunk_merge=auto` 解析为 `aligned`。它要求控制线程在采样与下一次出队之间绑定 $C_o$；[引擎](../../../lerobot/src/lerobot/remote_inference/engine.py#L523) 和 [运行时](../../../lerobot/src/lerobot/inference/execution.py#L232) 共同保证这一点。先丢掉已经过去的行，再对新旧未来中重叠的行按同一相对下标配对。设 $B$ 为 `blend_steps`，$J$ 为显式选择的动作坐标，$\alpha$ 为 `blend_weight`。对重叠区的前 $B$ 行，若来源兼容且旧观测仍新鲜，
+## 4. 时间对齐与逐列混合
+
+远端普通动作块采用 `mode=chunk` 时，默认的 `chunk_merge=auto` 解析为 `aligned`。控制线程在采集观测之后、下一次出队之前，将游标 $C_o$ 与观测绑定。返回时先裁去已过去的 $C_r-C_o$ 行，新后缀与旧队列的首行便都指向下一次提交，后续各行也可按相同下标配对（[engine.py#L523](../../../lerobot/src/lerobot/remote_inference/engine.py#L523)，[execution.py#L232](../../../lerobot/src/lerobot/inference/execution.py#L232)）。
+
+对齐后，设 $o_{ij}$ 和 $n_{ij}$ 分别表示旧队列和新后缀第 $i$ 行、第 $j$ 个坐标的值。记混合窗口长度为 $B$，显式选择的动作坐标集合为 $J$，新值权重为 $\alpha$。在重叠区的前 $B$ 行内，若新旧动作来源兼容且旧观测仍在有效期内，合并后的目标为：
 
 $$
 y_{ij}=\begin{cases}
@@ -87,42 +126,83 @@ n_{ij},&j\notin J.
 \end{cases}
 $$
 
-例如旧行是 `[肩=10, 夹爪=1]`，新行是 `[肩=18, 夹爪=0]`，只混合肩，$\alpha=0.25$，结果是 `[12,0]`。权重在窗口内固定。若全部列都线性混合，夹爪就会收到 0.75；对离散开合命令，这可能改变动作语义。默认 `blend_steps=0`。启用时 [客户端按规范动作名解析列号](../../../lerobot/src/lerobot/remote_inference/chunk_contract.py#L51)，窗口须在执行切片内，权重范围为 $(0,1]$。
+| 远端配置项 | 默认值 | 含义与约束 |
+|---|---|---|
+| `blend_steps` | 0 | 混合步数 $B$，默认关闭；启用时窗口须在执行切片内 |
+| `blend_components` | `[]` | 指定参与混合的连续坐标，客户端按规范动作名解析列号（[chunk_contract.py#L51](../../../lerobot/src/lerobot/remote_inference/chunk_contract.py#L51)） |
+| `blend_weight` | 0.5 | 新值权重 $\alpha$，范围为 $(0,1]$，在整个窗口内固定 |
 
-[兼容性判定](../../../lerobot/src/lerobot/inference/execution.py#L525) 比较任务、版本、代次、会话、服务实例和模型工件身份。任一不符或旧行太老，该行直接用新值。混合行的来源时间取两者较早者，避免一次次混合让旧动作看起来总是刚生成。最后 [replace_future](../../../lerobot/src/lerobot/policies/rtc/action_queue.py#L154) 再核对代次和游标；已交给插值器的端点不在替换范围内。
+例如，旧目标为 `[肩=10, 夹爪=1]`，新目标为 `[肩=18, 夹爪=0]`。若只混合肩关节且 $\alpha=0.25$，肩关节目标为 $0.75\times10+0.25\times18=12$，夹爪直接采用新值，结果为 `[12,0]`。若两列都参与线性混合，夹爪会收到 0.75，离散开合命令经阈值化后可能转向相反的状态。
 
-## 重锚：先还原动作含义，再做时间拼接
+> [!NOTE] 混合动作的来源与有效期
+> 只有任务、任务版本、执行代次、会话、服务实例和模型工件身份均一致，且旧观测仍有效时，调度器才混合该行，否则整行采用新值。混合行沿用两次观测中较早的采集时间，防止重复混合延长旧动作的有效期。写回时，`replace_future` 再次核对队列代次和游标，替换范围仅限尚未提交的动作（[execution.py#L525](../../../lerobot/src/lerobot/inference/execution.py#L525)，[action_queue.py#L154](../../../lerobot/src/lerobot/policies/rtc/action_queue.py#L154)）。
 
-旧观测下肩关节为 10°，模型生成相对位移 `[2°,5°]`，后处理得到绝对目标 `[12°,15°]`。新观测下肩已到 11°。若直接把 `[2°,5°]` 交给新模型，所指的目标变成 `[13°,16°]`。要维持同一组绝对目标，新的相对前缀应为 `[1°,4°]`。
+## 5. 相对动作前缀的重锚
 
-在同一单位和列序下，令 $s$ 是当前原始状态、$M$ 是哪些列使用相对动作的布尔掩码、$\mathcal N$ 是动作归一化，计算
+RTC 将旧块的剩余动作作为新一轮推理的条件时，机器人状态可能已经改变。对于相对动作，同一位移在两个观测时刻对应的绝对目标也随之改变。**重锚**保留旧队列中的绝对目标，以新观测的原始状态为参照重新计算相对位移。以肩关节从 10° 移动到 11° 为例：
+
+| 前缀的构造方式 | 参考角度 | 相对位移 | 对应的绝对目标 |
+|---|---:|---|---|
+| 旧观测下的原始预测 | 10° | `[2°,5°]` | `[12°,15°]` |
+| 新观测下直接沿用旧位移 | 11° | `[2°,5°]` | `[13°,16°]` |
+| 新观测下按绝对目标重锚 | 11° | `[1°,4°]` | `[12°,15°]` |
+
+设 $a_i^{\mathrm{abs}}$ 为剩余序列第 $i$ 行的绝对目标，$s$ 为当前观测的原始状态，两者对应坐标的单位和列序一致。预处理器按关节名构造布尔掩码 $M$，指定需要计算相对位移的列。记动作归一化变换为 $\mathcal N$，未配置归一化时取恒等映射，则模型坐标下的前缀为（[relative_action_processor.py#L125](../../../lerobot/src/lerobot/processor/relative_action_processor.py#L125)，[relative.py#L32](../../../lerobot/src/lerobot/policies/rtc/relative.py#L32)）：
 
 $$
 p_i=\mathcal N(a_i^{\mathrm{abs}}-M\odot s).
 $$
 
-[预处理器](../../../lerobot/src/lerobot/processor/relative_action_processor.py#L125) 根据关节名生成掩码，排除列保留原值。[重锚函数](../../../lerobot/src/lerobot/policies/rtc/relative.py#L32) 使用当前缓存的原始状态，把整段绝对目标改写为相对动作，有归一化步骤时再调用它。每一行都相对同一观测；若把第二行改成相对第一行的增量 3°，条件就变了。追踪历史状态输入时还要核对 [时间索引](../../../lerobot/src/lerobot/processor/relative_action_processor.py#L59)：对 `[B,T_obs,A]` 的状态，通用转换函数取第 0 帧作为当前值。
+计算相对位移时，掩码排除的列保留原值，参与转换的列则在每一行减去同一观测中的对应状态值。上例第二行相对于当前肩关节角度的位移是 $15^\circ-11^\circ=4^\circ$，若改用相邻目标之差 $15^\circ-12^\circ=3^\circ$，就改变了模型接收的条件。训练与部署使用的坐标约定见 [[algorithms/training/index|数据、优化与微调卷]] 的 [[algorithms/training/actions|动作表示]] 与 [[algorithms/training/normalization|归一化]]。
 
-[共享预测层](../../../lerobot/src/lerobot/inference/prediction.py#L96) 在重锚后才重复末行或截断。通用相对 RTC 要求模型坐标与规范坐标同宽、同长度，且当前状态已缓存。若模型多出若干填充列，单凭绝对目标无法知道这些列该如何映射，需要显式适配。普通绝对动作则可保留较宽的模型前缀。参见 [[algorithms/training/actions|动作表示]] 与 [[algorithms/training/normalization|归一化]]。
+> [!WARNING] 历史状态索引与前缀形状
+> 当状态张量形状为 `[B,T_obs,A]`（批大小、观测帧数、状态维度）时，通用转换函数取时间轴第 0 帧作为当前状态，再沿动作时间轴广播。若输入按从旧到新排列，应先核对第 0 帧对应的实际采集时刻，以免整段前缀使用错误的参照状态（[relative_action_processor.py#L59](../../../lerobot/src/lerobot/processor/relative_action_processor.py#L59)）。
+>
+> 通用相对动作 RTC 要求预处理器已缓存当前原始状态，且模型动作与规范动作的步数和维度均相同。若模型输出含有额外的填充列，绝对目标缺少这些列的对应信息，需要显式适配。普通绝对动作可保留维度更大的模型前缀。共享预测层在重锚后才按所需长度重复末行补齐或截断（[prediction.py#L96](../../../lerobot/src/lerobot/inference/prediction.py#L96)）。
 
-## 插值与等待：一次提交可以跨多个电机周期
+## 6. 电机插值与下发许可
 
-[ActionInterpolator](../../../lerobot/src/lerobot/utils/action_interpolator.py#L101) 首次收到端点时直接输出；其后在两个端点 $u,v$ 间生成
+### 6.1 相邻端点的线性插值
+
+队列提交的是策略端点，电机在相邻端点之间按更短的周期接收目标。插值器 `ActionInterpolator` 首次收到端点时直接输出该端点；此后，给定相邻端点 $u,v$ 和插值倍率 $N$，插值器按等时间间隔产生 $N$ 个目标，其中第 $j$ 个目标为（[action_interpolator.py#L101](../../../lerobot/src/lerobot/utils/action_interpolator.py#L101)）：
 
 $$
 z_j=u+\frac{j}{N}(v-u),\qquad j=1,\ldots,N.
 $$
 
-末行直接复制 $v$。从 2 到 8，$N=3$，实际依次送出 4、6、8，游标只在接收 8 作为下一端点时增加一次。读 `get()` 之后的 `emitted_policy_action` 依次为假、假、真。用 `needs_new_action()` 在出队前标记录制帧就会标到 4。插值适用于有线性意义的坐标；这个类对整个向量插值，与 `aligned` 混合的列白名单相互独立。
+末步直接复制端点 $v$，以保留策略输出的精确数值。例如，从 2 移动到 8，取 $N=3$，电机依次收到 4、6、8。游标在目标 8 提交给插值器时就已增加一次，随后三个周期均不再递增。线性插值适用于具有线性意义的坐标；该插值器处理整个动作向量，`aligned` 模式下指定的混合列只约束队列合并。
 
-每个电机周期都经过 [下发许可检查](../../../lerobot/src/lerobot/inference/dispatch.py#L88)。假设刚发送 4，到了 6 时当前端点所依据的观测超过 `max_observation_age_s`，即使缓存里还有 6 和 8，[运行时](../../../lerobot/src/lerobot/inference/execution.py#L590) 也会锁定故障。下发层清插值，调用可用的本地保持动作，成功后确认等待。新的目标进入空插值器时按首个端点处理。
+> [!NOTE] 录制策略动作的时刻
+> 每次 `get()` 返回后，`emitted_policy_action` 指示本次输出是否为策略端点。上例三个周期的取值依次为 `False`、`False`、`True`，应在输出 8 时录制策略动作。若在出队前按 `needs_new_action()` 选择录制帧，记录的将是首个插值结果 4。
 
-还有一种不同的情形：已经执行过动作，到了需要新端点的时刻，队列恰好为空。若 `action_starvation_grace_s=0`，立即故障；正值允许一次限时恢复。[耗尽处理](../../../lerobot/src/lerobot/inference/execution.py#L270) 撤销旧代次、保留旧请求原来的截止时刻，等待保持确认后重新采集。旧请求截止时刻到工作端完成失效处理才解除，宽限时间始终从耗尽算起，新推理也须在其中完成。相比之下，来源过期已经触发故障，不能用耗尽宽限来延长寿命。可对照 [原请求期限与恢复边界](../../../lerobot/tests/inference/test_starvation.py#L56)。
+### 6.2 来源过期与队列耗尽
 
-## 先看时间预算，再选合并方式
+下发层在每个电机周期检查执行许可，检查范围包括当前端点所依据的观测。若刚发出 4，到下发 6 时观测年龄已超过 `max_observation_age_s`，即使缓存里还有 6 和 8，运行时也会锁定故障。下发层随即清空插值状态，调用可用的本地保持动作，成功后确认等待。插值器清空后，下一次获准提交的目标按首个端点处理（[dispatch.py#L88](../../../lerobot/src/lerobot/inference/dispatch.py#L88)，[execution.py#L590](../../../lerobot/src/lerobot/inference/execution.py#L590)）。
 
-[RTC 原始工作](https://www.physicalintelligence.company/research/real_time_chunking) 讨论怎样让下一块生成时就考虑已承诺的轨迹。这里的 `append`、`aligned`、按列混合和来源年龄检查都在模型之外执行。它们不引入训练损失。只有选择 `rtc_trained` 时，调度器还须按训练记录的 $D$ 限制条件长度；一个固定播放阈值无法替代这种训练条件。
+队列耗尽发生在已经执行过动作、插值器需要下一端点而队列恰好为空的时刻。若 `action_starvation_grace_s=0`，运行时立即报告故障；正值允许在限定时间内恢复。宽限期从耗尽时刻起算，必须覆盖保持确认、重新采集观测和新一轮推理，具体过程如下（[execution.py#L270](../../../lerobot/src/lerobot/inference/execution.py#L270)）：
 
-例如普通块每次可播 $E=8$ 行，$f=25$ Hz，总共 320 ms。若实测周转稳定为 120 ms、采集到预约几乎没有等待，取有效提前量 160 ms，则还剩四步时开始预测。`append` 保留四步，下一块的首步大约在拍照后 160 ms 才开始，末步约在 440 ms 处提交。若最大来源年龄是 400 ms，后面就有过期风险，尽管模型每次都能在耗尽前算完。`aligned` 会改用与现场进度对应的后缀，代价是可播行数缩短；若模型在当前状态有多条相距很远的可行轨迹，单纯混合可能产生一条碰撞路径，应优先考虑在生成阶段就约束前缀。
+| 阶段 | 状态变化与时间约束 |
+|---|---|
+| 发现耗尽 | 撤销旧执行代次，进入等待；若仍有请求在途，保留其原截止时刻 |
+| 确认保持 | 电机线程成功执行保持动作并确认后，重新采集观测 |
+| 处理旧请求 | 工作线程完成旧请求的失效处理后，才解除原截止时刻的约束 |
+| 恢复执行 | 新请求须在耗尽宽限期内完成并通过接收检查；超过仍有效的期限则触发故障（[test_starvation.py#L56](../../../lerobot/tests/inference/test_starvation.py#L56)） |
 
-定位一次停顿时，把 $t_o,t_s,t_r,C_o,C_s,C_r$ 与 `trimmed_actions` 放在一起看。若 $t_s-t_o$ 大，先查采集和工作线程何时取到观测；若 $t_r-t_s$ 大，再拆服务端耗时和传输；若 $p$ 小而 $m$ 大，检查控制周期、等待和插值。远端请求各阶段的身份与时限见 [[architecture/remote|远端推理的会话与故障]]。
+## 7. 时间预算、调度选择与故障诊断
+
+选择合并方式时，既要估计新块能否及时返回，也要核算最后一步提交时的来源年龄。设普通动作块每次可执行 $E=8$ 行，$f=25$ Hz，整段时长为 320 ms。若周转时间稳定在 120 ms，采集到预约的等待可以忽略，取有效提前量 160 ms，则队列还剩 4 步时开始预测，新块预计在队列耗尽前 40 ms 返回。
+
+采用 `append` 时，控制器会先执行剩余 4 步，新块首步约在采集后 160 ms 提交。其余 7 步各相隔 40 ms，因此末步约在 $160+7\times40=440$ ms 时提交。若最大来源年龄为 400 ms，即使每次推理都能按时完成，末步仍有过期风险。来源过期会直接锁定故障，队列耗尽的宽限期无法延长观测的有效期。
+
+采用 `aligned` 可以按实际进度裁去已经过去的预测，代价是新块可执行的行数减少。若同一状态下有多条相距较远的可行轨迹，逐列混合还可能使中间目标落入障碍物。此时可采用 [RTC 原始工作](https://www.physicalintelligence.company/research/real_time_chunking)中的前缀约束，让模型在生成新块时就考虑等待期间将执行的轨迹。
+
+顺序追加、时间对齐、逐列混合与来源年龄检查均在模型外完成，不引入额外的训练损失。选择 `rtc_trained` 时，调度器还须依据训练记录的 $D$ 限制条件前缀长度；调高补充阈值只能改变请求时机。若采用同步推理，策略在 `select_action` 内部维护执行队列，其重规划时机见 [[architecture/inference|推理引擎]]。
+
+定位执行停顿时，可按请求 ID 汇总 $t_o,t_s,t_r,C_o,C_s,C_r$ 与 `trimmed_actions`，先区分观测等待和请求周转，再将实际提交数与裁剪行数对照。远端请求还需核对各阶段的会话身份和截止时刻，详见 [[architecture/remote|远端推理的会话与故障]]。
+
+| 观测结果 | 优先检查项 |
+|---|---|
+| $t_s-t_o$ 较大 | 核对采集完成时刻与工作线程取得观测的时刻，定位预约前的等待 |
+| $t_r-t_s$ 较大 | 分解预处理、推理和后处理耗时；远端另查服务端排队与网络传输 |
+| $p$ 较小而 $m$ 较大 | 检查控制周期、等待状态和插值进度，确认实际提交了多少个端点 |
+| `trimmed_actions` 与预期不符 | 对照合并方式，分别核算 `append` 的 0 行、`aligned` 的 $C_r-C_o$ 行和 RTC 的 $\min(m,p)$ 行 |

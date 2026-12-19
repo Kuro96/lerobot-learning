@@ -1,37 +1,53 @@
-# 实时动作分块：让新轨迹接上正在执行的动作
-[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/training/index|方法卷]] · [[algorithms/control/scheduling|下一章：动作调度]]
+# 实时动作分块（RTC）：异步重规划中的动作前缀约束
 
-机器人正从杯子左侧绕过去。此时拍照，模型用 80 ms 算出新轨迹，控制器在这段时间里又提交了四个动作。即使新轨迹从照片里的姿态出发完全可行，它也可能选择从右侧绕行。直接跳过新轨迹的前四步，只校正了时间，两个方案在第五步仍会分叉。
+[[../../index|书架]] · [[algorithms/index|算法目录]] · [[algorithms/control/index|推理调度与真机控制卷]] · [[algorithms/control/scheduling|下一章：动作调度]]
 
-Real-Time Chunking（RTC）把**等待期间预计会执行的旧动作**交给模型，让它在生成新轨迹时就看到这段约束。这个问题有两个层次：模型怎样利用前缀，本章推导；动作实际走了几步、返回结果从哪一行开始播，见 [[algorithms/control/scheduling|延迟估计、队列合并与插值]]。
+实时动作分块（Real-Time Chunking，RTC）将推理期间预计会执行的旧动作作为新动作块的前缀，以减小异步重规划时的轨迹跳变。[Guided RTC](https://www.physicalintelligence.company/research/real_time_chunking)（`guided`）在采样时根据前缀偏差修正速度场；[Trained RTC](https://arxiv.org/abs/2512.05964)（`trained`）在训练时学习给定前缀下的后续轨迹分布，采样时固定这段前缀。在 LeRobot 0.7.2 中，推理引擎通过 `predict_action_chunk` 向策略传入动作前缀和预计延迟。
 
-## 一张时间表，两种前缀
+## 1. 异步重规划与动作前缀
 
-设每次预测 $P$ 步，动作宽度为 $A$，旧队列在发起预测时还有 $R$ 步。$H$ 是 `execution_horizon`，即本次可提供的前缀长度；$d$ 是 `inference_delay`，即估计的等待步数。下标从零开始，区间右端开。取 $P=8,R=6,H=5,d=2$：
+从采集观测到新动作块返回，控制器仍在执行旧轨迹。例如，推理耗时为 80 ms，期间控制器又提交了 4 个动作，跳过新块的前 4 步即可对齐时间。然而，若两条轨迹分别从杯子的左侧和右侧绕行，即使从采集观测时的姿态出发都可行，新块的第 5 步也可能与刚提交的第 4 个动作相距很远。
 
-```text
-新块的相对位置        0   1   2   3   4   5   6   7
-旧块未提交部分       p0  p1  p2  p3  p4  p5
-发送给策略的前缀     p0  p1  p2  p3  p4
-guided，LINEAR 权重   1   1  .75 .50 .25  0   0   0
-trained，固定值      p0  p1   ·   ·   ·   ·   ·   ·
-```
+### 1.1 前缀长度与预计延迟
 
-`guided` 的连续流模型在采样时逐步修正速度；`trained` 的 PI0.5 在训练时学会从给定的干净动作续写，采样时只固定前 $d$ 行。这里的前缀都是动作。图像、指令组成的 Transformer 上下文也叫 prefix，两者长度、掩码和更新频率各自独立。
+RTC 在生成阶段就引入这段重叠轨迹。记单次预测长度为 $P$，动作维度为 $A$，发起预测时旧队列中尚未提交的 $R$ 个动作为 $p_0,\ldots,p_{R-1}$。`execution_horizon` 指定可传给策略的前缀长度 $H$，`inference_delay` 则给出等待期间预计提交的动作步数 $d$。下标从 0 开始，区间左闭右开。取 $P=8,R=6,H=5,d=2$，两种模式的约束如下：
 
-[调用边界 `_prepare_continuation`](../../../lerobot/src/lerobot/inference/prediction.py#L77) 接受未加批次维的模型坐标 `[R,A]`。相对动作须先按新观测重锚。`R=0` 时返回 `None`，非零延迟会被拒绝；`0<R<H` 时重复末行至 $H$，再取前 $H$ 行。`trained` 仍按真实 $R$ 校验 $d$。这和模型内部为了匹配噪声张量而做的零填充是两个步骤：前者决定有意义的时间窗口，后者对齐计算形状。首次预测没有历史，走普通采样。
+| 新块中的相对步 $i$ | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 旧块尚未提交的动作 | $p_0$ | $p_1$ | $p_2$ | $p_3$ | $p_4$ | $p_5$ | — | — |
+| 传给策略的动作前缀 | $p_0$ | $p_1$ | $p_2$ | $p_3$ | $p_4$ | — | — | — |
+| `guided` 的 `LINEAR` 权重 | 1 | 1 | 0.75 | 0.50 | 0.25 | 0 | 0 | 0 |
+| `trained` 固定的动作 | $p_0$ | $p_1$ | — | — | — | — | — | — |
 
-## Guided：从干净端残差推回速度
+预计等待期间将提交 $p_0$ 和 $p_1$，因此新块中第一个可能执行的动作下标为 $i=2$。在这一时刻，通用 `guided` 仍以 0.75 的权重引导新轨迹接近 $p_2$，随后逐步减小旧动作的影响。`trained` 只固定前 $d$ 步，从 $i=2$ 起即可根据新观测和已确定的动作重新规划。返回后实际跳过的步数由控制器确定，详见 [[algorithms/control/scheduling|延迟估计、队列合并与插值]]。
 
-以 PI0、PI0.5 和 SmolVLA 用的 `NOISE_AT_ONE` 为例。$a$ 是干净动作，$\epsilon$ 是噪声，训练路径为 $x_t=(1-t)a+t\epsilon$，目标速度为 $\epsilon-a$。从 $t=1$ 往 $0$ 积分，步长 $\Delta t<0$。若把当前速度 $v_\theta(x_t,t,o)$ 一直外推到干净端，得到
+### 1.2 前缀的坐标与张量形状
+
+动作前缀与图像、指令组成的 Transformer 前缀各有独立的长度、掩码和更新频率。对于相对动作，同一个绝对目标在两次观测下对应的位移可能不同，因此推理引擎须先以新观测中的机器人状态为锚点，重新计算旧目标在模型坐标系中的表示（动作参考系与归一化见 [[algorithms/training/index|数据、优化与微调卷]]）。
+
+记批大小为 $B$。推理引擎先用 `_prepare_continuation` 确定传入策略的动作序列，通用引导处理器 `RTCProcessor.denoise_step` 再将其与当前带噪动作块对齐。下表以模型内部和实际动作维度均为 $A$ 的情形为例（[prediction.py#L77](../../../lerobot/src/lerobot/inference/prediction.py#L77)，[modeling_rtc.py#L172](../../../lerobot/src/lerobot/policies/rtc/modeling_rtc.py#L172)）。
+
+| 阶段 | 张量形状 | 处理规则 |
+|---|---|---|
+| 读取旧队列 | `[R,A]` | 模型坐标下的动作不带批次维。$R=0$ 时返回 `None`，此时只接受零延迟，首次预测采用普通采样 |
+| 构造动作前缀 | `[H,A]` | $R\ge H$ 时截取前 $H$ 行；$0<R<H$ 时重复末行，直至补足 $H$ 行 |
+| 对齐带噪动作块 | `[P,A]` 或 `[B,P,A]` | 二维输入临时增加批次维，前缀补零至 `[B,P,A]`，返回时恢复输入的维数 |
+| 广播时间权重 | `[1,P,1]` | 沿批次维和动作维广播，时间窗口外各行的权重为零 |
+
+> [!NOTE] 重复末行与补零的作用
+> 重复末行使引导窗口内的每一步都有参考动作，`trained` 校验延迟时仍以真实的 $R$ 为准。若绕过推理引擎，直接传入短于 $H$ 的前缀，引导处理器会先缩短有效窗口，再补零以匹配噪声张量。若模型内部的动作维度大于 $A$，补零的额外列也参与权重广播。
+
+## 2. Guided RTC：基于前缀残差的速度修正
+
+### 2.1 干净动作估计与引导方向
+
+π0、π0.5 和 SmolVLA 采用 `NOISE_AT_ONE` 时间约定。记干净动作块为 $a$，噪声为 $\epsilon$，观测条件为 $o$。训练时的插值路径为 $x_t=(1-t)a+t\epsilon$，目标速度为 $\epsilon-a$。采样从 $t=1$ 向 $0$ 积分，步长 $\Delta t<0$。沿当前速度 $v_\theta(x_t,t,o)$ 外推至干净端，可得到动作估计 $\hat a$ 及其相对于旧动作前缀 $p$ 的加权残差 $e$：
 
 $$
 \hat a=x_t-t v_\theta,\qquad e=W\odot(p-\hat a).
 $$
 
-这里 $p$ 为上一块的剩余动作。`RTCProcessor.denoise_step` 接受 `[P,A]` 或 `[B,P,A]`，对齐前缀到 `[B,P,A]`，再让 `[1,P,1]` 的 $W$ 沿批次和动作列广播。若直接传入比 $H$ 短的前缀，处理器会先缩短有效窗口。补到模型内部宽度的额外列也参加广播，时间窗口外的行权重为零。见 [实际形状与补齐](../../../lerobot/src/lerobot/policies/rtc/modeling_rtc.py#L172)。
-
-沿着减小前缀偏差的方向，可以用向量–雅可比积 $c=(\partial\hat a/\partial x_t)^\top e$ 修正速度。令 $\tau=1-t$，在 $0<t<1$ 内，[权重和返回值](../../../lerobot/src/lerobot/policies/rtc/modeling_rtc.py#L216) 可化为
+其中 $W$ 决定各动作步对残差的贡献。由于残差定义在干净端，而积分更新作用于当前的 $x_t$，引导方向由向量–雅可比积 $c=(\partial\hat a/\partial x_t)^\top e$ 给出。令 $\tau=1-t$，在 $0<t<1$ 内，随流时间变化的引导权重 $g(t)$ 与修正后的速度 $v'$ 可写为（[modeling_rtc.py#L216](../../../lerobot/src/lerobot/policies/rtc/modeling_rtc.py#L216)）：
 
 $$
 g(t)=\min\left(g_{\max},\,\frac{t}{\tau}\frac{t^2+\tau^2}{t^2}\right)
@@ -39,13 +55,18 @@ g(t)=\min\left(g_{\max},\,\frac{t}{\tau}\frac{t^2+\tau^2}{t^2}\right)
 \qquad v'=v_\theta-g(t)c.
 $$
 
-源码用 `nan_to_num` 处理奇异值并取上限，默认 $g_{\max}=10$。Euler 更新 $x_{t+\Delta t}=x_t+\Delta t\,v'$。由于步长为负，正残差会把更新推向较大的动作值。比如某列 $t=0.5,x_t=0.6,v=0.4,p=0.8,W=0.5$，有 $\hat a=0.4,e=0.2,g=2$。取 $c=e$，则 $v'=0$；若 $\Delta t=-0.1$，本步保留 $0.6$，原速度会走到 $0.56$。即使 $W=1$，这也只是一次有限修正。
+代入 Euler 更新式 $x_{t+\Delta t}=x_t+\Delta t\,v'$，引导项对动作的增量为 $-\Delta t\,g(t)c$。由于步长为负，正的修正分量会使更新后的动作值高于原速度给出的结果。实现中用 `nan_to_num` 处理端点处的奇异值，再按 `max_guidance_weight` 限制引导强度，默认 $g_{\max}=10$。
 
-**为什么算例取 $c=e$？** [原始 RTC 工作](https://www.physicalintelligence.company/research/real_time_chunking) 的引导思路可以写成上面的雅可比积。若对整个速度网络求导，矩阵包含 $I-t\,\partial v_\theta/\partial x_t$。本地 0.7.2 [先 `clone().detach()`](../../../lerobot/src/lerobot/policies/rtc/modeling_rtc.py#L177)，[先算 `v_t`，随后才给 `x_t` 开梯度](../../../lerobot/src/lerobot/policies/rtc/modeling_rtc.py#L216)，并把 `err` 分离后作为 `grad_outputs`。按这条执行顺序，通常的去噪器没有记录从该输入到 `v_t` 的梯度路径，雅可比只剩显式的恒等项。计算图仍要支持 `autograd.grad`，因此 [guided 的外层上下文](../../../lerobot/src/lerobot/inference/prediction.py#L51) 特意关掉 `inference_mode`，保留内部局部启用梯度的能力。阅读函数说明时还要核对符号：说明中的加号与第 220 行实际执行的减号不同。
+以单个动作分量为例，取 $t=0.5,x_t=0.6,v=0.4,p=0.8,W=0.5$，得到 $\hat a=0.4,e=0.2,g=2$。取 $c=e$，则 $v'=0$。当 $\Delta t=-0.1$ 时，引导后的动作值保持为 $0.6$，按原速度更新则为 $0.56$。即使 $W=1$，每次积分也只施加有限的修正，采样结果仍可能与给定前缀有偏差。
 
-### 四种时间权重
+> [!NOTE] LeRobot 0.7.2 的计算图与速度符号
+> 若梯度经过速度网络，干净动作估计的雅可比矩阵为 $I-t\,\partial v_\theta/\partial x_t$。本地实现先对输入执行 `clone().detach()`，算出 `v_t` 后才为 `x_t` 启用梯度，并将分离后的 `err` 作为 `grad_outputs`。此时求导将速度视作常量，矩阵只剩恒等项，故 $c=e$（[modeling_rtc.py#L177](../../../lerobot/src/lerobot/policies/rtc/modeling_rtc.py#L177)，[modeling_rtc.py#L216](../../../lerobot/src/lerobot/policies/rtc/modeling_rtc.py#L216)）。
+>
+> 为允许处理器在局部启用梯度并调用 `autograd.grad`，`guided` 的外层推理上下文关闭了 `inference_mode`。函数说明中的干净端外推式使用加号，实际执行的第 220 行使用减号，与上述负步长约定一致（[prediction.py#L51](../../../lerobot/src/lerobot/inference/prediction.py#L51)）。
 
-设有效终点 $h=\min(H,\text{传入前缀行数})$，起点 $s=\min(d,h)$。在 $[0,s)$ 内权重均为 1，在 $[h,P)$ 内均为 0。过渡段 $s\le i<h$ 令 $u_i=(h-i)/(h-s+1)$，它取等距网格去掉两个端点后的值。
+### 2.2 动作步的权重分布
+
+引导强度 $g(t)$ 随去噪进度变化，$W_i$ 则随动作在块内的相对步 $i$ 变化。设有效窗口的终点为 $h=\min(H,\text{传入前缀行数})$，过渡段起点为 $s=\min(d,h)$。在 $[0,s)$ 内权重均为 1，在 $[h,P)$ 内均为 0。对过渡段 $s\le i<h$，取等距网格去掉两个端点后的值 $u_i=(h-i)/(h-s+1)$。
 
 | `prefix_attention_schedule` | 过渡段 $W_i$ | 当 $s=2,h=5$ |
 |---|---|---|
@@ -54,70 +75,119 @@ $$
 | `LINEAR`（默认） | $u_i$ | 0.75，0.5，0.25 |
 | `EXP` | $u_i(\exp(u_i)-1)/(e-1)$ | 约 0.488，0.189，0.041 |
 
-[权重生成实现](../../../lerobot/src/lerobot/policies/rtc/modeling_rtc.py#L255) 把权重乘在动作残差上。调这个配置不会改变 Transformer 的注意力矩阵。`ZEROS` 在 $d>0$ 时仍保留最前面 $s$ 行，`ONES` 也只覆盖到 $h$。若 $d\ge h$，过渡段消失，四种选择相同；若没有传入前缀，处理器直接调用原去噪器。
+尽管参数名中含有 `attention`，这些权重直接乘在动作残差上，Transformer 的注意力矩阵保持不变。当 $d>0$ 时，`ZEROS` 仍保留前 $s$ 行的单位权重；`ONES` 也只覆盖到 $h$ 之前。当 $d\ge h$ 时，过渡段为空，四种方案等价。若没有动作前缀，处理器直接调用原去噪器（[modeling_rtc.py#L255](../../../lerobot/src/lerobot/policies/rtc/modeling_rtc.py#L255)）。
 
-时间方向也要成对转换。Evo1 的噪声在 $t=0$，其 [采样器](../../../lerobot/src/lerobot/policies/evo1/flow_matching.py#L451) 进入 [共享积分器](../../../lerobot/src/lerobot/policies/common/flow_matching.py#L382) 后，以 $1-t$ 和 $-v$ 调用 RTC，再把返回速度取负，按自己的正步长积分。只翻转时间会使干净端估计指错方向。
+> [!WARNING] 流时间与速度的方向须同时转换
+> Evo1 将噪声端设在 $t=0$，以正步长积分。为复用通用引导处理器，共享积分器以 $1-t$ 和 $-v$ 调用 RTC，再将返回的速度取负，恢复原来的积分方向。若只翻转时间，外推得到的干净动作估计就会偏向相反方向（[evo1/flow_matching.py#L451](../../../lerobot/src/lerobot/policies/evo1/flow_matching.py#L451)，[common/flow_matching.py#L382](../../../lerobot/src/lerobot/policies/common/flow_matching.py#L382)）。
 
-## Trained：把等待时间放进训练分布
+## 3. Trained RTC：以干净动作前缀为条件的流匹配
 
-[Training-Time Action Conditioning](https://arxiv.org/abs/2512.05964) 的关键问题是：能否让网络直接看到等待期间已确定的动作，并学习剩余轨迹的条件分布？本地实现可从 [[algorithms/vla/pi05|PI0.5]] 的 `forward` 追踪到逐动作时间条件和损失归约。训练开关是 **`policy.rtc_training_max_delay`**，记为 $D$；推理时另选 `rtc.mode`。默认 $D=0$，配置要求 $0\le D<P$，见 [PI05Config](../../../lerobot/src/lerobot/policies/pi05/configuration_pi05.py#L77)。
+Training-Time Action Conditioning 将等待期间已确定的动作与当前观测共同作为生成条件。训练时，[[algorithms/vla/pi05|π0.5]] 从示范轨迹中随机选取一段前缀，保留其干净动作，只对后缀加噪。这样，同一条示范可以对应多种等待时长，模型学习的是给定观测和已确定动作后，剩余轨迹的条件分布。
 
-1. 对每个样本独立抽 $d_b\sim\mathrm{Uniform}\{0,\ldots,D\}$，构造 $M_{bi}=[i<d_b]$。`D=0` 直接返回空掩码（`None`）。[采样实现](../../../lerobot/src/lerobot/policies/pi05/modeling_pi05.py#L126) 包含最大值 $D$，也保留无前缀样本。
-2. PI0.5 [默认时间分布](../../../lerobot/src/lerobot/policies/pi05/configuration_pi05.py#L62) 为 $t_b=0.999\,\mathrm{Beta}(1.5,1)+0.001$。有掩码时，时间从 `[B]` 展开为 `[B,P]`，$t_{bi}=(1-M_{bi})t_b$。以 `[B,P,1]` 广播得到 $x_{bi}=(1-t_{bi})a_{bi}+t_{bi}\epsilon_{bi}$。前缀直接取示范动作，后缀同一条轨迹共享一个噪声时间。见 [流匹配输入](../../../lerobot/src/lerobot/policies/common/flow_matching.py#L232)。
-3. [动作专家](../../../lerobot/src/lerobot/policies/pi05/modeling_pi05.py#L824) 对时间做正弦嵌入和 MLP 映射，得到按位置变化的 AdaRMS 条件。模型既读到前缀数值，又通过零时间知道这些位置是干净的。[逐元素均方误差](../../../lerobot/src/lerobot/policies/pi05/modeling_pi05.py#L926) 仍以 $\epsilon-a$ 为目标。
-4. [策略层](../../../lerobot/src/lerobot/policies/pi05/modeling_pi05.py#L1587) 先裁回真实动作宽度 $A$，再用 `prefix_mask | pad.time.action` 排除干净前缀和越过 episode 末尾的补帧。记有效位置为 $V_{bi}$，默认损失为
+### 3.1 逐动作步的流时间与损失归约
+
+训练参数 `policy.rtc_training_max_delay` 指定最大延迟 $D$，配置要求 $0\le D<P$，默认 $D=0$。推理模式由 `rtc.mode` 单独选择。训练时，设 $b$ 为样本下标，$i$ 为动作步下标，π0.5 的 `forward` 按下表构造前缀掩码和逐步流时间（[configuration_pi05.py#L77](../../../lerobot/src/lerobot/policies/pi05/configuration_pi05.py#L77)）。
+
+| 阶段 | 形状 | 计算与含义 |
+|---|---|---|
+| 采样前缀长度 | `[B]` → `[B,P]` | 独立抽取 $d_b\sim\mathrm{Uniform}\{0,\ldots,D\}$，令 $M_{bi}=[i<d_b]$。采样包含 0 和 $D$；若 $D=0$，直接返回 `None`（[modeling_pi05.py#L126](../../../lerobot/src/lerobot/policies/pi05/modeling_pi05.py#L126)） |
+| 采样流时间 | `[B]` | 默认 $t_b=0.999\,\mathrm{Beta}(1.5,1)+0.001$，每条轨迹的后缀共享一个流时间（[configuration_pi05.py#L62](../../../lerobot/src/lerobot/policies/pi05/configuration_pi05.py#L62)） |
+| 构造带噪动作 | `[B,P]` → `[B,P,1]` | 有掩码时令 $t_{bi}=(1-M_{bi})t_b$，沿动作维广播后得到 $x_{bi}=(1-t_{bi})a_{bi}+t_{bi}\epsilon_{bi}$（[flow_matching.py#L232](../../../lerobot/src/lerobot/policies/common/flow_matching.py#L232)） |
+| 编码时间条件 | 每个动作步一组条件 | 对 $t_{bi}$ 做正弦嵌入和 MLP 映射，得到动作专家的 AdaRMS 条件。前缀的零时间表明该步输入为干净示范动作（[modeling_pi05.py#L824](../../../lerobot/src/lerobot/policies/pi05/modeling_pi05.py#L824)） |
+
+速度预测仍以 $\epsilon-a$ 为目标，先计算逐元素平方误差。策略层将误差张量裁回真实动作维度 $A$，再用 `prefix_mask | pad.time.action` 排除干净前缀和超出回合末尾的补帧。记 $V_{bi}$ 为剩余有效步的指示量，$k$ 为动作分量下标，默认损失按全批有效标量数归约（[modeling_pi05.py#L926](../../../lerobot/src/lerobot/policies/pi05/modeling_pi05.py#L926)，[modeling_pi05.py#L1587](../../../lerobot/src/lerobot/policies/pi05/modeling_pi05.py#L1587)）：
 
 $$
 \mathcal L=\frac{\sum_{b,i,k} V_{bi}\left(v_{\theta,bik}-(\epsilon_{bik}-a_{bik})\right)^2}
 {\max(1,A\sum_{b,i}V_{bi})}.
 $$
 
-设 $B=2,P=5,A=2,D=2$，本次抽到 $(2,0)$，第一条末尾另有一步补帧。第一条有效位置为 2、3，第二条五步全有效。若每个有效元素误差平方分别为 4 和 1，默认结果为 $(4\times4+10\times1)/14=13/7$。`reduction="none"` 则给出 `[4,1]`，再对样本等权平均是 2.5。两种归约对短后缀的权重不同，接样本加权训练时应明确选哪一个。[归约源码](../../../lerobot/src/lerobot/policies/pi05/modeling_pi05.py#L140) 把分母下限设为 1，全被排除的样本在逐样本结果中贡献零。
+设 $B=2,P=5,A=2,D=2$，两条样本抽到的前缀长度为 $(2,0)$。第一条样本末尾另有一步补帧，只有下标为 2、3 的动作有效，共 4 个标量；第二条样本的 5 步均有效，共 10 个标量。若两条样本中每个有效元素的平方误差分别为 4 和 1，默认损失为 $(4\times4+10\times1)/14=13/7$。
 
-### 推理时的硬约束
+若设置 `reduction="none"`，逐样本归约返回 `[4,1]`，再等权平均得到 2.5。此时第一条样本的权重从 $4/14$ 增至 $1/2$。因此，采用样本加权训练时，即使给各样本指定相同的权重，短后缀对损失的贡献也可能高于默认归约。归约分母的下限为 1，全部动作步都被排除的样本在逐样本结果中取零（[modeling_pi05.py#L140](../../../lerobot/src/lerobot/policies/pi05/modeling_pi05.py#L140)）。
 
-[PI05Pytorch.sample_actions](../../../lerobot/src/lerobot/policies/pi05/modeling_pi05.py#L977) 按 `rtc_config.mode` 分支。`trained` 要求兼容检查点，调用 [`_prepare_trained_rtc_prefix`](../../../lerobot/src/lerobot/policies/pi05/modeling_pi05.py#L76) 检查有限值、批次、长度和列数，必要时扩展单批次、给模型的额外列补零。只有 $i<d$ 的行进入布尔掩码。每个 [Euler 步](../../../lerobot/src/lerobot/policies/common/flow_matching.py#L370) 都执行以下操作：
+### 3.2 推理时的硬前缀约束
+
+推理时，`PI05Pytorch.sample_actions` 按 `rtc_config.mode` 选择采样路径。`trained` 要求检查点经过相应训练。当 $d>0$ 时，布尔掩码只选中 $i<d$ 的动作步。为使前缀在每次速度求值时都与训练条件一致，采样器在 Euler 更新前后各写入一次给定动作（[modeling_pi05.py#L977](../../../lerobot/src/lerobot/policies/pi05/modeling_pi05.py#L977)，[flow_matching.py#L370](../../../lerobot/src/lerobot/policies/common/flow_matching.py#L370)）：
 
 ```text
-把 x 的前 d 行覆盖为 p
-把对应的模型时间设为干净端 0，其余行使用当前时间
-计算普通条件速度 v，令 x ← x + Δt · v
-再次把 x 的前 d 行覆盖为 p
+x ← 初始噪声
+对每个 Euler 步 (t, Δt)：
+    x[:, :d, :] ← p[:, :d, :]
+    前 d 步的流时间设为 0，其余动作步的流时间设为 t
+    v ← 根据观测、x 和逐动作步的流时间预测条件速度
+    x ← x + Δt · v
+    x[:, :d, :] ← p[:, :d, :]
+返回 x
 ```
 
-最后一次覆盖保证采样结果也满足约束。这个分支省去了引导的梯度计算。把 $H$ 从 5 提到 7 而保持 $d=2$，固定的仍是两行；`max_guidance_weight` 和四种过渡权重只参与通用 `guided` 分支。
+最后一次覆盖保证返回块的前 $d$ 行与给定动作完全一致。这条采样路径省去了引导所需的梯度计算，`max_guidance_weight` 和四种过渡权重仅用于通用 `guided` 分支。例如，当 $D=2$ 且 $P\ge9$ 时，将 $H$ 从 5 增至 7 仍满足下节的窗口限制。只要保持 $d=2$，固定的仍是前两行。
 
-部署还有三道界限：
+> [!NOTE] 硬前缀的形状校验
+> 构造掩码前，`_prepare_trained_rtc_prefix` 会检查前缀数值是否有限、批大小是否匹配、行数是否足以覆盖 $d$，以及动作维度是否超过模型内部维度。批大小为 1 的前缀可扩展到整个批次，模型额外的动作列用零补齐（[modeling_pi05.py#L76](../../../lerobot/src/lerobot/policies/pi05/modeling_pi05.py#L76)）。
 
-- [本地和服务端共用的准入条件](../../../lerobot/src/lerobot/policies/rtc/configuration_rtc.py#L29) 是 $D>0,\ D\le H\le P-D$。需要 $P\ge2D$ 才存在这样的窗口。比如 $P=8,D=5$ 能通过训练配置，部署无可行窗口。本地 rollout [另查 `queue_threshold` 至少为 $D$](../../../lerobot/src/lerobot/rollout/context.py#L119)。
-- [单次预测](../../../lerobot/src/lerobot/inference/prediction.py#L145) 要求 $0\le d\le\min(D,R,H)$。复制末行无法增加真实覆盖量。
-- [接收结果](../../../lerobot/src/lerobot/inference/execution.py#L476) 时，若有旧动作，实测耗时折算步数和实际提交步数都须落在本次条件长度与训练上限内。估计两步却实际走了三步，第三步在生成时是自由变量，返回块会被丢弃。提高 $H$ 只能改善前缀容量；持续超出 $D$ 时要缩短周转时间、降低策略频率，或改用兼容的 guided 模式。
+### 3.3 部署窗口与延迟上限
 
-## 同一个执行模式，模型怎样读前缀
+训练配置只要求最长前缀短于动作块；部署时还须在前缀窗口内外各保留至少 $D$ 步。因此，训练配置有效并不保证存在可用的部署窗口。例如，$P=8,D=5$ 满足训练条件，部署时却要求 $H$ 同时不小于 5 且不大于 3。推理引擎在以下三个阶段分别检查这些约束：
 
-引擎依据 [策略声明](../../../lerobot/src/lerobot/policies/pretrained.py#L474) 协商 `rtc_guided` 和 `rtc_trained`。`rtc_guided` 约定了调用参数，具体如何利用前缀由策略决定。比较以下实现，可以判断调权重是否有效。
+| 阶段 | `trained` 的约束 | 依据 |
+|---|---|---|
+| 部署配置 | 本地和服务端均要求 $D>0,\ D\le H\le P-D$，可行窗口存在的条件为 $P\ge2D$ | 本地 rollout 还要求 `queue_threshold` 至少为 $D$（[configuration_rtc.py#L29](../../../lerobot/src/lerobot/policies/rtc/configuration_rtc.py#L29)，[context.py#L119](../../../lerobot/src/lerobot/rollout/context.py#L119)） |
+| 发起预测 | $0\le d\le\min(D,R,H)$ | 复制末行可补足形状，实际可用的旧动作仍只有 $R$ 步（[prediction.py#L145](../../../lerobot/src/lerobot/inference/prediction.py#L145)） |
+| 接收结果 | 有旧动作时，实测耗时折算的步数和实际提交步数均须小于或等于 $\min(d,D)$ | 取两者的较大值校验，越界即丢弃返回块（[execution.py#L476](../../../lerobot/src/lerobot/inference/execution.py#L476)） |
 
-| 策略 | 进入采样器后的路径 |
+> [!WARNING] 实际提交步数超过条件长度
+> 若预计等待 2 步，实际却提交了 3 步，模型生成新块时仍可自由选择第 3 步。此时即使旧动作充足，返回块也会被丢弃。增大 $H$ 只能扩展可提供的前缀；若实际延迟持续超过训练上限 $D$，应缩短推理周转时间、降低策略频率，或改用策略支持的 `guided` 模式。
+
+## 4. 不同策略的前缀处理方式
+
+推理引擎依据策略声明协商 `rtc_guided` 和 `rtc_trained` 两种执行模式。`rtc_guided` 统一了传入动作前缀和预计延迟的接口，各策略对前缀的处理方式仍有差异。判断时间权重是否有效，关键在于采样器是否调用了第 2 节的通用速度修正过程（[pretrained.py#L474](../../../lerobot/src/lerobot/policies/pretrained.py#L474)）。
+
+| 策略 | 采样路径与适用条件 |
 |---|---|
-| [PI0](../../../lerobot/src/lerobot/policies/pi0/modeling_pi0.py#L704)、[SmolVLA](../../../lerobot/src/lerobot/policies/smolvla/modeling_smolvla.py#L812)、PI0.5、Evo1 | 共享 Euler 积分与通用速度修正。PI0.5 另有前述 `trained` 路径。 |
-| [FineART-VLA](../../../lerobot/src/lerobot/policies/fineart_vla/modeling_fineart_vla.py#L1601) | 继承 PI0.5，含语言因果标记的分支也把 RTC 参数传回 [父类采样器](../../../lerobot/src/lerobot/policies/fineart_vla/modeling_fineart_vla.py#L248)。[训练](../../../lerobot/src/lerobot/policies/fineart_vla/modeling_fineart_vla.py#L791) 仅在没有 `text_labels`、`predict_actions` 且未启用 FAST 损失时直接用父类 `forward`。判断检查点的硬前缀训练经历时要查实际训练分支。 |
-| [LingBot-VLA v2](../../../lerobot/src/lerobot/policies/lingbot_vla_v2/modeling_lingbot_vla_v2.py#L1178) | 有前缀且启用 RTC 时绕过整段 CUDA 图回放，在逐步循环中冻结参数、单独调用引导，并转回原精度。 |
-| [MolmoAct2](../../../lerobot/src/lerobot/policies/molmoact2/modeling_molmoact2.py#L635) | 仅连续动作模式声明 RTC。其 [独立循环](../../../lerobot/src/lerobot/policies/molmoact2/modeling_molmoact2.py#L1883) 自行翻时间和速度；声明的预测长度是 `n_action_steps`。 |
+| π0、π0.5、SmolVLA、Evo1 | 共用 Euler 积分器和通用速度修正，π0.5 另支持第 3 节的 `trained` 路径（[modeling_pi0.py#L704](../../../lerobot/src/lerobot/policies/pi0/modeling_pi0.py#L704)，[modeling_smolvla.py#L812](../../../lerobot/src/lerobot/policies/smolvla/modeling_smolvla.py#L812)） |
+| FineART-VLA | 继承 π0.5 的采样机制，含语言因果标记的分支也将 RTC 参数传回父类采样器（[modeling_fineart_vla.py#L1601](../../../lerobot/src/lerobot/policies/fineart_vla/modeling_fineart_vla.py#L1601)，[modeling_fineart_vla.py#L248](../../../lerobot/src/lerobot/policies/fineart_vla/modeling_fineart_vla.py#L248)） |
+| LingBot-VLA v2 | 启用 RTC 且有前缀时，绕过整段 CUDA 图回放，在逐步去噪循环中冻结参数、单独调用引导，再将速度转回原精度（[modeling_lingbot_vla_v2.py#L1178](../../../lerobot/src/lerobot/policies/lingbot_vla_v2/modeling_lingbot_vla_v2.py#L1178)） |
+| MolmoAct2 | 仅连续动作模式声明支持 RTC，声明的预测长度为 `n_action_steps`。独立采样循环自行转换时间与速度方向（[modeling_molmoact2.py#L635](../../../lerobot/src/lerobot/policies/molmoact2/modeling_molmoact2.py#L635)，[modeling_molmoact2.py#L1883](../../../lerobot/src/lerobot/policies/molmoact2/modeling_molmoact2.py#L1883)） |
 
-另有两类策略从生成过程本身约束前缀：
+> [!NOTE] FineART-VLA 的训练分支
+> 只有在批次中同时缺少 `text_labels` 和 `predict_actions`，且未启用 FAST 动作损失时，训练才直接调用 π0.5 的 `forward`。为判断检查点是否接受过硬前缀训练，需结合训练批次的字段与损失配置，确认实际采用的训练分支（[modeling_fineart_vla.py#L791](../../../lerobot/src/lerobot/policies/fineart_vla/modeling_fineart_vla.py#L791)）。
 
-**GR00T N1.7：从旧动作初始化，再控制每行的更新速度。** [包装器](../../../lerobot/src/lerobot/policies/groot/modeling_groot.py#L368) 忽略尾部全零行，限制重叠长度 $h$，把冻结长度截到 $[0,h]$。原生相对动作分支因旧锚点和逐时间步统计量的差异而关闭原生前缀。全零恰好是合法结尾时，按值识别填充也会把这些行略去。[动作头](../../../lerobot/src/lerobot/policies/groot/groot_n1_7.py#L677) 把旧动作尾部复制到开头，冻结区的速度乘 0，区外乘 1。中间 $m$ 行第 $j=1,\dots,m$ 行乘
+### 4.1 GR00T N1.7 的逐步速度缩放
+
+GR00T N1.7 将有效前缀末尾的 $h$ 步复制到新块开头，以此初始化重叠区。冻结步数由预计延迟 $d$ 截断到 $[0,h]$ 得到，冻结区的速度乘以 0，重叠区以外的速度乘以 1。设重叠区内尚有 $m$ 步未冻结，令 $r$ 为 `rtc_ramp_rate`（默认值为 6），则过渡段中第 $j=1,\dots,m$ 步的速度乘以下列系数（[groot_n1_7.py#L677](../../../lerobot/src/lerobot/policies/groot/groot_n1_7.py#L677)）：
 
 $$
 \frac{1-\exp(-rj/(m+1))}{\max(1-\exp(-r),10^{-8})},
 $$
 
-其中 `rtc_ramp_rate` 默认 6。这里逐渐放开的是速度更新幅度，和 `EXP` 对旧轨迹残差逐渐减权的含义不同。
+其中，越靠近冻结区的动作步，速度缩放系数越小，初始复制的动作在积分过程中保留得越多。随着 $j$ 增大，系数逐渐增大，模型可以对旧动作作更大幅度的调整。通用 `guided` 的 `EXP` 权重则沿过渡段递减，逐步减弱旧轨迹残差对速度的修正。
 
-**NAT-VLA：把已确定动作编码成生成前缀。** [直接预测](../../../lerobot/src/lerobot/policies/nat_vla/modeling_nat_vla.py#L173) 要求动作宽度不超过 `group_width` 才声明 RTC。它在 [完整 latent 边界](../../../lerobot/src/lerobot/policies/nat_vla/nat_tokenizer.py#L50) 中找第一个覆盖 $d$ 的长度；该长度要短于目标块且能从传入前缀取出，否则从空前缀开始。例如可选边界为 8、16、24、32，延迟 9 步会选择 16。即使有 20 步旧动作，若外层只传 $H=10$ 步，策略仍凑不出 16 步前缀。取到前缀后，分词器 [重复末行、重编码并保留对应 token](../../../lerobot/src/lerobot/policies/nat_vla/nat_tokenizer.py#L101)。`select_action` 另有固定 `rtc_steps` 的双流预取，见 [[algorithms/vla/nat|NAT 的流式解码]]。该路径的训练信号来自 [动作 token 交叉熵与 z-loss](../../../lerobot/src/lerobot/policies/nat_vla/modeling_nat_vla.py#L139)，和 PI0.5 的干净前缀流匹配分属两种机制。
+> [!WARNING] 尾部全零动作与相对动作
+> GR00T N1.7 在确定重叠长度 $h$ 前会忽略尾部全零行。若合法轨迹恰好以全零动作结束，这些动作也会被当作填充而略去。此外，原生相对动作依赖旧观测锚点和逐时间步的归一化统计量，直接复用可能使动作方向出错，因此该分支关闭原生前缀约束（[modeling_groot.py#L368](../../../lerobot/src/lerobot/policies/groot/modeling_groot.py#L368)）。
 
-## 选择与定位
+### 4.2 NAT-VLA 的离散动作前缀
 
-已有普通流匹配权重、能接受柔性衔接时，先查 `supports_rtc()` 和 `predict_action_chunk` 签名，再用 guided。只有 `rtc_config` 字段的策略也可能沿用 [默认的 `supports_rtc=False`](../../../lerobot/src/lerobot/policies/pretrained.py#L414)，例如 [PI0-FAST 的处理器初始化](../../../lerobot/src/lerobot/policies/pi0_fast/modeling_pi0_fast.py#L977) 并未给它声明 RTC 能力。要让前几步严格固定，应先确认兼容权重的训练路径和实际等待分布，再选 trained。
+NAT-VLA 在动作维度不超过 `group_width` 时声明支持 RTC。每个潜变量（latent）对应一段连续动作，因此整块预测时，策略将 $d$ 向上取整到最近的完整潜变量边界。所得前缀须短于目标块，且传入的旧动作必须足以覆盖这段前缀，否则生成过程从空前缀开始（[modeling_nat_vla.py#L173](../../../lerobot/src/lerobot/policies/nat_vla/modeling_nat_vla.py#L173)，[nat_tokenizer.py#L50](../../../lerobot/src/lerobot/policies/nat_vla/nat_tokenizer.py#L50)）。
 
-如果轨迹在衔接处跳变，先对照模型收到的前缀、当前关节状态与旧绝对目标；再查本次 $d$ 和实际提交步数。通用 guided 可开 [调试跟踪](../../../lerobot/src/lerobot/policies/rtc/modeling_rtc.py#L242)，逐步看 `weights`、`err`、`correction` 和 `guidance_weight`。若输入前缀本身已错位，增大引导会加强错误目标。追踪两套动作坐标如何产生，见 [[architecture/inference|推理引擎与动作块契约]]。
+例如，完整潜变量的边界依次为 8、16、24、32 步，延迟为 9 步时，最短可用前缀为 16 步。即使旧队列还有 20 步动作，若推理引擎只传入 $H=10$ 步，策略仍无法取得 16 步前缀。取得足够的动作后，分词器重复末行补足整块，重新编码并只保留前缀对应的 token（[nat_tokenizer.py#L101](../../../lerobot/src/lerobot/policies/nat_vla/nat_tokenizer.py#L101)）。
+
+在训练阶段，NAT-VLA 采用动作 token 的交叉熵与 z-loss，推理时根据已有 token 续写离散序列（[modeling_nat_vla.py#L139](../../../lerobot/src/lerobot/policies/nat_vla/modeling_nat_vla.py#L139)）。相比之下，π0.5 在连续动作空间中以干净前缀为条件学习速度场。除整块预测外，NAT-VLA 的 `select_action` 还支持按固定的 `rtc_steps` 进行双流预取，详见 [[algorithms/vla/nat|NAT 的流式解码]]。
+
+## 5. 模式选择与衔接误差诊断
+
+已有普通流匹配权重且允许前缀存在少量偏差时，可先检查 `supports_rtc()` 的返回值和 `predict_action_chunk` 的参数签名，再选用 `guided`。若任务要求前几步严格固定，适合采用 `trained`。此时需确认检查点实际经过干净前缀训练，并用部署时的等待步数分布检验训练上限和前缀窗口是否足够。
+
+| 适用路径 | 参数 | 默认值 | 对前缀约束的作用 |
+|---|---|---|---|
+| 通用 `guided` | `prefix_attention_schedule` | `LINEAR` | 控制各动作步的残差权重，过渡段为空时四种方案等价 |
+| 通用 `guided` | `max_guidance_weight` | 10 | 限制各积分步的引导强度，仅当引导权重受到截断时，提高上限才会改变该步的修正量 |
+| π0.5 训练 | `policy.rtc_training_max_delay` | 0 | 指定训练时采样的最大前缀长度；默认关闭干净前缀训练 |
+| GR00T N1.7 | `rtc_ramp_rate` | 6 | 控制重叠区内速度缩放系数的增长快慢，冻结步数由预计延迟和重叠长度决定 |
+
+> [!NOTE] 策略的 RTC 能力声明
+> 策略基类的 `supports_rtc()` 默认返回 `False`。例如，π0-FAST 的配置中虽有 `rtc_config` 字段，初始化处理器时也会读取该配置，但策略仍沿用基类的能力声明。选择执行模式时应以策略实际声明的能力为准（[pretrained.py#L414](../../../lerobot/src/lerobot/policies/pretrained.py#L414)，[modeling_pi0_fast.py#L977](../../../lerobot/src/lerobot/policies/pi0_fast/modeling_pi0_fast.py#L977)）。
+
+若轨迹在衔接处跳变，先将模型收到的前缀按当前关节状态还原为绝对目标，与旧队列中对应时刻的目标逐步比较，再核对本次预计延迟 $d$ 与实际提交步数。若前缀已发生坐标错位，增大引导权重会使新轨迹进一步靠近错误目标。两套动作坐标的转换过程见 [[architecture/inference|推理引擎与动作块契约]]。
+
+确认坐标和时间对齐后，可启用通用 `guided` 的调试跟踪。对同一动作步，先检查 `weights` 是否符合预期的过渡曲线，再观察每次去噪时的加权残差 `err` 和修正方向 `correction`，最后结合 `guidance_weight` 判断速度修正的实际幅度（[modeling_rtc.py#L242](../../../lerobot/src/lerobot/policies/rtc/modeling_rtc.py#L242)）。
