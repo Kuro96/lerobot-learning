@@ -1,14 +1,14 @@
-# 源码地图：按目录、命令和注册名查找实现
+# 源码地图：目录职责、命令入口与模型注册表
 
-[[../../index|书架]] · [[architecture/index|架构目录]] · [[algorithms/index|算法目录]]
+[[../../index|书架]] · [[architecture/index|架构目录]] · [[architecture/operations/index|运维与案例卷]] · [[architecture/operations/journeys|上一章：跨模块故障追踪案例]] · [[algorithms/foundations/objectives|下一章：训练目标与损失归约（第二册）]] · [[algorithms/index|算法目录]]
 
-本页以 [LeRobot 0.7.2 对应的本地提交](https://github.com/huggingface/lerobot/tree/7b8becc3678ce997f3ed942d2f46db538642b266)为基线。定位时有三个入口：已知目录，找谁维护状态；已知命令，找配置和装配；已知模型的 `type`，直接进具体算法。表中的源码路径相对于本页，笔记链接指向本书或算法书。
+本章以 LeRobot 0.7.2 为基线，汇总数据采集、训练与在线执行等子系统的源码入口（[对应的本地提交](https://github.com/huggingface/lerobot/tree/7b8becc3678ce997f3ed942d2f46db538642b266)）。查找实现时，可按目录确定状态归属，按命令定位负责配置解析与组件装配的脚本，或按配置中的 `type` 查找策略和奖励模型的注册点。表中的源码路径均相对于本章，章节链接指向架构书中的调用流程或算法书中的原理推导。
 
-## 一级目录与职责
+## 1. 一级子目录与子系统职责
 
-[src/lerobot](../../../lerobot/src/lerobot/) 顶层有 29 个包含 Python 文件的子目录，共 710 个 `.py` 文件；另有三个根层 Python 文件和一个资源目录。文件数用来说明每个主题落在哪里，包含生成的协议代码和随仓库分发的模型实现。依赖方向另见 [[architecture/core/packages|包依赖图]]。
+核心包中有 29 个包含 Python 文件的一级子目录，合计 710 个 `.py` 文件，其中包括自动生成的协议代码和随仓库分发的模型实现（[src/lerobot](../../../lerobot/src/lerobot/)）。包根目录下另有 3 个 Python 文件和 1 个资源目录。下表按子系统列出文件分布与主要职责，包之间的依赖方向见 [[architecture/core/packages|包依赖图]]。
 
-| 目录 | 文件数 | 由这里决定的事 | 首读章节 |
+| 目录 | 文件数 | 主要职责 | 相关章节 |
 |---|---:|---|---|
 | [scripts](../../../lerobot/src/lerobot/scripts/) | 25 | 把参数、工厂和生命周期组装成一次运行 | [[architecture/core/configuration\|配置]] |
 | [configs](../../../lerobot/src/lerobot/configs/) | 12 | 类型、默认值、选择注册、时间偏移、训练和评测设置 | [[architecture/core/configuration\|配置]] |
@@ -40,13 +40,13 @@
 | [remote_inference](../../../lerobot/src/lerobot/remote_inference/) | 9 | 服务发现、会话、远端模型、请求与编解码 | [[architecture/runtime/remote\|远端推理]] |
 | [transport](../../../lerobot/src/lerobot/transport/) | 9 | 消息协议、载荷传送及 RL 使用的服务定义 | [[architecture/runtime/transport\|传输]] |
 
-根层的 [__init__.py](../../../lerobot/src/lerobot/__init__.py#L34) 提供版本和部分 extra 信息。[__version__.py](../../../lerobot/src/lerobot/__version__.py) 与 [构建声明](../../../lerobot/pyproject.toml)用于查版本来源。[lerobot_types.py](../../../lerobot/src/lerobot/lerobot_types.py#L60) 给出动作、预测和 `EnvTransition` 等跨包契约。[templates](../../../lerobot/src/lerobot/templates/) 保存策略和奖励模型卡模板；数据集使用[独立模板](../../../lerobot/src/lerobot/datasets/card_template.md)。
+包的初始化模块提供版本号和部分可选依赖组（extra）的信息（[`__init__.py`](../../../lerobot/src/lerobot/__init__.py#L34)）。版本号的来源可通过版本文件与构建声明核查（[`__version__.py`](../../../lerobot/src/lerobot/__version__.py)、[构建声明](../../../lerobot/pyproject.toml)）。公共类型模块定义动作、预测和 `EnvTransition` 等跨包契约（[lerobot_types.py](../../../lerobot/src/lerobot/lerobot_types.py#L60)）。策略与奖励模型的模型卡模板存放在同一目录，数据集卡使用独立模板（[templates](../../../lerobot/src/lerobot/templates/)、[数据集卡模板](../../../lerobot/src/lerobot/datasets/card_template.md)）。
 
-## 23 个命令：从入口查到交付物
+## 2. 命令注册表与入口脚本
 
-完整注册表在 [pyproject.toml](../../../lerobot/pyproject.toml#L402)。下表按运行目的排列。点命令名进入对应脚本，点章节名追踪内部调用。
+构建声明将 23 个命令名映射到各自的脚本入口（[pyproject.toml](../../../lerobot/pyproject.toml#L402)）。下表按任务排列，涵盖设备探测与校准、示范采集、数据处理、模型训练、仿真评测和真机部署。命令名链接到入口脚本，相关章节说明脚本如何装配各组件并管理其生命周期。
 
-| 命令 | 入口最终处理什么 | 深入阅读 |
+| 命令 | 主要任务与输出 | 相关章节 |
 |---|---|---|
 | [lerobot-info](../../../lerobot/src/lerobot/scripts/lerobot_info.py#L68) | 解释器、依赖、设备与已安装的脚本信息 | [[architecture/core/packages\|依赖]] |
 | [lerobot-find-port](../../../lerobot/src/lerobot/scripts/lerobot_find_port.py) | 串口设备定位 | [[architecture/hardware/devices\|设备]] |
@@ -72,13 +72,14 @@
 | [lerobot-policy-server](../../../lerobot/src/lerobot/scripts/lerobot_policy_server.py) | 提供推理会话和动作块 | [[architecture/runtime/remote\|策略服务]] |
 | [lerobot-rollout](../../../lerobot/src/lerobot/scripts/lerobot_rollout.py) | 装配在线控制、推理和可选采集 | [[architecture/runtime/rollout\|执行]] |
 
-`scripts` 中另有两个迁移工具：[给数据集增加分位数](../../../lerobot/src/lerobot/scripts/augment_dataset_quantile_stats.py#L213)、[把 v2.1 布局迁移到 v3.0](../../../lerobot/src/lerobot/scripts/convert_dataset_v21_to_v30.py#L467)。在线强化学习的[训练入口](../../../lerobot/src/lerobot/rl/train_rl.py)在 `rl` 内，使用独立配置、回放与更新循环。看到 `train` 字样时，先确认要复现的是哪个循环。
+> [!NOTE] 命令注册表之外的数据迁移与训练入口
+> `scripts` 目录还提供两个迁移工具，分别用于补充数据集的分位数统计量和将数据集布局从 v2.1 迁移到 v3.0（[augment_dataset_quantile_stats.py](../../../lerobot/src/lerobot/scripts/augment_dataset_quantile_stats.py#L213)、[convert_dataset_v21_to_v30.py](../../../lerobot/src/lerobot/scripts/convert_dataset_v21_to_v30.py#L467)）。复现实验时，应按训练方式选择入口：离线训练由 `lerobot-train` 启动，在线强化学习则从 `rl` 包启动，使用独立的配置、经验回放与更新循环（[train_rl.py](../../../lerobot/src/lerobot/rl/train_rl.py)）。
 
-## 31 个策略注册名
+## 3. 策略注册名与模型类解析
 
-从[策略包导出](../../../lerobot/src/lerobot/policies/__init__.py#L15)找到配置，沿[动态类解析](../../../lerobot/src/lerobot/policies/factory.py#L84)进入建模模块。表中左栏直达配置注册点，中栏直达算法推导。分组按本书的教学顺序。
+各策略的配置类由策略包统一导出（[策略包导出](../../../lerobot/src/lerobot/policies/__init__.py#L15)）。策略工厂按 `type` 查找对应的配置类，再从建模模块中动态解析策略类（[动态类解析](../../../lerobot/src/lerobot/policies/factory.py#L84)）。下表按本书的讲解顺序列出 31 个策略注册名，每行依次给出配置注册点、算法推导所在的专章和该策略的实现要点。
 
-| `type` | 专章 | 在实现中先追踪的差异 |
+| `type` | 算法专章 | 主要实现差异 |
 |---|---|---|
 | [`act`](../../../lerobot/src/lerobot/policies/act/configuration_act.py#L22) | [[algorithms/imitation/act\|ACT]] | 训练潜变量、动作块与时间集成 |
 | [`diffusion`](../../../lerobot/src/lerobot/policies/diffusion/configuration_diffusion.py#L23) | [[algorithms/imitation/diffusion\|Diffusion Policy]] | 历史偏移和去噪后的执行切片 |
@@ -86,7 +87,7 @@
 | [`multi_task_dit`](../../../lerobot/src/lerobot/policies/multi_task_dit/configuration_multi_task_dit.py#L24) | [[algorithms/imitation/multitask\|Multi-Task DiT]] | 条件调制、扩散或流目标 |
 | [`pi0`](../../../lerobot/src/lerobot/policies/pi0/configuration_pi0.py#L30) | [[algorithms/vla/pi0\|π0]] | 状态位置与有效动作归约 |
 | [`pi05`](../../../lerobot/src/lerobot/policies/pi05/configuration_pi05.py#L30) | [[algorithms/vla/pi05\|π0.5]] | 状态提示、记忆与训练期 RTC |
-| [`pi0_fast`](../../../lerobot/src/lerobot/policies/pi0_fast/configuration_pi0_fast.py#L30) | [[algorithms/vla/fast\|π0-FAST]] | 频域动作词元与逆变换 |
+| [`pi0_fast`](../../../lerobot/src/lerobot/policies/pi0_fast/configuration_pi0_fast.py#L30) | [[algorithms/vla/fast\|π0-FAST]] | 频域动作 token 与逆变换 |
 | [`smolvla`](../../../lerobot/src/lerobot/policies/smolvla/configuration_smolvla.py#L24) | [[algorithms/vla/smolvla\|SmolVLA]] | 交替注意力与层数匹配 |
 | [`groot`](../../../lerobot/src/lerobot/policies/groot/configuration_groot.py#L244) | [[algorithms/vla/groot\|GR00T N1.7]] | 原生动作规格与机体映射 |
 | [`xvla`](../../../lerobot/src/lerobot/policies/xvla/configuration_xvla.py#L78) | [[algorithms/vla/xvla\|X-VLA]] | 域编号、软提示与动作空间 |
@@ -112,22 +113,23 @@
 | [`tdmpc`](../../../lerobot/src/lerobot/policies/tdmpc/configuration_tdmpc.py#L23) | [[algorithms/rl/tdmpc\|TD-MPC]] | 潜空间展开、价值与规划 |
 | [`gaussian_actor`](../../../lerobot/src/lerobot/policies/gaussian_actor/configuration_gaussian_actor.py#L84) | [[algorithms/rl/sac\|Gaussian Actor 和 SAC]] | 单步连续采样与可选离散动作 |
 
-`gaussian_actor` 选择策略，`sac` 选择更新规则。两者通过[强化学习算法工厂](../../../lerobot/src/lerobot/rl/algorithms/factory.py#L62)接合。`policies/rtc` 提供[[algorithms/control/rtc|实时分块]]，`rollout/strategies/dagger.py` 管理[[algorithms/imitation/dagger|接管式采集]]。这些机制能与多种模型组合。
+> [!NOTE] 策略、更新规则与执行机制的组合
+> 在线强化学习分别配置策略和更新规则。例如，`gaussian_actor` 指定动作采样策略，`sac` 指定更新规则，二者由算法工厂组合（[强化学习算法工厂](../../../lerobot/src/lerobot/rl/algorithms/factory.py#L62)）。执行与采集机制也可供多种模型复用：`policies/rtc` 提供 [[algorithms/control/rtc|实时分块]]，`rollout/strategies/dagger.py` 管理 [[algorithms/imitation/dagger|接管式采集]]。
 
-## 奖励注册表与再利用
+## 4. 奖励模型注册表与评分结果的复用
 
-| 奖励配置 | 首读章节 | 主要用途 |
+下表列出 4 个奖励模型的配置注册名。奖励模型基类根据子类是否重写训练用的 `forward` 方法判断模型能否参与训练（[奖励基类](../../../lerobot/src/lerobot/rewards/pretrained.py#L185)）。逐帧评分器由评分工厂单独构建（[评分工厂](../../../lerobot/src/lerobot/rewards/factory.py#L150)）。若要将预测的进度用于动作学习，还需通过样本加权器将进度信号转换为训练样本的权重（[样本加权器](../../../lerobot/src/lerobot/utils/sample_weighting.py#L133)，详见 [[algorithms/reward/weighting|RA-BC]]）。
+
+| 奖励配置 | 算法专章 | 主要用途 |
 |---|---|---|
 | [`reward_classifier`](../../../lerobot/src/lerobot/rewards/classifier/configuration_classifier.py#L21) | [[algorithms/reward/classifier\|分类器]] | 学习事件或成功信号 |
 | [`sarm`](../../../lerobot/src/lerobot/rewards/sarm/configuration_sarm.py#L46) | [[algorithms/reward/sarm\|SARM]] | 学习阶段与阶段内进度 |
 | [`topreward`](../../../lerobot/src/lerobot/rewards/topreward/configuration_topreward.py#L49) | [[algorithms/reward/topreward\|TOPReward]] | 通过指定词的对数概率评分，本地推理 |
 | [`robometer`](../../../lerobot/src/lerobot/rewards/robometer/configuration_robometer.py#L66) | [[algorithms/reward/robometer\|RoboMeter]] | 从视频读出进度等信号，本地推理 |
 
-[奖励基类](../../../lerobot/src/lerobot/rewards/pretrained.py#L185)以是否覆盖训练 `forward` 判断可训练性；[评分工厂](../../../lerobot/src/lerobot/rewards/factory.py#L150)另行构建帧评分器。把进度再用于动作学习还需要[样本加权器](../../../lerobot/src/lerobot/utils/sample_weighting.py#L133)，细节见 [[algorithms/reward/weighting|RA-BC]]。
+## 5. 核心包外的工程资料与核查路径
 
-## 核心包外的工程证据
-
-| 需要查明的问题 | 先看哪里 | 再对照什么 |
+| 核查问题 | 查阅入口 | 核对依据 |
 |---|---|---|
 | 一个行为是公开约定还是实现细节 | [用户文档](../../../lerobot/docs/source/)、[入门向导](../../../lerobot/AGENT_GUIDE.md) | [tests](../../../lerobot/tests/) 中的输入输出例子、对应脚本的实际分支 |
 | 旧数据或模型如何移植 | [数据移植示例](../../../lerobot/examples/port_datasets/)、[兼容性示例](../../../lerobot/examples/backward_compatibility/) | [归一化迁移](../../../lerobot/src/lerobot/processor/migrate_policy_normalization.py)、[数据编辑工具](../../../lerobot/src/lerobot/datasets/dataset_tools.py#L330) |
@@ -135,4 +137,4 @@
 | 如何把模型计算和控制周期分开测量 | [模型基准](../../../lerobot/benchmarks/)、[RTC 示例](../../../lerobot/examples/rtc/)、[远端推理示例](../../../lerobot/examples/remote_inference/) | [计时器](../../../lerobot/src/lerobot/utils/cycle_timer.py#L353)与[[architecture/operations/telemetry\|实测时钟]] |
 | 哪些依赖、容器、用例共同决定发布结果 | [构建脚本](../../../lerobot/setup.py)、[发行文件](../../../lerobot/MANIFEST.in)、[锁文件](../../../lerobot/uv.lock)、[容器](../../../lerobot/docker/) | [自动化工作流](../../../lerobot/.github/workflows/)、[端到端目标](../../../lerobot/Makefile)、[仿真任务工具](../../../lerobot/scripts/ci/) |
 
-如果要动手改接口，从 [[architecture/operations/extensions|扩展设计]] 反查改动影响。若已有一个错误观测或回合编号，从 [[architecture/operations/journeys|跨模块追踪]] 开始，先锁定第一处产生分歧的调用。
+评估接口变更的影响时，可按 [[architecture/operations/extensions|扩展设计]] 中的接口契约，核查哪些模块提供或使用该接口，以及调用方依赖哪些输入与输出。若已知异常观测或回合编号，可按 [[architecture/operations/journeys|跨模块追踪]] 中的方法，沿调用链逐步比对同一帧的数据，定位实际值与预期值首次出现偏差的调用。

@@ -1,56 +1,100 @@
-# 扩展点设计：把变化放到能解释它的地方
+# 扩展点设计：插件装配、接口契约与状态恢复
 
-[[../../index|书架]] · [[architecture/index|架构目录]] · [[architecture/operations/journeys|下一章：跨模块案例]]
+[[../../index|书架]] · [[architecture/index|架构目录]] · [[architecture/operations/index|运维与案例卷]] · [[architecture/operations/operations|上一章：作业、性能与发布]] · [[architecture/operations/journeys|下一章：跨模块案例]]
 
-考虑四个需求：为现有手臂换相机、为同一个相机改名字、为策略加入过去两帧、把推理结果送给远端执行器。它们都会改变传到模型的内容，扩展位置却分别是设备、字段映射、策略及数据采样、推理协议。选错位置会让下一个消费者重复做相同转换。
+扩展机制将第三方设备、策略和处理步骤接入数据采集、训练与在线执行流程。配置类声明可选类型，工厂负责定位实现，策略与处理器实例各自维护运行状态。LeRobot 0.7.2 通过 `register_third_party_plugins` 自动发现已安装的插件，也可在解析命令行配置时通过 `load_plugin` 显式加载指定包。
 
-## 发现、注册、构造、恢复
+## 1. 扩展边界与状态所有权
 
-**发现。** [register_third_party_plugins](../../../lerobot/src/lerobot/utils/import_utils.py#L251) 遍历已安装发行包的元数据名，识别 `lerobot_robot_`、`lerobot_camera_`、`lerobot_teleoperator_`、`lerobot_policy_`、`lerobot_env_`、`lerobot_strategy_` 六种前缀。实现拿这个名字直接导入。排查时同时核对发行元数据中的名字、实际可导入的名字和脚本是否调用发现函数。自动发现路径记录导入异常后还会继续，真正报“未知类型”的地方可能离原始错误很远。
+为同一台机械臂更换相机时，设备驱动负责解释新设备的输出；若只是更改相机名称，训练与推理共用一份字段映射即可。策略需要额外读取过去两帧时，策略配置与数据采样必须约定相同的时间窗；将推理结果发送给远端执行器时，双方还需约定推理协议。把字段转换分散到各个调用方，会使每个下游模块都要重复实现同一套规则。
 
-**显式加载。** 装饰器识别带 `discover_packages_path` 的参数。[load_plugin](../../../lerobot/src/lerobot/configs/parser.py#L201) 导入包，再枚举包路径下的一层模块。如果出错，[包装器](../../../lerobot/src/lerobot/configs/parser.py#L440) 会附上参数名。包初始化本身就会执行代码。已安装扩展的导入与加载模型文件时的 `trust_remote_code` 是两条独立路径。
+扩展对象在构造、恢复和回合重置时需要的信息各不相同。以自定义处理步骤为例，构造参数决定如何创建实例，运行中积累的持久状态决定恢复后的数值变换，而当前回合的观测只对本次执行有效。三类信息的保存与重置时机如下：
 
-**注册。** 一个配置类注册到哪个基类，决定哪类工厂能查到它。处理步骤另用 [ProcessorStepRegistry](../../../lerobot/src/lerobot/processor/pipeline.py#L87)，重复名字立即失败。注册键会随产物保存，改名需要为旧检查点设计兼容路径。
-
-**构造与恢复。** 这里的设计分成几类：
-
-| 扩展对象 | 构造规则 | 关键位置 |
+| 信息 | 定义或维护方 | 保存与恢复规则 |
 |---|---|---|
-| 策略 | 注册配置类推导同级模块与类名 | [get_policy_class](../../../lerobot/src/lerobot/policies/factory.py#L64) |
-| 奖励模型 | 遍历同级模块中的子类，匹配 `config_class` 对象身份 | [get_reward_model_class](../../../lerobot/src/lerobot/rewards/factory.py#L66) |
-| 机器人、遥操作、相机 | 内置选择分支与按配置名查找设备的约定 | [机器人](../../../lerobot/src/lerobot/robots/utils.py#L28)、[遥操](../../../lerobot/src/lerobot/teleoperators/utils.py#L36)、[相机](../../../lerobot/src/lerobot/cameras/utils.py#L25) |
-| 运行策略 | 五种内置策略，其他类型回退到设备类查找机制 | [create_strategy](../../../lerobot/src/lerobot/rollout/strategies/factory.py#L34) |
-| 环境 | 配置声明 `sim_settings()`，工厂处理套件、任务和批次 | [make_env](../../../lerobot/src/lerobot/envs/factory.py#L103) |
-| RL 算法 | 配置走注册表，算法类仍显式分派到 SAC | [get_algorithm_class](../../../lerobot/src/lerobot/rl/algorithms/factory.py#L46) |
+| 构造参数 | 处理步骤的配置 | 随流水线保存，加载时与调用方指定的覆盖项合并，用于重建实例 |
+| 持久状态 | 处理步骤实例 | 归一化均值等统计量随模型保存，恢复时载入对应步骤 |
+| 回合临时状态 | 当前会话中的策略或处理步骤实例 | 刚观测到的关节位置与观测历史仅供当前回合使用，新回合开始时重置 |
 
-策略查找会区分[同级模块不存在与模块内缺少依赖](../../../lerobot/src/lerobot/policies/factory.py#L477)。设备工厂则依次尝试配置自身的模块、父包、父包下按类名小写的模块和去掉 `config_` 的模块；遇到 `ImportError` 继续寻找，见[候选生成](../../../lerobot/src/lerobot/utils/import_utils.py#L209)。后者若最终失败，可回到候选模块检查导入时的第一处依赖异常。
+## 2. 插件发现、类型注册与工厂装配
 
-## 案例 A：增加腕部相机
+自动发现按已安装发行包的元数据字段 `Name` 匹配六种前缀：`lerobot_robot_`、`lerobot_camera_`、`lerobot_teleoperator_`、`lerobot_policy_`、`lerobot_env_` 和 `lerobot_strategy_`。匹配成功后，发现函数直接以完整的发行包名称导入模块，触发包初始化时的注册逻辑（[import_utils.py#L251](../../../lerobot/src/lerobot/utils/import_utils.py#L251)）。
 
-先描述变化的语义。把原来的 `hand` 改成同一视角的 `wrist`，是键名映射问题。把固定顶视相机换成会随手爪运动的相机，改变的是条件分布。前者可在训练与推理使用一致映射，后者还需要训练数据覆盖新视角。
+显式加载由配置解析装饰器触发。装饰器从命令行中提取带有 `discover_packages_path` 的参数，将指定的包路径传给 `load_plugin`。加载器先导入该包，再枚举并导入包路径下的第一层模块，使这些模块声明的类型在解析配置前完成注册（[parser.py#L201](../../../lerobot/src/lerobot/configs/parser.py#L201)，[parser.py#L440](../../../lerobot/src/lerobot/configs/parser.py#L440)）。
 
-1. 在驱动侧定义图像的颜色、单位、尺寸和时间来源。若实际输出深度图，保留量纲。
-2. 在 [[architecture/core/features|特征层]] 核对驱动公开的名字能否推导为期望的数据集键。确认改名没有覆盖已有同名视角。
-3. 在 [[architecture/core/processors|处理器]] 追踪改名、缩放、通道布局与统计量。若步骤改变输出形状，同步更新 `transform_features`。
-4. 在 [[architecture/runtime/inference|推理]] 检查模型是否按固定顺序拼图、重复编码、为缺失相机补空帧，或要求精确相机集合。
-5. 若服务端明确接受多种输入尺寸，把例外写在策略的 `validate_chunk_input_features`。传输层仍需固定当前会话协商出的尺寸。
+配置类所属的注册表由注册时选用的基类决定，各类工厂从相应的注册表查找配置类，再按各自的规则定位实现。处理步骤使用独立的 `ProcessorStepRegistry`，直接建立注册名与步骤类之间的映射，流水线保存时会记录该注册名（[pipeline.py#L87](../../../lerobot/src/lerobot/processor/pipeline.py#L87)）。
 
-容易遗漏的检查是**视觉交换**：准备一帧腕部能看到指尖、顶视能看到整张桌子的输入，在进入视觉编码器前按视角查看它们。两个张量的形状、均值与分布都可能很接近，仍可通过指尖位置发现交换。
+| 扩展对象 | 构造规则 | 工厂入口 |
+|---|---|---|
+| 策略 | 根据注册的配置类，将 `configuration_*` 映射到同级 `modeling_*` 模块，由 `<Name>Config` 推导出 `<Name>Policy` | [get_policy_class](../../../lerobot/src/lerobot/policies/factory.py#L64) |
+| 奖励模型 | 遍历同级建模模块中的奖励模型子类，要求其 `config_class` 与注册的配置类是同一个对象 | [get_reward_model_class](../../../lerobot/src/lerobot/rewards/factory.py#L66) |
+| 机器人、遥操作器、相机 | 内置类型由工厂显式选择，其他类型按配置类名查找设备类 | [机器人](../../../lerobot/src/lerobot/robots/utils.py#L28)、[遥操](../../../lerobot/src/lerobot/teleoperators/utils.py#L36)、[相机](../../../lerobot/src/lerobot/cameras/utils.py#L25) |
+| 运行策略 | 显式选择五种内置策略，其他类型沿用设备类的查找规则 | [create_strategy](../../../lerobot/src/lerobot/rollout/strategies/factory.py#L34) |
+| 环境 | 配置通过 `sim_settings()` 声明仿真设置，工厂按套件、任务和批次构造环境 | [make_env](../../../lerobot/src/lerobot/envs/factory.py#L103) |
+| 强化学习（RL）算法 | 通过注册表查找配置类，算法类仍由工厂显式分派到 SAC | [get_algorithm_class](../../../lerobot/src/lerobot/rl/algorithms/factory.py#L46) |
 
-## 案例 B：增加带历史的动作头
+> [!NOTE] 自动发现与显式加载的错误定位
+> 自动发现记录导入异常后会继续扫描，直到解析配置时才可能报告“未知类型”。此时应先确认入口脚本调用了发现函数，再核对发行包元数据中的名称与实际可导入的模块名，并查看最早的导入异常。显式加载若抛出 `PluginLoadError`，装饰器会在异常中附上对应的命令行参数名。
 
-假设新模型每步消费 `[-2,-1,0]` 的观测，预测 `[0,1,...,7]` 的动作。先决定历史由谁建立。离线时，[配置的 delta 属性](../../../lerobot/src/lerobot/configs/policies.py#L115) 提供偏移，数据集按回合补齐；在线时需由策略或专用运行器维护历史。两边应共同定义开局缺少两帧时的行为。
+## 3. 设备、策略与处理步骤的接口契约
 
-接着区分“模型看到历史”和“每次网络调用都收到完整历史”。如果历史只在 `select_action` 中维护，服务端越过它直接调用 `predict_action_chunk` 就会丢失准备步骤。[默认块推理契约](../../../lerobot/src/lerobot/policies/pretrained.py#L442) 主动拒绝这类配置。要支持远端执行，必须提供能按控制节拍维护历史的运行方式，且把状态限制到对应会话。
+### 3.1 腕部相机的视角与字段映射
 
-最后检查保存与加载。新建时可用当前数据的统计量，恢复时必须读回已保存的步骤状态。若仅在初始化函数中插入自定义处理，旧检查点的加载路径仍可能绕过它。比较 [[architecture/core/policies|处理器来源]] 中的新建与恢复工厂。
+将同一视角的相机从 `hand` 改名为 `wrist`，只需在训练和推理时使用一致的键名映射。若把固定的顶视相机换成随夹爪运动的腕部相机，即使图像尺寸保持不变，同一场景下相机所见的内容也会随夹爪位姿变化。此时模型输入的条件分布已经改变，训练数据还需覆盖新的视角。
 
-## 案例 C：自定义步骤怎样跨机器存活
+| 数据经过的边界 | 输入与输出契约 |
+|---|---|
+| 相机驱动 | 定义图像的颜色表示、单位、尺寸与时间戳来源；深度图须保留深度值的物理量纲 |
+| [[architecture/core/features\|特征层]] | 由驱动公开的名称推导数据集键，重命名时保留已有视角，避免同名覆盖 |
+| [[architecture/core/processors\|处理器]] | 逐个视角核对重命名前后的键名、缩放规则、通道布局与统计量；改变输出形状的步骤须同步更新 `transform_features` |
+| [[architecture/runtime/inference\|推理]] | 明确模型是否按固定顺序拼图、重复编码图像、为缺失相机补空帧，或要求相机集合与配置完全一致 |
+| 远端推理会话 | 若服务端明确支持多种输入尺寸，由策略的 `validate_chunk_input_features` 声明允许的例外；传输层在当前会话内固定协商出的尺寸 |
 
-一个处理步骤至少有三种信息：构造参数、运行后积累的持久状态、仅在当前回合有效的临时状态。前两者需要可重建，最后一类应有明确重置点。例如，归一化均值随模型保存，刚观测到的关节位置只属于当前会话。
+> [!WARNING] 视角互换可能通过形状与统计量检查
+> 腕部与顶视图像的张量形状、均值和数值分布都可能很接近。核查映射时，可选取腕部相机能看到指尖、顶视相机能看到整张桌子的同一帧观测，在进入视觉编码器前按键名分别查看图像，利用指尖的位置和桌面的可见范围判断两个视角是否互换。
 
-[步骤解析器](../../../lerobot/src/lerobot/processor/pipeline.py#L1214) 优先查注册名。若记录的是类路径，它检查标识符结构、是否为内部模块或已获外部代码许可，并验证解析结果是 `ProcessorStep` 子类。随后 [实例化逻辑](../../../lerobot/src/lerobot/processor/pipeline.py#L1307) 检查合并后的配置能否使用自定义代码。把第三方步骤放进 checkpoint 时，需要能在目标环境导入其实现，且由调用方决定权限。相关场景见[跨进程加载用例](../../../lerobot/tests/processor/test_pipeline_from_pretrained_helpers.py#L492)。
+### 3.2 带历史观测的动作头
 
-## 扩展评审的落点
+以每步读取 `[-2,-1,0]` 三帧观测、预测 `[0,1,...,7]` 八步动作的策略为例，偏移 `0` 对应当前控制步。离线训练时，策略配置通过 `observation_delta_indices` 和 `action_delta_indices` 声明偏移，数据集按回合边界补齐时间窗。在线执行时，策略或专用运行器逐帧维护历史，回合开始时缺少前两帧的处理规则应与训练时一致（[policies.py#L115](../../../lerobot/src/lerobot/configs/policies.py#L115)）。
 
-评审时让改动给出两条具体轨迹：一条从空配置构造对象，另一条从保存产物重建对象。逐一比较名字、输入顺序、单位、缺测规则、持久状态和新回合初始状态。对于可作用于物理设备的变化，还需明确哪一层拥有最后的发送权，以及失败后谁能关闭资源。将这些决定放回 [[architecture/core/system|系统边界]]，就能看到哪些改动跨过了原有职责。
+> [!WARNING] 直接预测动作块会绕过逐帧准备过程
+> 模型需要连续三帧观测，而一次远端请求可能只携带当前帧。若只有 `select_action` 更新观测历史，服务端直接调用 `predict_action_chunk` 时就会跳过这一过程。默认动作块推理契约只接受当前观测，会拒绝上述多帧配置。要在远端执行这类策略，专用运行器须按控制节拍更新历史，将状态限定在对应会话内，并在新回合开始时清空历史（[pretrained.py#L442](../../../lerobot/src/lerobot/policies/pretrained.py#L442)）。
+
+### 3.3 自定义处理步骤的跨机器恢复
+
+在另一台机器上恢复流水线时，目标环境需要能够导入第三方步骤的实现。步骤解析器优先使用检查点中的注册名，只有条目未记录注册名时才按完整类路径解析。两条路径都要求解析结果是 `ProcessorStep` 的子类，随后加载器合并保存的构造参数与调用方提供的覆盖项，再按合并后的配置检查代码执行权限（[pipeline.py#L1214](../../../lerobot/src/lerobot/processor/pipeline.py#L1214)，[pipeline.py#L1307](../../../lerobot/src/lerobot/processor/pipeline.py#L1307)）。
+
+```mermaid
+flowchart TD
+    S["读取检查点中的步骤条目"] --> K{"条目包含注册名"}
+    K -->|是| R["在当前进程的注册表中查找步骤类"]
+    K -->|否| P["校验类路径中各段的标识符"]
+    P --> A["确认属于内部模块或已获调用方授权"]
+    A --> I["导入模块并查找步骤类"]
+    R --> T["验证类型为 ProcessorStep 子类"]
+    I --> T
+    T --> C["合并保存的配置与调用方覆盖项"]
+    C --> V["检查合并后的配置所需的代码执行权限"]
+    V --> B["构造步骤实例"]
+    B --> L["按需载入该步骤的持久状态"]
+```
+
+> [!WARNING] 插件导入与检查点加载的权限边界
+> 导入已安装的插件时就会执行包初始化代码。加载模型文件时的 `trust_remote_code` 独立控制外部代码的使用：按类路径加载外部模块须在导入前取得调用方许可，步骤配置中保存的权限请求也须经调用方授权（[跨进程加载用例](../../../lerobot/tests/processor/test_pipeline_from_pretrained_helpers.py#L492)）。
+
+## 4. 兼容性与故障定位
+
+### 4.1 工厂查找失败时的导入顺序
+
+策略工厂导入同级模块时，会区分目标模块缺失与模块内部依赖缺失。若缺少目标模块，查找函数返回 `None`；若目标模块存在而其依赖缺失，原始异常会继续向上传播。排查时可据此分别核对配置类推导出的模块路径和异常中报告的依赖名（[factory.py#L477](../../../lerobot/src/lerobot/policies/factory.py#L477)）。
+
+设备工厂先去掉配置类名的 `Config` 后缀，得到设备类名，再依次查找配置类所在模块、父包以及父包下以设备类名小写形式命名的模块。若配置模块名以 `config_` 开头，工厂还会尝试去掉该前缀后的同级模块。导入候选模块遇到 `ImportError` 时，工厂会继续查找；若最终未找到设备类，应按候选顺序核查导入过程中的第一处依赖异常（[import_utils.py#L209](../../../lerobot/src/lerobot/utils/import_utils.py#L209)）。
+
+### 4.2 新建与恢复路径的一致性
+
+处理器的构造方式决定了步骤和统计量的来源。为带历史观测的动作头新建处理器时，可以使用当前数据集的统计量；从检查点恢复时，则须读回已保存的步骤状态。若只在新建处理器的初始化函数中插入自定义步骤，旧检查点按已保存的流水线重建时就可能跳过该步骤（两条工厂路径详见 [[architecture/core/policies|处理器来源]]）。
+
+> [!NOTE] 注册名变更与旧检查点兼容性
+> 处理步骤以重复名称注册时，注册表会立即报错。更改注册名后，旧检查点仍会按原名查找步骤；若原名已经失效，解析器会报告加载失败，且不会转而查找类路径。因此，改名时须为旧检查点保留可解析的注册名，或在加载前迁移已保存的步骤条目。
+
+评审扩展时，可分别从空配置构造对象、从保存的产物重建对象，再用同一组输入逐项比较两条路径中的字段名、输入顺序、单位、缺测规则、持久状态和新回合的初始状态。对于会驱动物理设备的扩展，还须沿动作下发路径确认哪一层拥有最终发送权，以及执行失败时由哪个对象负责关闭设备并释放资源（详见 [[architecture/core/system|系统边界]]）。
