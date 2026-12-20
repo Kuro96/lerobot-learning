@@ -1,11 +1,12 @@
-# 一次训练步里，谁在读数据，谁在更新权重
-[[../../index|书架]] · [[architecture/index|架构目录]] · [[architecture/training/distributed|下一章：数据并行与分片]]
+# 训练循环：启动装配、数据流与周期任务编排
 
-假设每个进程取 8 个样本，4 个数据并行进程一起训练，每 3 个微批累积一次梯度。进度条走到 12 时，训练器按 384 个样本计账，优化器有 4 次更新机会。若其中一次因溢出跳过，学习率调度器已经走了 12 步，指数移动平均（EMA）只接到 3 次更新。此时给一次实验标注“训练 12 步”，还需要写明它用的是哪一个计数器。
+[[../../index|书架]] · [[architecture/index|架构目录]] · [[architecture/training/index|训练与分布式卷]] · [[architecture/training/distributed|下一章：数据并行与 FSDP2]]
 
-从 [训练入口 `main`](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L1059) 到 [`train` 的循环](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L845)，脚本把同一条离线训练路径交给策略或可训练的奖励模型。读这段代码有两个切入点：启动时追踪对象归谁管理；进入循环后追踪每个对象在哪个时刻改变状态。在线采集、回放和异步更新有另一套时间关系，见 [[architecture/training/reinforcement|强化学习]]。
+LeRobot 的离线训练入口从 `main` 推进至核心 `train` 循环，以统一管线同时支持策略模型与可训练奖励模型（[lerobot_train.py#L1059](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L1059)，[lerobot_train.py#L845](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L845)）。在实际训练中，微批步数、累计样本数、梯度同步次数、学习率调度步与指数移动平均（EMA）更新步各自独立计数——例如 4 卡数据并行、每卡批大小 8、每 3 微批累积一次梯度时，12 个微批对应 384 个样本、12 次调度器推进、最多 4 次优化器更新；若其中 1 次因混合精度溢出跳过，EMA 则仅更新 3 次。本章沿“启动装配 → 数据准备 → 损失与梯度同步 → 周期任务与日志归约”追踪离线训练的全部状态流转（在线强化学习路径另见 [[architecture/training/reinforcement|在线强化学习]]）。
 
-## 启动时的依赖顺序
+## 1. 启动装配的依赖顺序
+
+离线训练的初始化过程存在严格的前后依赖，任一环节错序都会破坏参数注册、分片映射或断点恢复：
 
 ```mermaid
 flowchart TD
@@ -23,121 +24,123 @@ flowchart TD
     W --> T["读取微批并训练"]
 ```
 
-这里有四条影响扩展方式的依赖。
+装配顺序由四条核心依赖关系约束：
 
-**训练对象决定数据窗口。** [`TrainPipelineConfig.trainable_config`](../../../lerobot/src/lerobot/configs/train.py#L223) 先返回已填入的 `reward_model`，否则返回 `policy`。配置应当只指定一个目标；[`validate`](../../../lerobot/src/lerobot/configs/train.py#L318) 显式拦住了两者皆空的情况，同时填入时上述属性优先选择奖励模型。实例化模型之前，数据工厂就会把配置指定的观测、动作和奖励帧偏移除以数据集帧率，换成相对时间。例如 25 Hz 下，`[0,1,2,3]` 对应 `[0,0.04,0.08,0.12]` 秒。[`resolve_delta_timestamps`](../../../lerobot/src/lerobot/datasets/factory.py#L64) 用重命名后的键判断特征类型，再用原始列名向数据集请求窗口。改动作块长度时，要一起核对数据窗口和模型输出头。
+1. **训练对象决定时间窗口**：`TrainPipelineConfig.trainable_config` 在 `reward_model` 非空时优先返回奖励模型配置，否则返回 `policy`；配置校验会拒绝两者皆空的情形（[train.py#L223](../../../lerobot/src/lerobot/configs/train.py#L223)，[train.py#L318](../../../lerobot/src/lerobot/configs/train.py#L318)）。数据集实例化前，窗口解析器先根据重命名后的键识别特征类型，再按数据集帧率将配置中的帧偏移换算为秒数（如 25 Hz 下 `[0,1,2,3]` 换算为 `[0, 0.04, 0.08, 0.12]` 秒），最后用原始列名向数据集请求时间窗（[factory.py#L64](../../../lerobot/src/lerobot/datasets/factory.py#L64)）。
+2. **运行环境先于数据，数据先于模型**：脚本先初始化并行拓扑、随机种子、cuDNN 与 TF32，随后由主进程率先构造数据集以复用缓存，其余进程经屏障同步后再创建各自读取器（[lerobot_train.py#L545](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L545)）。策略分支将数据集元数据与重命名映射传入 `make_policy`；奖励分支则调用 `make_reward_model` 并校验 `is_trainable`（拒绝零样本推理奖励模型与 PEFT 注入；[lerobot_train.py#L598](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L598)）。
+3. **参数集合先于优化器，优化器先于分片**：PEFT 适配器必须在构建优化器前完成注入，否则新增低秩矩阵无法进入参数组（[lerobot_train.py#L625](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L625)，[optim/factory.py#L41](../../../lerobot/src/lerobot/optim/factory.py#L41)）。优化器与模型共同交由 `accelerator.prepare` 完成并行封装，FSDP2 需将参数组映射至分片张量，而 EMA 在 `prepare` 之后才克隆可训练参数（详见 [[architecture/training/distributed|数据并行与 FSDP2]] 与 [[algorithms/training/adaptation|冻结与适配]]）。
+4. **两阶段断点续训**：续训第一阶段先恢复已消费微批步数与随机状态以定位采样器，待模型与优化器经 `prepare` 装配就绪后，第二阶段再载入分布式分片权重（DCP）及优化器状态，最后基于解包后的模型配置构造样本加权器（[lerobot_train.py#L717](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L717)，详见 [[architecture/training/checkpoints|检查点与恢复]]）。
 
-**运行设备先于数据，数据先于模型。** [脚本初始化](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L545)解析进程拓扑、设置种子、cuDNN 和 TF32，然后由主进程先构造数据集，其余进程在屏障之后构造各自的实例。共享缓存时可以复用下载结果；进程持有各自的读取器。策略分支把 `ds_meta` 和 `rename_map` 交给 `make_policy`；[奖励分支](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L598)把统计量和元数据交给 `make_reward_model`，再检查 `is_trainable`，零样本推理模型在此停止。奖励训练还会拒绝 PEFT。
+## 2. 训练前的数据划分、加载与预处理
 
-**参数集合先于优化器，优化器先于分片。** [装配 PEFT](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L625)后，策略已经具有实际要训练的参数。[优化器工厂](../../../lerobot/src/lerobot/optim/factory.py#L41)据此建立参数组，再与模型一道交给 `accelerator.prepare`。先建优化器再注入适配器，会让新增矩阵没有对应的更新位置。FSDP2 又要求能把这些组映射到分片后的参数；EMA 则在 `prepare` 后才克隆可训练参数。细节见 [[architecture/training/distributed|数据并行与 FSDP2]] 和 [[algorithms/training/adaptation|冻结与微调]]。
+### 2.1 按整条回合划分留出验证集
 
-**续训把对象构造分成两段。** [第一阶段](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L717)先还原已经消费的微批数，才能定位采样器。第二阶段在模型与优化器均已准备好后装入分片状态。普通完整权重在模型工厂里已经加载；含 DCP 的续训分支将权重加载推迟到第二阶段。最后才从解包后的模型读取配置并创建样本权重计算器。具体文件及恢复边界见 [[architecture/training/checkpoints|检查点与重现]]。
+当 `eval_split`（记为 $f$）大于 0 时，数据工厂先构造完整数据集，再按每条回合的首个任务名分组（无任务名归入空串组），在保留原始采集顺序的前提下将各组末尾 $\lceil n_t f \rceil$ 条回合划归验证集，其中 $n_t$ 为该组回合总数（[factory.py#L230](../../../lerobot/src/lerobot/datasets/factory.py#L230)）。训练集与验证集随后使用相同时间窗重建，验证集关闭图像增强，从而避免同一回合内高度重叠的相邻动作块造成数据泄漏。
 
-## 数据进入训练循环之前
+> [!WARNING] 留出划分的两处边界行为
+> 1. **小任务归入验证集**：若任务 A 有 9 条回合、任务 B 仅有 1 条且 $f=0.2$，验证集将取走 A 末尾 2 条与 B 的唯一 1 条，训练集仅剩 A 的 7 条；此时构造仍会成功，但 B 的验证损失衡量的是零样本跨任务泛化。仅当全部组均无剩余训练回合时工厂才会报错。
+> 2. **配置约束不对称**：配置要求 $0 \le f < 1$，禁止流式数据与非零 `eval_split` 联用，并要求 `eval_steps > 0` 时存在留出集（[default.py#L114](../../../lerobot/src/lerobot/configs/default.py#L114)，[train.py#L381](../../../lerobot/src/lerobot/configs/train.py#L381)）；反过来，即使设 `eval_steps = 0`，正的 `eval_split` 仍会从训练集中切走对应回合。
 
-### 留出的是整段轨迹
+### 2.2 索引式与流式加载器的单一分配原则
 
-[`make_train_eval_datasets`](../../../lerobot/src/lerobot/datasets/factory.py#L230)先构造完整数据集。`eval_split=0` 时直接返回它；取正值时，代码按每个 episode 的首个任务名分组，缺任务时用空字符串。每组保留原始顺序，把末尾 $\lceil n_t f\rceil$ 个 episode 划给验证集，$f$ 是 `eval_split`，$n_t$ 是这组的轨迹数。两边重新构造带有相同时间窗口的 `LeRobotDataset`，验证侧关闭图像变换。这能隔开同一条示教中高度重叠的相邻动作块。
+为防止多进程下样本被二次切分，索引式数据集与流式数据集在采样与分发上采取互斥的分工设计（[lerobot_train.py#L344](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L344)，[lerobot_train.py#L728](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L728)）：
 
-若任务 A 有 9 条轨迹，B 只有 1 条，$f=0.2$，验证集拿到 A 的后 2 条和 B 的唯一一条。训练集还剩 A 的 7 条，构造能成功；B 的验证损失在测跨任务泛化。只有所有组加起来都没有训练轨迹时，工厂才会报错。还要对照采集顺序：末尾集中出现新场景时，验证分布会随着分组方式改变。
-
-[`DatasetConfig`](../../../lerobot/src/lerobot/configs/default.py#L114)要求 $0\le f<1$，并拒绝流式读取与非零留出比例的组合。[训练配置](../../../lerobot/src/lerobot/configs/train.py#L381)要求 `eval_steps>0` 时有留出数据。反方向值得看一眼：即使 `eval_steps=0`，正的 `eval_split` 仍会切走这些轨迹。
-
-### 两种读取路径只有一个分配者
-
-| 环节 | 可按索引读取的数据集 | 流式数据集 |
+| 环节 | 索引式数据集（Map-style） | 流式数据集（Streaming） |
 |---|---|---|
-| 可见样本 | `EpisodeAwareSampler` 按轨迹裁去头尾，必要时把绝对索引转成子集索引 | 数据集按 `dp_rank` 和 `dp_world_size` 分配轨迹，再在进程内分配给工作进程 |
-| 打乱与分配 | 各进程用相同的种子和 epoch 生成全局排列，准备后的加载器按批分配 | 数据集管理采样计划；训练加载器绕开 `prepare`，避免二次分配 |
-| 设备搬运 | 由准备后的加载器处理 | 取出批次后显式 `send_to_device`，CUDA 时传 `non_blocking=True` |
-| 恢复位置 | 上次的全局排列及帧偏移 | 本进程已消费的样本数 |
+| 可见样本与裁剪 | `EpisodeAwareSampler` 执行首尾帧裁剪与子集索引映射 | 按 `dp_rank` 与 `dp_world_size` 静态切分回合，再在进程内分给各 worker |
+| 打乱与分发 | 各进程基于相同种子与轮次生成全局排列，经 `prepare` 后的加载器按批分发（加载器自身 `shuffle=False`） | 数据集内部管理采样计划，训练加载器绕过 `prepare` 以避免二次切分 |
+| 设备搬运 | 由 `prepare` 封装的加载器自动完成 | 取出批次后显式调用 `send_to_device`（CUDA 下设 `non_blocking=True`） |
+| 断点恢复依据 | 全局排列轮次与帧偏移 | 本进程已消费样本数 |
 
-具体分岔在 [`make_dataloaders`](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L344) 和 [`prepare` 参数列表](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L728)。流式路径把工作进程数限制在本进程拥有的轨迹数附近，若分配后没有帧就要求缩小数据并行规模。索引路径里，`shuffle=False` 是加载器的开关；采样器自己设了 `shuffle=True`。两种路径的时间窗口构造和读取代价分别见 [[architecture/data/reading|按索引读取]]、[[architecture/data/streaming|流式读取]]。
+`DataLoader` 默认保留不完整尾批，仅在元数据声明语言列时切换为 `lerobot_collate_fn`；工作进程数大于 0 时才启用预取、持久化进程与多进程启动策略（[lerobot_train.py#L441](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L441)）。当显式指定 `seed` 时，加载器持有独立随机数生成器，避免重排迭代消耗模型噪声采样序列。外层 `cycle` 迭代器耗尽时重新调用 `iter` 以生成新一轮排列与增强，不缓存整轮解码张量（[utils.py#L284](../../../lerobot/src/lerobot/utils/utils.py#L284)）。两种底层读取机制详见 [[architecture/data/reading|多模态时间窗]] 与 [[architecture/data/streaming|流式训练]]。
 
-[`DataLoader` 构造](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L441)保留尾批，只有元数据声明语言列时才切换到 `lerobot_collate_fn`。有工作进程时才配置预取、持久工作进程和多进程启动方式。提供 `seed` 时，加载器用独立的生成器，重建迭代器就能少消耗一段原本供模型采噪声的随机序列。[`cycle`](../../../lerobot/src/lerobot/utils/utils.py#L284)在耗尽时重新调用 `iter`，新一轮可产生新的排列和增强；它不会缓存整轮已解码的张量。
+### 2.3 图像增强、重命名与统计量迁移
 
-### 一张相机图像怎样到达策略
+以批形状 `[8, 3, H, W]` 的 RGB 图像为例，进入策略前向的预处理遵循严格顺序：
 
-以训练样本中的一张 RGB 图为例，拼批后是形如 `[8,3,H,W]` 的张量。实际路径中有两种增强位置：
+1. **增强执行位置**：`dataloader` 后端将图像变换挂载到训练集内部（[factory.py#L122](../../../lerobot/src/lerobot/datasets/factory.py#L122)）；`gpu` 后端在训练脚本中构造独立增强步骤，自动排除元数据中的深度相机键并以 `seed + process_index` 设种子（若数据集已自带变换则报错；[lerobot_train.py#L123](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L123)）。
+2. **重命名前的原字典增强**：主循环在批次重命名前直接对原始批字典执行 `observation` 增强，保留尚未映射的原始相机键与自定义列（[lerobot_train.py#L847](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L847)）。
+3. **统一浮点归一化与重命名**：训练与留出验证共用 `_preprocess_dataset_batch`，仅将仍为 `uint8` 的原始相机图像转为浮点并除以 255（保留已转为浮点的增强输出尺度），随后执行键重命名并送入策略预处理器（[lerobot_train.py#L157](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L157)）。
 
-1. 使用 `dataloader` 后端时，[数据工厂](../../../lerobot/src/lerobot/datasets/factory.py#L122)把变换装到训练集。选择 `gpu` 后端时，[脚本创建独立的增强步骤](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L123)，从元数据相机键中排除深度键，种子为 `seed + process_index`（给定种子时）。如果数据集已经挂有变换，创建该步骤会报错。
-2. [训练循环](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L847)直接对批字典调用增强步骤的 `observation`。假设原始列名是 `image`，此时若先走标准批次转换，它可能在重命名前就被筛掉。直接传字典可保留这类原始键和自定义列。
-3. 训练和留出验证随后共用 [`_preprocess_dataset_batch`](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L157)：按原始相机键检查，仅将仍为 `uint8` 的张量转成浮点并除以 255，然后重命名，再调用策略预处理器。若增强已经给出浮点图像，这里会保留其数值尺度。
+> [!NOTE] 处理器统计量在微调与续训中的覆盖规则
+> 新任务微调时，处理器装配会通过 `rename_stats` 将当前数据集统计量映射到目标键名；加载已有处理器时还会按需覆盖设备、特征规格、归一化映射与重命名规则；新训练若指定语言 `recipe` 则按配方重建处理器（[lerobot_train.py#L641](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L641)）。断点续训则保留检查点既有统计量（包括已补齐到最大维度的统计向量），避免以低维原始统计覆盖已扩展处理器引发维度不匹配（详见 [[architecture/core/processors|处理器流水线]]）。
 
-名称和统计量必须一起迁移。[处理器装配](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L641)在新任务微调时用 `rename_stats` 映射当前数据集的统计量；从已保存的处理器加载时还会覆盖设备、特征、归一化映射和重命名规则。若语言微调指定了 `recipe`，且本次是新训练，则按当前配方重建处理器。续训时保留检查点中的统计量，例如已补齐到最大状态宽度的向量。用原始 6 维统计量覆盖已扩展到更高维的处理器，可能直到第一个批次归一化才暴露维度错误。详见 [[architecture/core/processors|处理器流水线]]。
+## 3. 损失归约与梯度同步契约
 
-## 以动作块为例，找出损失的分母
+`update_policy` 依次将模型切至 `train()`、重置 CUDA 峰值显存统计、按需计算样本权重，并在 `accumulate(policy)` 与 `autocast()` 上下文中执行前向与反向传播（[lerobot_train.py#L217](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L217)）。
 
-[`update_policy`](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L217)先切到 `train()`，重置可用的 CUDA 峰值计数，按需从处理后的批次计算样本权重。随后进入 `accumulate(policy)` 和 `autocast()`。训练器只要求普通分支的 `policy(batch)` 返回一个能反传的标量和记录用的字典；如何消去时间维、动作维和无效位置，由策略决定。
+### 3.1 普通标量路径与逐样本加权路径
 
-例如 [ACT 的前向](../../../lerobot/src/lerobot/policies/act/modeling_act.py#L140)接收目标动作 `[B,T,D]` 与 `pad.time.action` `[B,T]`。把后者取反并扩到 `[B,T,1]` 得有效掩码 $m$，预测为 $\hat a$，重建项为
-
-$$
-L_{\mathrm{ACT},1}=
-\frac{\sum_{b,t,d}m_{bt}\lvert a_{btd}-\hat a_{btd}\rvert}
-{\max(1,D\sum_{b,t}m_{bt})}.
-$$
-
-训练中启用 VAE 且得到后验参数时，再加按样本平均的 `kl_weight × KL`。`B=8,T=4,D=6` 且总共有 5 个填充时间步，重建项分母就是 $(32-5)\times6=162$。启动信息仍记 8 个样本；一个样本可以提供多个有效动作目标。
-
-[加权分支](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L237)则要求 `policy(batch, reduction="none")` 返回 `[B]` 的损失 $\ell$，并严格要求权重 $w$ 同形。`[B,1]` 和 `[B]` 相乘可能广播成 `[B,B]`，所以检查发生在乘法之前。最终
+在默认无加权路径下，训练器只要求 `policy(batch)` 返回可反传标量损失与日志字典，时间与动作维度的掩码归约由策略内部自行决定。例如，ACT 对 `[B, T, D]` 目标动作结合有效掩码 $m = \neg\text{pad.time.action}$ 按全批有效标量数归约 $L_1$ 重建损失，启用 VAE 时再叠加按样本平均的 `kl_weight * KL`（[modeling_act.py#L140](../../../lerobot/src/lerobot/policies/act/modeling_act.py#L140)）：
 
 $$
-L_{\mathrm{weighted}}=\frac{1}{B}\sum_{b=1}^{B}w_b\ell_b.
+L_{\mathrm{ACT},1} = \frac{\sum_{b,t,d} m_{bt} \lvert a_{btd} - \hat{a}_{btd} \rvert}{\max\!\bigl(1, D \sum_{b,t} m_{bt}\bigr)}.
 $$
 
-这里用样本数作分母。若两条样本的损失为 1 和 3，权重为 1 和 2，结果是 3.5；若改成除以权重和会变成 $7/3$，连同梯度尺度一起改变。RA-BC 在[构造权重计算器](../../../lerobot/src/lerobot/utils/sample_weighting.py#L150)时还要读 `chunk_size`、数据集和分数名称。ACT 虽有动作块长度，当前 `forward` 签名却只接收 `batch`；直接选择这个加权分支会在传入 `reduction` 时失败。可比较 [[algorithms/reward/weighting|样本加权]]。
+例如当 $B=8, T=4, D=6$ 且批内含 5 个补齐时间步时，重建项分母为 $(32 - 5) \times 6 = 162$，而训练日志仍按 8 个样本计数。
 
-**即使全 1 权重，也要先核对策略的归约方式。** [π0](../../../lerobot/src/lerobot/policies/pi0/modeling_pi0.py#L1142)先裁回真实动作宽度，再屏蔽无效时间步。设有两条样本，第一条有一个有效时间步，平均损失 1；第二条有三个，平均损失 3，动作宽度相同。默认标量按有效元素汇总，得到 $(1+3\times3)/4=2.5$。逐样本分支先得到 `[1,3]`，再经 [`UniformWeighter`](../../../lerobot/src/lerobot/utils/sample_weighting.py#L200)取平均得到 2。要分辨新加权方法的收益来自哪里，可以分别比较默认分支、全 1 分支和真实权重分支。
-
-## 微批结束、梯度同步、参数改变
-
-设 $B$ 为本地批量，$P$ 为数据并行进程数，$K$ 为累积微批数。若每批等大，各进程按样本平均损失，同一窗口内参数保持固定，则裁剪前聚合梯度为
+启用样本加权后，训练器改调 `policy(batch, reduction="none")`，严格校验返回损失 $\ell$ 与样本权重 $w$ 均为一维 `[B]` 张量（防止 `[B, 1]` 与 `[B]` 隐式广播为 `[B, B]`），再以批大小 $B$ 为分母计算加权均值（[lerobot_train.py#L237](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L237)）：
 
 $$
-g=\frac{1}{PK}\sum_{r=1}^{P}\sum_{j=1}^{K}\nabla_\theta L_{rj},
-\qquad B_{\mathrm{eff}}=BPK.
+L_{\mathrm{weighted}} = \frac{1}{B} \sum_{b=1}^{B} w_b \ell_b.
 $$
 
-该式中的 $L_{rj}$ 是策略返回或训练器加权后的局部标量。假设每个局部损失按有效动作数归约，局部有 2 个和 10 个有效动作的两批在上式中仍各占一份。若目标是按整个窗口的有效动作数平均，就需要传递各批的分子和分母；只调大 `gradient_accumulation.steps` 无法改变这层语义。
+以 $B$（而非 $\sum_b w_b$）作分母可保持梯度尺度与批间权重差异：例如两样本损失为 1 与 3、权重为 1 与 2 时，加权损失为 3.5（若除以权重和则为 $7/3$）。
 
-[`accelerator.backward` 之后的顺序](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L262)决定了哪些状态向前走。以 $B=8,P=4,K=3$，从空梯度开始为例：
+> [!WARNING] 加权接口兼容与归约切换
+> 构造 RA-BC 加权器仅检查策略具备 `chunk_size`（[sample_weighting.py#L150](../../../lerobot/src/lerobot/utils/sample_weighting.py#L150)），但 `ACTPolicy.forward` 仅接受 `batch` 参数，接入加权路径会在传入 `reduction` 时失败。支持 `reduction="none"` 的 π0（[modeling_pi0.py#L1142](../../../lerobot/src/lerobot/policies/pi0/modeling_pi0.py#L1142)）在启用全 1 权重（`UniformWeighter`，[sample_weighting.py#L200](../../../lerobot/src/lerobot/utils/sample_weighting.py#L200)）时，会从全批有效元素平均切换为逐样本平均——若两样本分别有 1 和 3 个有效步、均值误差为 1 和 3，默认标量路径得 $(1 + 9)/4 = 2.5$，全 1 加权路径得 $(1 + 3)/2 = 2$（详见 [[algorithms/foundations/objectives|训练目标与损失归约]] 与 [[algorithms/reward/weighting|RA-BC]]）。
 
-| 微批结束时 | 累计样本计数 | 梯度与优化器 | 调度器累计调用 | 成功更新数 |
-|---|---:|---|---:|---:|
-| 1 | 32 | 保留第一份梯度 | 1 | 0 |
-| 2 | 64 | 再累积一份 | 2 | 0 |
-| 3 | 96 | 完成同步，按需裁剪，成功更新并清梯度 | 3 | 1 |
-| 4、5 | 160 | 开始下一窗口并累积 | 5 | 1 |
-| 6 | 192 | 假设 fp16 溢出，跳过更新，清梯度 | 6 | 1 |
+### 3.2 梯度累积、同步与状态推进时序
 
-脚本每轮都调用准备后的 `optimizer.step()` 和 `zero_grad()`，累积期间由包装器抑制实际操作。`grad_clip_norm>0` 且 `sync_gradients` 为真时才裁剪，传入完整 `policy.parameters()`。进程内可选的 `lock` 只围住 `step()`；正常主循环没有传入这个锁。分布式同步由并行引擎管理。
+设单卡批大小为 $B$、数据并行进程数为 $P$、梯度累积微批数为 $K$。当各微批等大且窗口内参数冻结时，裁剪前聚合梯度与等效批大小为：
 
-[`optimizer_step_was_skipped`](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L278)只在同步点刷新，因此代码把该值与 `sync_gradients` 一起判断。每个微批都会推进已配置的调度器；只有同步并成功更新，才解包模型、执行可选的 `update()`，再做 `ema.step()`。这使目标网络和 EMA 都跟随实际权重。若优化器的学习率恰好为零，更新仍可能被计为成功。更完整的数值过程见 [[algorithms/training/optimization|优化器、精度与平均权重]]。
+$$
+g = \frac{1}{PK} \sum_{r=1}^{P} \sum_{j=1}^{K} \nabla_\theta L_{rj}, \qquad B_{\mathrm{eff}} = BPK.
+$$
 
-[`sync_with_dataloader=False`](../../../lerobot/src/lerobot/configs/accelerator.py#L286)使累积窗口可以跨越数据轮次。主循环按 `range(step, cfg.steps)` 停止，[末尾直接进入发布及清理](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L1017)。例如总共 11 个微批、每 3 批更新一次，最后 2 批会参与损失记录和调度，却没有第 4 次更新机会。若希望每一批都反映在最终权重中，规划总步数和存档频率时都要考虑 $K$。
+此处 $L_{rj}$ 为单卡局部标量损失；即使局部损失按有效动作数归约，不同微批之间仍按 $1/(PK)$ 等权平均，增大 `gradient_accumulation.steps` 并不会改为跨微批联合汇总有效分母。
 
-## 同一步上的日志、验证、存档和环境评估
+反向传播后的状态推进遵循严格顺序（[lerobot_train.py#L262](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L262)）。以 $B=8, P=4, K=3$ 为例：
 
-[循环完成一次 `update_policy` 后](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L870)，先把 `step` 和 `train_tracker` 加一，再依次检查四件事。它们是独立的条件分支；同一步能全部触发。
+| 微批步 `step` | 累计样本数 | 梯度与优化器动作 | 调度器推进次数 | 成功更新次数 |
+|---:|---:|---|---:|---:|
+| 1 | 32 | 保留第 1 份梯度 | 1 | 0 |
+| 2 | 64 | 累加第 2 份梯度 | 2 | 0 |
+| 3 | 96 | 同步梯度、按需裁剪、执行更新并清零 | 3 | 1 |
+| 4、5 | 160 | 开启下一累积窗口 | 5 | 1 |
+| 6 | 192 | 假设 FP16 溢出：跳过更新并清零 | 6 | 1 |
 
-| 条件 | 执行者和权重 | 这个数值回答的问题 |
-|---|---|---|
-| `log_freq>0` 且整除步数 | 所有进程聚合，主进程输出 | 上个日志窗口的优化目标、速度、内存和更新情况如何？ |
-| `eval_steps>0` 且整除步数，有验证加载器 | 全进程，实时权重，`eval()`、无梯度和自动精度 | 在被留出的轨迹上，策略默认前向返回多大损失？ |
-| 允许保存，且到周期或最后一步 | 全进程进入保存，主进程更新 `last`，可选上传 | 哪个时刻的模型和训练状态可供后续使用？ |
-| 有环境，`env_eval_freq>0` 且整除步数 | 主进程，启用 EMA 时临时替换权重，其余进程等待 | 将动作送回环境后能否完成任务？ |
+每轮微批均调用封装后的 `optimizer.step()` 与 `zero_grad()`，非同步步由加速器抑制实际参数写入；仅在 `sync_gradients=True` 且 `grad_clip_norm > 0` 时对完整 `policy.parameters()` 执行梯度裁剪（函数签名预留的可选 `lock` 仅包裹 `step()`，常规主循环未传入）。
 
-[留出验证](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L903)逐批调用默认的 `policy(eval_batch)`，先取进程内批均值，再对进程求均值。它跳过训练增强、样本加权和 EMA 交换。ACT 的 [VAE 编码分支](../../../lerobot/src/lerobot/policies/act/modeling_act.py#L416)要求 `self.training`，验证时[以全零潜变量代替后验采样](../../../lerobot/src/lerobot/policies/act/modeling_act.py#L461)，损失只剩重建项。π0 的默认前向仍[采样噪声和时间](../../../lerobot/src/lerobot/policies/pi0/modeling_pi0.py#L1136)，这也会给验证曲线带来波动。
+由于 `optimizer_step_was_skipped` 仅在同步步刷新，代码将它与 `sync_gradients` 联合判断：每个微批都会推进学习率调度器，而解包后的可选 `policy.update()` 与 `ema.step()` 仅在“同步且未跳过”时触发，保证目标网络与 EMA 严格跟随有效权重变化（学习率为 0 时的同步更新仍计为成功；数值细节见 [[algorithms/training/optimization|优化与精度]]；[lerobot_train.py#L278](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L278)）。
 
-`max_eval_samples` 还有一处容易影响比较的细节。[验证索引选择](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L473)先按策略裁掉轨迹头尾，在可取 `hf_dataset` 的分支，按 `task_index` 为每个任务取最前面的 $\max(1,\lfloor M/N_{\rm task}\rfloor)$ 帧。比如 5 个任务、上限设为 3，每个任务都有帧时实际取 5 帧；某个任务可用帧少时，剩余额度也没有再分配。报告验证结果时，应写明覆盖的任务和帧数。
+> [!NOTE] 跨轮次累积与末段未提交微批
+> 加速器默认 `sync_with_dataloader=False`，允许梯度累积窗口跨越数据轮次边界（[accelerator.py#L286](../../../lerobot/src/lerobot/configs/accelerator.py#L286)）。主循环按 `range(step, cfg.steps)` 结束并直接进入发布与清理阶段（[lerobot_train.py#L1017](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L1017)）。例如总微批数为 11、每 3 批累积一次时，最后 2 批会推进损失日志与调度器，但不会触发第 4 次权重更新；规划总步数与保存周期时应取 $K$ 的整数倍。
 
-[环境评估](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L958)每次进入上下文才建环境，结束时通过 [`finally`](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L109)关闭。策略处理器和环境处理器在这里一起使用，输出包括累计奖励、成功率和视频。分片模型需要多进程共同完成前向，训练配置会拒绝只让主进程执行的环境评估。具体评估口径见 [[architecture/runtime/evaluation|评估]]。
+## 4. 同一步上的周期任务编排
 
-## 从日志定位偏差
+每次 `update_policy` 完成后，主循环先将 `step` 与 `train_tracker` 递增，随后按固定顺序独立检查四类周期任务——在同一训练步上，四项条件可以同时命中（[lerobot_train.py#L870](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L870)）：
 
-[`MetricsTracker`](../../../lerobot/src/lerobot/utils/logging_utils.py#L148)用 `steps × batch_size × dp_world_size` 推算样本数，用数据集总帧数折算 epoch，再用平均轨迹长度折算 episode。假设可用采样位置因裁边从 1,000 降到 960，处理 960 个样本时，按 1,000 帧计算的 `epochs` 只有 0.96。尾批补齐、重复帧和一个动作窗口中的多个时间点都会使这个计数与“见过多少唯一帧”不同。
+| 周期任务 | 触发条件 | 执行主体与生效权重 | 观测语义 |
+|---|---|---|---|
+| 训练日志 | `log_freq > 0` 且整除 `step` | 全进程聚合，主进程打印 | 上一日志窗口内的损失、吞吐、显存与更新统计 |
+| 留出验证 | `eval_steps > 0` 且整除 `step`（有留出集） | 全进程，实时权重（`eval()`、无梯度与 autocast） | 留出轨迹上的默认标量验证损失 |
+| 检查点保存 | 允许保存，且到保存周期或最后一步 | 全进程协同写盘，主进程刷新 `last` 并按需上传 | 持久化推理产物与可恢复训练状态 |
+| 环境评估 | 有环境且 `env_eval_freq > 0` 且整除 `step` | 主进程执行（启用 EMA 时临时切换为 EMA 权重），其余进程屏障等待 | 闭环任务成功率、累计奖励与录屏 |
 
-日志窗口内有两种归约方式。[脚本预先注册的指标](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L798)先在本地取窗口均值，损失再跨进程平均，加载、预处理、更新、整步耗时和显存则取各进程均值中的最大值。假设两个进程交替变慢，耗时分别为 `[1,3]` 和 `[3,1]` 秒，日志会给出最大窗口均值 2 秒。按每步先取最慢进程再平均会得到 3 秒。脚本用 `BP / step_s.avg` 报吞吐，`step_s` 在日志、验证和保存之前截止；用它估计整场实验时长还需加上这些周期任务。
+留出验证逐批调用默认 `policy(eval_batch)`，先求本地批均值再跨进程平均，不执行训练增强、样本加权或 EMA 权重切换（[lerobot_train.py#L903](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L903)）。因此，ACT 在验证模式下会跳过 CVAE 编码分支而输入全零潜变量，仅返回重建项（[modeling_act.py#L416](../../../lerobot/src/lerobot/policies/act/modeling_act.py#L416)，[modeling_act.py#L461](../../../lerobot/src/lerobot/policies/act/modeling_act.py#L461)）；π0 的验证前向仍随机采样噪声与流时间，会给验证曲线带来采样方差（[modeling_pi0.py#L1136](../../../lerobot/src/lerobot/policies/pi0/modeling_pi0.py#L1136)）。
 
-策略输出则经 [`update_metrics` 与 `reduce_across_ranks`](../../../lerobot/src/lerobot/utils/logging_utils.py#L191)按名称收集数值的和与次数。只在一个进程出现两次的子损失，分母就是 2；缺少该监督的批次无需补零。布尔、列表、张量和已由训练器注册的同名字段会被跳过。因此 π0 的 `loss_per_dim` 列表不会自动变成一组标量曲线。`grad_norm` 还只记录发生裁剪且成功更新的批次，`lr` 记录调度之后第一个参数组的值。诊断“损失仍在变化，参数却很少动”时，先按累积间隔对齐成功更新、缩放值和 EMA 计数，再到对应策略查有效掩码与参数组。
+> [!NOTE] `max_eval_samples` 的任务配额与环境评估资源边界
+> 设定 `max_eval_samples = M` 且可访问 `hf_dataset` 时，验证索引先执行策略首尾帧裁剪，再按 `task_index` 为每个任务取前 $\max(1, \lfloor M / N_{\mathrm{task}} \rfloor)$ 帧；若 5 个任务设 $M=3$，实际覆盖 5 帧，且短任务未用完的配额不向其他任务再分配（[lerobot_train.py#L473](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L473)）。
+>
+> 环境评估在上下文内按需创建仿真环境，退出时经 `finally` 释放资源，并同时装配策略与环境处理器（[lerobot_train.py#L958](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L958)，[lerobot_train.py#L109](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L109)）。由于 FSDP2 分片模型要求全进程参与前向，训练配置会拒绝在分片模式下仅由主进程执行环境评估（评测口径详见 [[architecture/runtime/evaluation|仿真评测]]）。
+
+## 5. 日志指标归约与异常排查
+
+`MetricsTracker` 按 `steps * batch_size * dp_world_size` 推算累计样本数，再除以数据集总帧数与平均回合长度分别折算 `epochs` 与 `episodes`（[logging_utils.py#L148](../../../lerobot/src/lerobot/utils/logging_utils.py#L148)）。若首尾裁边使可用锚点从 1,000 降至 960，完整遍历一轮后日志中的 `epochs` 仅显示 0.96；尾批补齐、重复采样与多步动作窗口同样会使该计数偏离“唯一访问帧数”。
+
+训练日志包含两套不同的跨进程归约口径：
+- **训练器预注册指标**：先在各进程本地求窗口均值，随后 `loss` 跨进程取均值，而数据加载、预处理、更新、整步耗时 `step_s` 与显存峰值跨进程取各进程均值中的最大值（[lerobot_train.py#L798](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L798)）。例如两进程在连续两步的耗时分别为 `[1, 3]` 秒与 `[3, 1]` 秒时，各进程窗口均值均为 2 秒，日志报出 2 秒（而非逐微批取慢节点再平均得到的 3 秒）。吞吐量按 `BP / step_s.avg` 估算，未计入周期性的日志、验证与保存开销。
+- **策略自定义指标**：经 `update_metrics` 与 `reduce_across_ranks` 按键名分别累加数值总和与有效出现次数，因此仅在单个进程出现两次的子损失以 2 为分母，缺失批次不补零；布尔值、列表、张量以及与训练器预注册同名的字段会被跳过（如 π0 的 `loss_per_dim` 列表不会自动拆分为标量曲线；[logging_utils.py#L191](../../../lerobot/src/lerobot/utils/logging_utils.py#L191)）。
+
+此外，`grad_norm` 仅在发生梯度裁剪且更新成功的步上记录，`lr` 仅反映调度后第一个参数组的学习率。排查“损失变化但参数几乎不动”时，应先按梯度累积间隔对齐成功更新计数、混合精度缩放系数与 EMA 步数，再进入具体策略核查有效损失掩码与各参数组学习率。
