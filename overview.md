@@ -1,18 +1,12 @@
-# LeRobot 入门：从机器人数据到真机部署
+# LeRobot 入门导论：从机器人数据到真机部署
 
-这个 repo 是 Hugging Face 的 **LeRobot**，当前仓库版本是 `0.7.2`。它是一个面向机器人学习（Robot Learning）的框架，覆盖数据采集、模型训练、仿真评估和真机部署。
+[[index|书架]] · [[architecture/index|第一册：架构书]] · [[algorithms/index|第二册：算法书]] · [[architecture/operations/atlas|源码地图]]
 
-如果你熟悉深度学习，可以把它理解成一个围绕机器人任务构建的机器学习框架。
+LeRobot（当前基线版本 `0.7.2`）是 Hugging Face 开源的机器人学习框架，完整覆盖示范数据采集、策略模型训练、仿真评测与真机部署。对熟悉 PyTorch 与深度学习的读者而言，它可以理解为围绕具身感知与闭环控制构建的机器学习工程框架。本导论从算法研究与源码阅读的视角出发，先建立核心概念与目录全局图，再以 ACT 策略为主线串联数据、处理器、训练循环与真机控制。
 
-我们从**算法研究和源码开发的视角**入门，先建立整体认识，再用 ACT 模型串起整个仓库。
+## 1. 问题定义与核心抽象
 
-## 一、LeRobot 在解决什么问题？
-
-假设我们想教一个机械臂把桌上的积木放进盒子里。
-
-最简单的方案是模仿学习（Imitation Learning）：人类先操作机械臂完成任务几十次，记录操作过程，然后让模型学习人类的行为。
-
-整个过程如下：
+以机械臂抓取桌面积木并放入盒子为例。模仿学习（Imitation Learning）最直接的范式是先由操作者通过遥操作完成若干次示范并记录轨迹，再训练策略模型复现这一映射，最后在仿真或真机环境中闭环验证并按需补充示范：
 
 ```mermaid
 flowchart LR
@@ -25,81 +19,69 @@ flowchart LR
     G --> B
 ```
 
-在这个过程中，有四个最重要的概念：
+整套框架围绕四个基础概念组织：
 
-| 概念 | 含义 | 举例 |
+| 概念 | 定义 | 典型实例 |
 |---|---|---|
-| Observation | 机器人当前感知到的信息 | 摄像头画面、关节角度 |
-| Action | 机器人要执行的动作 | 各个关节的目标位置 |
-| Episode | 一次完整的任务过程 | 从开始抓取到放下积木 |
-| Policy | 根据观测决定动作的模型 | ACT、Diffusion Policy、π0 |
+| Observation（观测） | 机器人在当前时刻获取的多模态感知输入 | 多路相机画面、关节角度与末端状态 |
+| Action（动作） | 下发给执行器的控制目标 | 各关节目标位置、末端增量或夹爪开度 |
+| Episode（回合） | 一次完整的任务尝试轨迹 | 从初始姿态开始抓取直至放下积木 |
+| Policy（策略） | 将观测映射为动作或动作分布的模型 | ACT、Diffusion Policy、π0 |
 
-从数学角度看，一个简单的机器人策略就是：
+在最简形式下，确定性单步策略可表示为：
 
 $$
-a_t = \pi_\theta(o_t)
+a_t = \pi_\theta(o_t),
 $$
 
-其中 $o_t$ 是当前观测，$a_t$ 是要执行的动作，$\theta$ 是模型参数。
+其中 $o_t$ 为时刻 $t$ 的观测，$a_t$ 为对应动作，$\theta$ 为待学习参数。更深入的系统边界与循环划分见 [[architecture/core/system|系统边界]]。
 
-LeRobot 的大部分代码都围绕这几个概念展开。
+## 2. 仓库目录结构
 
-## 二、先认识仓库结构
-
-核心源码在 [src/lerobot/](../lerobot/src/lerobot/)。
-
-下面按功能整理了目录，建议第一遍重点看带 ⭐ 的部分。
+核心源码位于 [src/lerobot/](../lerobot/src/lerobot/)。按模块职责划分如下，初次阅读建议优先关注标有 `[核心]` 的数据、处理器、策略与训练入口：
 
 ```text
 lerobot/
 ├── src/lerobot/
-│   │
-│   ├── scripts/          ⭐ 各种命令的执行入口
-│   ├── configs/          ⭐ 实验配置
-│   │
-│   ├── datasets/         ⭐ 数据集读取、写入、采样
-│   ├── processor/        ⭐ 数据预处理和后处理
-│   ├── policies/         ⭐ 各种机器人策略模型
-│   ├── optim/               优化器和学习率调度
-│   │
-│   ├── envs/                仿真环境接口
-│   ├── sim/                 仿真环境集成
-│   ├── rollout/             策略部署与执行
-│   ├── inference/           推理相关组件
-│   │
-│   ├── robots/              机器人硬件抽象
-│   ├── cameras/             摄像头
-│   ├── motors/              电机控制
-│   ├── teleoperators/       遥操作设备
-│   │
-│   ├── rl/                  强化学习
-│   ├── rewards/             奖励模型
-│   ├── distributed/         分布式训练
-│   └── utils/               基础工具
-│
-├── examples/             ⭐ 教学示例
-├── tests/                  测试
-├── benchmarks/             性能测试
-├── docs/source/            官方文档源码
-├── pyproject.toml          依赖和命令入口
-└── AGENT_GUIDE.md          快速上手指南
+│   ├── scripts/          [核心] 训练、评估、采集与部署命令入口
+│   ├── configs/          [核心] 实验与模型配置定义
+│   ├── datasets/         [核心] 数据集存储、时间窗读取与采样
+│   ├── processor/        [核心] 预处理与后处理流水线
+│   ├── policies/         [核心] 各类机器人策略实现
+│   ├── optim/            优化器、学习率调度与 EMA
+│   ├── envs/             仿真环境工厂接口
+│   ├── sim/              仿真套件底层集成
+│   ├── rollout/          真机与仿真统一部署会话
+│   ├── inference/        同步/异步推理与实时分块引擎
+│   ├── robots/           机器人硬件抽象与驱动
+│   ├── cameras/          相机采集接口
+│   ├── motors/           电机总线与寄存器控制
+│   ├── teleoperators/    主臂、手柄等遥操作设备
+│   ├── rl/               在线强化学习系统
+│   ├── rewards/          奖励模型与离线评分
+│   ├── distributed/      数据并行与 FSDP2 分片
+│   └── utils/            通用工具与类型约定
+├── examples/             [核心] 精简教学与功能示例
+├── tests/                单元与集成测试
+├── benchmarks/           性能基准测试
+├── docs/source/          官方文档源码
+├── pyproject.toml        依赖分组与命令行入口声明
+└── AGENT_GUIDE.md        快速开发指南
 ```
 
-第一阶段可以暂时跳过硬件、强化学习和分布式训练。
-
-我们先搞懂这条数据流：
+第一遍梳理代码时，可先跳过硬件驱动、强化学习与分布式模块，集中理清主干离线训练数据流：
 
 ```text
 Dataset → Processor → Policy → Loss → Optimizer
 ```
 
-## 三、机器人数据长什么样？
+完整 29 个一级子目录与 23 个命令行入口的反查表见 [[architecture/operations/atlas|源码地图]]。
 
-核心文件：[lerobot_dataset.py](../lerobot/src/lerobot/datasets/lerobot_dataset.py#L51)
+## 3. 统一数据集格式与时间窗机制
 
-LeRobot 定义了统一的数据集格式 `LeRobotDataset`。
+### 3.1 LeRobotDataset 的帧结构
 
-假设我们有一个六自由度机械臂，配备两个摄像头，每秒采集 30 帧，那么一帧数据可以长这样：
+`LeRobotDataset` 定义了跨机器人与跨策略共享的数据集接口（[lerobot_dataset.py#L51](../lerobot/src/lerobot/datasets/lerobot_dataset.py#L51)）。以一台 30 Hz 采集、配备双相机的六自由度机械臂为例，单帧样本的典型字典结构如下（具体维度随数据集元数据变化）：
 
 ```python
 {
@@ -114,13 +96,7 @@ LeRobot 定义了统一的数据集格式 `LeRobotDataset`。
 }
 ```
 
-这里的维度是示意，实际由数据集决定。
-
-- `observation.images`：机器人看到了什么。
-- `observation.state`：机器人当前处于什么状态。
-- `action`：示范者希望机器人执行什么动作。
-
-整个数据集由很多 episode 组成。
+其中，`observation.images.*` 记录多视角视觉输入，`observation.state` 记录当前本体状态，`action` 记录对应目标命令。数据集由若干连续回合顺序组成：
 
 ```text
 Dataset
@@ -135,15 +111,11 @@ Dataset
     └── ...
 ```
 
-默认的 LeRobotDataset v3 数据格式使用 Parquet 存储状态和动作，使用 MP4 或图像存储视觉信息，并通过元数据描述它们之间的对应关系。
+默认的 LeRobotDataset v3 格式以 Parquet 文件存储状态、动作与索引列，以 MP4 或图像存储视觉数据，并通过 `meta/` 下的元数据表维护全局行号与视频时间戳的对应关系（底层存储布局详见 [[architecture/data/storage|数据集 v3 存储]]）。
 
-### 一个非常重要的设计：delta_timestamps
+### 3.2 相对时间采样：`delta_timestamps`
 
-机器人学习具有很强的时序性。模型可能需要过去几帧的观测，或者一次预测未来很多步动作。
-
-LeRobot 允许指定相对当前时刻的采样时间。
-
-例如：
+机器人控制依赖时序上下文：策略常需读取过去若干帧观测，或一次预测未来一整段动作序列。LeRobot 通过 `delta_timestamps` 声明各字段相对于当前锚点时刻 $t$ 的时间偏移。例如：
 
 ```python
 delta_timestamps = {
@@ -152,7 +124,7 @@ delta_timestamps = {
 }
 ```
 
-这意味着：
+对应的采样窗口关系如下：
 
 ```text
 时间       t-0.2  t-0.1    t    t+0.1  t+0.2  t+0.3
@@ -161,54 +133,33 @@ delta_timestamps = {
 动作                       ●      ●      ●      ●
 ```
 
-于是，一个训练样本就可以包含：
+由此，单个训练样本自动组合“过去与当前共 3 帧图像”以及“从当前时刻起连续 4 步动作”。各策略只需在配置中声明所需偏移，具体帧查找、越界边界复制与补齐掩码生成统一由数据层完成（参见 [load_lerobot_dataset.py#L112](../lerobot/examples/dataset/load_lerobot_dataset.py#L112)、[datasets/factory.py#L40](../lerobot/src/lerobot/datasets/factory.py#L40) 与 [dataset_reader.py#L297](../lerobot/src/lerobot/datasets/dataset_reader.py#L297)，深入分析见 [[architecture/data/reading|多模态时间窗读取]]）。
 
-- 输入：过去和当前的三帧图像。
-- 监督目标：从当前开始的四步动作。
+## 4. 策略目录组织与统一接口
 
-不同模型通过自己的配置决定需要哪些时间点，数据集负责组织这些数据。
+所有内置策略集中存放在 [policies/](../lerobot/src/lerobot/policies/) 下，涵盖五类主流研究路线（完整对照见 [[algorithms/index|算法书总览]]）：
 
-相关源码：
-
-- [数据集使用示例](../lerobot/examples/dataset/load_lerobot_dataset.py#L112)
-- [配置转换为采样时间](../lerobot/src/lerobot/datasets/factory.py#L40)
-- [数据读取与时间窗口处理](../lerobot/src/lerobot/datasets/dataset_reader.py#L297)
-
-## 四、Policy 是怎么组织的？
-
-这是算法研究最值得关注的目录：[policies/](../lerobot/src/lerobot/policies/)。
-
-LeRobot 已经集成了很多类型的模型。
-
-| 类别 | 代表模型 | 主要思路 |
+| 类别 | 代表模型 | 核心机制 |
 |---|---|---|
-| 模仿学习 | ACT | 一次预测一段动作序列 |
-| 生成式策略 | Diffusion Policy | 通过扩散过程生成动作 |
-| VLA | π0、π0.5、SmolVLA、GR00T | 结合视觉、语言和动作 |
-| 强化学习 | TD-MPC、HIL-SERL | 根据奖励优化策略 |
-| 世界模型 | VLA-JEPA、FastWAM | 学习环境及其动态变化 |
+| 模仿学习 | ACT | 条件变分编码与并行动作块预测 |
+| 生成式策略 | Diffusion Policy | 以观测历史为条件的轨迹迭代去噪 |
+| 视觉语言动作模型（VLA） | π0、π0.5、SmolVLA、GR00T | 融合预训练视觉语言主干与连续/离散动作头 |
+| 强化学习与规划 | TD-MPC、HIL-SERL | 基于潜空间动力学规划或最大熵价值函数优化 |
+| 世界模型 | VLA-JEPA、Fast-WAM | 利用未来视觉表征或视频预测约束策略学习 |
 
-建议先读 ACT，它的实现相对集中，适合理解整个框架。
+### 4.1 以 ACT 为例认识策略模块布局
 
-### 4.1 用 ACT 认识模型目录
-
-[policies/act/](../lerobot/src/lerobot/policies/act/)
+ACT 实现结构紧凑，适合作为首读样板（[policies/act/](../lerobot/src/lerobot/policies/act/)）。仓库中绝大多数策略均沿用以下三文件分工：
 
 ```text
 act/
 ├── __init__.py
-├── configuration_act.py    模型超参数
-├── modeling_act.py         模型结构、训练和推理
-└── processor_act.py        输入输出处理
+├── configuration_act.py    模型超参数与时间偏移声明
+├── modeling_act.py         网络结构、损失计算与动作队列
+└── processor_act.py        输入归一化与输出反变换构建
 ```
 
-这种组织方式在仓库中的许多模型里都能看到。
-
-#### Configuration
-
-[configuration_act.py:84](../lerobot/src/lerobot/policies/act/configuration_act.py#L84)
-
-当前代码中 ACT 的部分默认配置：
+**配置层（Configuration）** 在 `ACTConfig` 中声明网络规模与时序窗口（[configuration_act.py#L84](../lerobot/src/lerobot/policies/act/configuration_act.py#L84)）：
 
 ```python
 n_obs_steps = 1
@@ -223,27 +174,21 @@ n_encoder_layers = 4
 n_decoder_layers = 1
 ```
 
-最值得关注的是前三个参数：
+其中三个长度参数直接决定策略的预测视界与闭环频率：
 
-| 参数 | 含义 |
+| 参数 | 作用 |
 |---|---|
-| `n_obs_steps` | 输入多少个时间步的观测 |
-| `chunk_size` | 一次预测多少步动作 |
-| `n_action_steps` | 每次预测后取多少步用于执行 |
+| `n_obs_steps` | 每次前向输入的观测时间步数 |
+| `chunk_size` | 单次前向预测的未来动作步数 |
+| `n_action_steps` | 单次预测后实际入队执行的步数 |
 
-ACT 默认根据当前观测，一次预测 100 步动作。
+在默认设置下，ACT 根据当前观测一次预测未来 100 步动作，即动作分块（Action Chunking）：
 
 $$
-\pi_\theta(o_t) = [a_t,a_{t+1},\ldots,a_{t+99}]
+\pi_\theta(o_t) = [a_t, a_{t+1}, \ldots, a_{t+99}].
 $$
 
-这就是 Action Chunking。
-
-#### Modeling
-
-[modeling_act.py](../lerobot/src/lerobot/policies/act/modeling_act.py)
-
-ACT 的模型结构可以简化为：
+**模型层（Modeling）** 将图像特征、本体状态与风格潜变量 $z$ 经 Transformer 编码器与解码器并行映射为动作块（[modeling_act.py](../lerobot/src/lerobot/policies/act/modeling_act.py)）：
 
 ```text
 摄像头图像 ── ResNet ──────────┐
@@ -260,40 +205,27 @@ ACT 的模型结构可以简化为：
                                  [B, 100, action_dim]
 ```
 
-ACT 同时使用了 CVAE，在训练阶段通过示范动作学习潜变量的分布。
-
-它的默认训练损失是：
+训练期通过条件变分自编码器（CVAE）从示范动作推断潜变量分布，默认损失由动作重建 $L_1$ 项与 KL 散度正则项组成（[ACTPolicy.forward](../lerobot/src/lerobot/policies/act/modeling_act.py#L140)）：
 
 $$
-\mathcal L =
-\mathcal L_{\mathrm{L1}}
-+ 10 \cdot \mathcal L_{\mathrm{KL}}
+\mathcal{L} = \mathcal{L}_{\mathrm{L1}} + 10 \cdot \mathcal{L}_{\mathrm{KL}}.
 $$
 
-其中 L1 衡量预测动作和示范动作的差异，KL 项用于约束潜变量分布。
+完整推导与时间集成机制见 [[algorithms/imitation/act|ACT 专章]]。
 
-具体实现只有几十行：[ACTPolicy.forward](../lerobot/src/lerobot/policies/act/modeling_act.py#L140)。
+### 4.2 策略基类接口与内部动作队列
 
-### 4.2 理解 Policy 的统一接口
+所有策略均继承自统一抽象基类 [PreTrainedPolicy](../lerobot/src/lerobot/policies/pretrained.py)，核心方法职责如下：
 
-所有这类策略都建立在 [PreTrainedPolicy](../lerobot/src/lerobot/policies/pretrained.py) 的抽象之上。
-
-建议记住以下几个方法：
-
-| 方法 | 用途 |
+| 方法 | 职责 |
 |---|---|
-| `forward(batch)` | 训练时计算损失 |
-| `predict_action_chunk(batch)` | 预测完整动作序列 |
-| `select_action(batch)` | 返回当前需要执行的动作 |
-| `reset()` | 新 episode 开始时清理内部状态 |
-| `save_pretrained()` | 保存模型 |
-| `from_pretrained()` | 加载模型 |
+| `forward(batch)` | 训练前向，返回损失标量（或逐样本向量）与日志字典 |
+| `predict_action_chunk(batch)` | 返回完整预测动作块 |
+| `select_action(batch)` | 维护内部执行状态，每次返回当前周期单步动作 |
+| `reset()` | 回合切换时清空内部观测缓存与动作队列 |
+| `save_pretrained()` / `from_pretrained()` | 序列化与加载策略配置及权重 |
 
-这里有个很有意思的细节。
-
-ACT 一次预测 100 步动作，但机械臂每个控制周期只需要执行一步，怎么办？
-
-看 [ACTPolicy.select_action](../lerobot/src/lerobot/policies/act/modeling_act.py#L104)，默认情况下核心逻辑就是：
+为衔接“单次预测多步”与“每控制周期下发一步”的粒度差异，`ACTPolicy.select_action` 在内部维护一个动作队列，仅在队列为空时触发一次模型推理并截取前 `n_action_steps` 步入队（[modeling_act.py#L104](../lerobot/src/lerobot/policies/act/modeling_act.py#L104)）：
 
 ```python
 if len(self._action_queue) == 0:
@@ -303,7 +235,7 @@ if len(self._action_queue) == 0:
 return self._action_queue.popleft()
 ```
 
-模型维护了一个动作队列。
+其逐周期执行节奏为：
 
 ```text
 第 1 步：模型推理 → [a₁, a₂, ... a₁₀₀] → 返回 a₁
@@ -311,24 +243,16 @@ return self._action_queue.popleft()
 第 3 步：从队列取出 a₃
 ...
 第 100 步：取出 a₁₀₀
-第 101 步：重新进行模型推理
+第 101 步：队列耗尽，触发新一轮推理
 ```
 
-这也解释了为什么 `chunk_size` 和 `n_action_steps` 是两个独立参数。
+将 `chunk_size` 与 `n_action_steps` 解耦后，模型可在保持长视界训练（如 100 步）的同时，于部署时仅执行较短前缀（如前 10 步）便重新读取观测，从而在轨迹连贯性与闭环纠偏速度间灵活权衡。
 
-例如，预测 100 步，只执行前 10 步，就可以更频繁地根据最新观测重新规划动作。
+## 5. 训练流程：从教学示例到正式训练脚本
 
-## 五、训练流程是怎样的？
+教学示例 [act_training_example.py](../lerobot/examples/tutorial/act/act_training_example.py) 仅约百行，完整呈现了 LeRobot 离线训练的三个核心步骤。
 
-**最推荐先打开这个文件：**
-
-[examples/tutorial/act/act_training_example.py](../lerobot/examples/tutorial/act/act_training_example.py)
-
-整个文件只有 103 行，包含数据集、模型、优化器、训练循环和保存权重。
-
-它基本上就是 LeRobot 训练流程的缩影。
-
-### 第一步：从数据集中获得模型输入输出定义
+### 5.1 从数据集元数据推导输入输出特征
 
 ```python
 dataset_metadata = LeRobotDatasetMetadata(dataset_id)
@@ -345,14 +269,9 @@ input_features = {
 }
 ```
 
-这样模型就能从数据集得知：
+借此，策略配置自动获取相机路数、图像尺寸、状态维度与动作维度，而无需硬编码具体机器人规格（详见 [[architecture/core/features|特征契约]]）。
 
-- 有几个摄像头。
-- 图像分辨率是多少。
-- 机器人状态有多少维。
-- 需要输出多少维动作。
-
-### 第二步：创建模型和数据处理器
+### 5.2 装配策略与处理器流水线
 
 ```python
 cfg = ACTConfig(
@@ -368,9 +287,7 @@ preprocessor, postprocessor = make_pre_post_processors(
 )
 ```
 
-这里出现了 LeRobot 的另一个核心抽象：**Processor**。
-
-机器人关节位置、图像像素、动作指令的数值范围各不相同，需要进行处理。
+处理器（Processor）是与策略成对保存的核心抽象，负责弥合机器人物理量纲与神经网络数值范围之间的差异（[processor_act.py#L29](../lerobot/src/lerobot/policies/act/processor_act.py#L29)，详见 [[architecture/core/processors|处理器流水线]]）：
 
 ```text
 原始数据
@@ -389,11 +306,9 @@ Postprocessor
 机器人控制指令
 ```
 
-对应源码：[processor_act.py](../lerobot/src/lerobot/policies/act/processor_act.py#L29)。
+### 5.3 核心更新循环与正式训练入口
 
-### 第三步：训练
-
-教程里的核心训练循环非常熟悉：
+示例中的单步更新遵循标准 PyTorch 范式：
 
 ```python
 for batch in dataloader:
@@ -406,70 +321,51 @@ for batch in dataloader:
     optimizer.zero_grad()
 ```
 
-如果你有 PyTorch 经验，读到这里应该已经比较亲切了。
+> [!NOTE] 运行示例前的环境说明
+> 该教学示例默认仅执行单步训练、指向 MPS 设备并在末尾包含 Hub 上传调用，适合配合源码阅读；实际本地运行前应按硬件修改设备与步数。
 
-教程默认只训练一步，使用 MPS 设备，并在末尾包含上传 Hub 的代码。它很适合阅读，直接运行前需要根据本地环境调整。
-
-### 正式训练入口
-
-理解教程之后，再进入：
-
-[src/lerobot/scripts/lerobot_train.py](../lerobot/src/lerobot/scripts/lerobot_train.py#L522)
-
-正式训练流程是：
+正式训练脚本位于 [lerobot_train.py#L522](../lerobot/src/lerobot/scripts/lerobot_train.py#L522)，在相同核心循环之上扩展了留出验证、分布式并行、混合精度、EMA、检查点续训与周期仿真评估（完整机制见 [[architecture/training/training|训练循环]]）：
 
 ```text
 train()
-  │
-  ├── make_train_eval_datasets()   创建数据集
-  │
-  ├── make_policy()               创建模型
-  │
-  ├── make_pre_post_processors()  创建处理器
-  │
-  ├── 创建优化器、调度器、DataLoader
-  │
+  ├── make_train_eval_datasets()   创建训练集与留出验证集
+  ├── make_policy()                构建策略或奖励模型
+  ├── make_pre_post_processors()   装配并绑定处理器统计量
+  ├── 创建优化器、调度器与 DataLoader
   └── Training Loop
-        ├── 取出 batch
-        ├── 数据预处理
-        ├── update_policy()
-        ├── 记录指标
-        ├── 保存 checkpoint
-        └── 定期评估
+        ├── 读取微批并预处理
+        ├── update_policy()        前向、反传、梯度累积与同步更新
+        ├── 记录跨进程聚合指标
+        ├── 周期保存检查点
+        └── 定期执行留出验证与仿真评估
 ```
 
-几个关键的源码跳转位置：
+关键跳转行号索引如下：
 
-| 位置 | 功能 |
+| 源码位置 | 职责 |
 |---|---|
-| [lerobot_train.py:522](../lerobot/src/lerobot/scripts/lerobot_train.py#L522) | 训练主函数 |
-| [lerobot_train.py:578](../lerobot/src/lerobot/scripts/lerobot_train.py#L578) | 创建数据集 |
-| [lerobot_train.py:617](../lerobot/src/lerobot/scripts/lerobot_train.py#L617) | 创建模型 |
-| [lerobot_train.py:697](../lerobot/src/lerobot/scripts/lerobot_train.py#L697) | 创建处理器 |
+| [lerobot_train.py:522](../lerobot/src/lerobot/scripts/lerobot_train.py#L522) | `train()` 训练主函数 |
+| [lerobot_train.py:578](../lerobot/src/lerobot/scripts/lerobot_train.py#L578) | 构造数据集 |
+| [lerobot_train.py:617](../lerobot/src/lerobot/scripts/lerobot_train.py#L617) | 构造模型 |
+| [lerobot_train.py:697](../lerobot/src/lerobot/scripts/lerobot_train.py#L697) | 构造预/后处理器 |
 | [lerobot_train.py:845](../lerobot/src/lerobot/scripts/lerobot_train.py#L845) | 训练主循环 |
-| [lerobot_train.py:171](../lerobot/src/lerobot/scripts/lerobot_train.py#L171) | 单步参数更新 |
-| [lerobot_train.py:931](../lerobot/src/lerobot/scripts/lerobot_train.py#L931) | 保存权重 |
+| [lerobot_train.py:171](../lerobot/src/lerobot/scripts/lerobot_train.py#L171) | `update_policy()` 单步更新 |
+| [lerobot_train.py:931](../lerobot/src/lerobot/scripts/lerobot_train.py#L931) | 检查点保存入口 |
 
-## 六、模型训练完怎么控制机器人？
+## 6. 闭环部署与硬件执行
 
-打开 [act_using_example.py](../lerobot/examples/tutorial/act/act_using_example.py#L42)。
-
-将数据格式转换的细节省略后，机器人执行策略的逻辑就是：
+完成训练后，策略推理与真机控制的核心闭环可参见 [act_using_example.py#L42](../lerobot/examples/tutorial/act/act_using_example.py#L42)。略去字典键名适配细节后，主循环包含四个固定环节：
 
 ```python
 while True:
     obs = robot.get_observation()
-
     obs = preprocess(obs)
-
     action = model.select_action(obs)
-
     action = postprocess(action)
-
     robot.send_action(action)
 ```
 
-这就形成了机器人控制循环：
+数据由此形成从物理环境经传感器、策略网络再回到执行器的完整闭环：
 
 ```mermaid
 flowchart LR
@@ -481,45 +377,36 @@ flowchart LR
     F --> A
 ```
 
-如果想一直追踪到硬件层，可以看 SO 系列机械臂的实现：
+沿硬件层继续向下追踪，以 SO 系列机械臂为例，`get_observation()` 负责同步读取各关节当前位置与相机画面（[so_follower.py#L167](../lerobot/src/lerobot/robots/so_follower/so_follower.py#L167)），`send_action()` 负责执行安全限幅并向电机总线写入目标位置（[so_follower.py#L192](../lerobot/src/lerobot/robots/so_follower/so_follower.py#L192)）。完整部署会话、异步推理与真机控制约束详见 [[architecture/runtime/rollout|机器人部署]] 与 [[algorithms/control/control|真机控制]]。
 
-- [get_observation()](../lerobot/src/lerobot/robots/so_follower/so_follower.py#L167)：读取电机当前位置和摄像头画面。
-- [send_action()](../lerobot/src/lerobot/robots/so_follower/so_follower.py#L192)：向电机写入目标位置。
+## 7. 按二次开发目标定位源码
 
-至此，从神经网络到物理世界的整个过程就串起来了。
-
-## 七、以后想改代码，应该去哪里？
-
-这张表可以当作日常导航。
-
-| 你的目标 | 优先阅读 |
-|---|---|
-| 修改模型结构 | [policies/](../lerobot/src/lerobot/policies/) |
-| 实现自己的 Policy | [pretrained.py](../lerobot/src/lerobot/policies/pretrained.py) |
-| 修改训练损失 | 对应模型的 `modeling_*.py` |
-| 修改训练流程 | [lerobot_train.py](../lerobot/src/lerobot/scripts/lerobot_train.py) |
-| 添加训练参数 | [configs/train.py](../lerobot/src/lerobot/configs/train.py) |
-| 修改数据采样 | [datasets/](../lerobot/src/lerobot/datasets/) |
-| 修改归一化、输入处理 | [processor/](../lerobot/src/lerobot/processor/) |
-| 研究 VLA | [pi0/](../lerobot/src/lerobot/policies/pi0/)、[smolvla/](../lerobot/src/lerobot/policies/smolvla/) |
-| 仿真评估 | [lerobot_eval.py](../lerobot/src/lerobot/scripts/lerobot_eval.py) |
-| 真机数据采集 | [lerobot_record.py](../lerobot/src/lerobot/scripts/lerobot_record.py) |
-| 真机部署 | [lerobot_rollout.py](../lerobot/src/lerobot/scripts/lerobot_rollout.py) |
-| 接入自己的机器人 | [robots/](../lerobot/src/lerobot/robots/) |
-
-## 八、建议的学习路线
-
-如果你已经有深度学习基础，建议按照下面的顺序读。
-
-| 阶段 | 内容 | 预计阅读时间 |
+| 开发与修改目标 | 优先查阅源码 | 对应笔记章节 |
 |---|---|---|
-| ① | [数据集加载示例](../lerobot/examples/dataset/load_lerobot_dataset.py) | 15 分钟 |
-| ② | [ACT 训练示例](../lerobot/examples/tutorial/act/act_training_example.py) | 15 分钟 |
-| ③ | [ACT 推理示例](../lerobot/examples/tutorial/act/act_using_example.py) | 10 分钟 |
-| ④ | [ACT 模型实现](../lerobot/src/lerobot/policies/act/modeling_act.py) | 1～2 小时 |
-| ⑤ | [正式训练框架](../lerobot/src/lerobot/scripts/lerobot_train.py) | 1～2 小时 |
-| ⑥ | Diffusion Policy、SmolVLA、π0 | 按研究方向深入 |
+| 修改已有模型结构 | [policies/](../lerobot/src/lerobot/policies/) | [[algorithms/index|算法书各专章]] |
+| 实现全新策略类 | [pretrained.py](../lerobot/src/lerobot/policies/pretrained.py) | [[architecture/core/policies|策略工厂]] |
+| 调整训练损失与掩码 | 对应策略的 `modeling_*.py` | [[algorithms/foundations/objectives|训练目标与损失归约]] |
+| 定制训练主循环 | [lerobot_train.py](../lerobot/src/lerobot/scripts/lerobot_train.py) | [[architecture/training/training|训练循环]] |
+| 新增训练配置项 | [configs/train.py](../lerobot/src/lerobot/configs/train.py) | [[architecture/core/configuration|配置解析与实验装配]] |
+| 修改采样策略与时间窗 | [datasets/](../lerobot/src/lerobot/datasets/) | [[algorithms/training/sampling|采样概率与梯度]] |
+| 定制归一化与输入变换 | [processor/](../lerobot/src/lerobot/processor/) | [[architecture/core/processors|处理器流水线]] |
+| 研究 VLA 架构 | [pi0/](../lerobot/src/lerobot/policies/pi0/)、[smolvla/](../lerobot/src/lerobot/policies/smolvla/) | [[algorithms/vla/index|VLA 卷]] |
+| 仿真环境评测 | [lerobot_eval.py](../lerobot/src/lerobot/scripts/lerobot_eval.py) | [[architecture/runtime/evaluation|仿真评测]] |
+| 真机示范采集 | [lerobot_record.py](../lerobot/src/lerobot/scripts/lerobot_record.py) | [[architecture/hardware/recording|采集与回放]] |
+| 真机闭环部署 | [lerobot_rollout.py](../lerobot/src/lerobot/scripts/lerobot_rollout.py) | [[architecture/runtime/rollout|机器人部署]] |
+| 接入新机器人本体 | [robots/](../lerobot/src/lerobot/robots/) | [[architecture/hardware/embodiment|机器人与遥操作器]] |
 
-前三步阅读完，你就可以建立对整个框架的基本认识。
+## 8. 推荐的循序阅读路线
 
-**下一步建议精读 `act_training_example.py`，从第一行开始，顺着函数调用跳进源码，把一条机器人数据如何变成模型的输入、输出、Loss，以及其中每个 Tensor 的 shape 全部搞清楚。** 这也是后面理解 VLA 训练框架很好的基础。
+具备深度学习基础的读者可按以下顺序逐步深入，前三阶段即可建立完整的数据流直觉：
+
+| 阶段 | 阅读材料 | 建议耗时 |
+|---|---|---|
+| 1 | [数据集加载示例](../lerobot/examples/dataset/load_lerobot_dataset.py) | 15 分钟 |
+| 2 | [ACT 训练示例](../lerobot/examples/tutorial/act/act_training_example.py) | 15 分钟 |
+| 3 | [ACT 推理示例](../lerobot/examples/tutorial/act/act_using_example.py) | 10 分钟 |
+| 4 | [ACT 模型实现](../lerobot/src/lerobot/policies/act/modeling_act.py) 与 [[algorithms/imitation/act|ACT 专章]] | 1–2 小时 |
+| 5 | [正式训练入口](../lerobot/src/lerobot/scripts/lerobot_train.py) 与 [[architecture/training/training|训练循环]] | 1–2 小时 |
+| 6 | Diffusion Policy、SmolVLA、π0 与世界模型 | 按研究方向深入 |
+
+完成前三阶段后，建议精读 `act_training_example.py`，沿函数调用逐层核对单帧机器人数据如何转化为模型输入张量、前向输出与训练损失，随后即可顺畅进入 [[architecture/index|第一册：架构书]] 与 [[algorithms/index|第二册：算法书]] 的各专题章节。

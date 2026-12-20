@@ -1,59 +1,57 @@
 # LeRobot 学习书架
 
-一条抓取指令，从相机看到杯子，到电机收到目标，中间经过哪些表示？训练时的动作标签对应哪一层？如果换成另一种策略，哪些条件还必须保持一致？
+本笔记库基于同一份 LeRobot 0.7.2 源码，从系统架构与算法原理两条互补视角组织为两册读物与一篇入门导论。**架构书**追踪数据契约、状态所有权、进程边界与执行控制权；**算法书**推导训练目标、动作表示、生成机制与闭环决策。两册之间通过横向链接互通，读者可在任意章节按需切换视角。
 
-两本书从同一条路径出发。**架构书**追踪数据、状态与控制权。**算法书**推导学习目标、预测表示和闭环执行。两书使用同一份 LeRobot 源码，可以在任意章节切换视角。
+## 全库入口
 
-## 从哪里开始
+- **[[overview|入门导论：从机器人数据到真机部署]]**　以八节篇幅建立整体认知，通过 ACT 串联数据集、处理器、策略、训练与部署主线。
+- **[[architecture/index|第一册 · LeRobot 架构书]]**　六卷 32 章。覆盖系统边界与核心契约、硬件抽象与采集、数据集存储与标注、训练与分布式、仿真与部署运行时，以及可观测性、运维、扩展与源码地图。
+- **[[algorithms/index|第二册 · LeRobot 算法书]]**　九卷与附录共 56 章。覆盖算法底座、模仿学习、视觉语言动作模型（VLA）、世界模型与视频动作模型、强化学习与潜空间规划、奖励建模、数据优化与微调、推理调度与真机控制，以及实验设计与评测。
+- **[[architecture/operations/atlas|按源码与注册名查实现]]**　全仓库 29 个一级 Python 子目录、23 个命令入口、31 个策略注册名与 4 个奖励模型的权威索引。
+- **[[algorithms/appendix/timeline|按时间线查范式演进]]**　并排对照 2011—2026 年研究进展与 LeRobot 仓库的接入、重构与修正历史。
 
-- **[[overview|入门：从机器人数据到真机部署]]**　用八节建立第一张全局图，认识数据、策略、训练与执行。
-- **[[architecture/index|第一册 · LeRobot 架构书]]**　六卷 32 章。从系统边界与核心契约出发，读到硬件采集、数据存储、训练分布、仿真部署、故障定位与源码地图。
-- **[[algorithms/index|第二册 · LeRobot 算法书]]**　九卷与附录共 56 章。从算法底座读到模仿学习、视觉语言动作模型、世界模型、强化学习、奖励建模、训练优化、真机控制与实验评测。
-- **[[architecture/operations/atlas|按名字查实现]]**　29 个一级 Python 子目录、23 个命令入口、31 个策略注册名、4 个奖励模型。
-- **[[algorithms/appendix/timeline|按时间查演进]]**　并排阅读研究问题的演进和 LeRobot 的接入、重构与修正。
+## 跨书专题阅读路线
 
-## 选一个问题，沿两本书交叉阅读
+### 1. 初次阅读机器人学习框架代码
 
-### 01　第一次读机器人学习代码
+[[overview|入门导论]] → [[architecture/core/system|系统边界]] → [[architecture/core/contracts|一帧数据的五种表示]] → [[algorithms/imitation/act|ACT]] → [[architecture/training/training|训练循环]] → [[architecture/runtime/rollout|机器人部署]]。
 
-[[architecture/core/system|系统边界]] → [[architecture/core/contracts|一帧的五种表示]] → [[algorithms/imitation/act|ACT 的一百个查询]] → [[architecture/training/training|一次训练更新]] → [[architecture/runtime/rollout|一次部署]]。
+建议在阅读过程中追踪同一关节在磁盘存储、模型张量与电机总线三个位置的数值变换，并标出相机读帧、策略前向与指令下发各自发生的时刻。
 
-读完后尝试画出同一关节在磁盘上、模型里和总线上的数值。再标出相机读取、策略生成和驱动发送分别发生在哪一刻。
+### 2. 排查“离线回放正常、真机闭环失效”
 
-### 02　模型在回放里正常，真机会抓空
+[[architecture/operations/journeys|跨模块故障追踪]] → [[architecture/hardware/recording|采集与回放]] → [[algorithms/training/actions|动作参考系]] → [[algorithms/control/scheduling|动作调度]] → [[architecture/operations/telemetry|可观测性与遥测]]。
 
-[[architecture/operations/journeys|从抓取失败回查]] → [[architecture/hardware/recording|标签来源]] → [[algorithms/training/actions|相对动作的锚点]] → [[algorithms/control/scheduling|排队与插值]] → [[architecture/operations/telemetry|新鲜反馈]]。
+优先定位出现偏差的第一帧，将遥操请求目标、驱动实际发送目标与下一周期传感回读分离，再判定问题归属数据层、模型层还是控制层。
 
-先核对发生偏差的第一帧。把请求、接受的目标和实际读数分开，再判断问题属于数据、模型还是控制。
+### 3. 梳理从动作块到 VLA 与世界模型的演进
 
-### 03　研究模型为什么从动作块走到视频预测
+[[algorithms/appendix/timeline|演进时间线]] → [[algorithms/foundations/representations|动作轨迹的五种表示]] → [[algorithms/vla/index|视觉语言动作模型卷]] → [[algorithms/world/index|世界模型卷]] → [[algorithms/index|范式总览与对照]]。
 
-[[algorithms/appendix/timeline|时间线]] → [[algorithms/foundations/representations|一条轨迹的五种表示]] → [[algorithms/vla/index|图文与动作如何交互]] → [[algorithms/world/index|预测未来的用途]] → [[algorithms/index|哪些计算可以省略]]。
+分析具体模型时，建议分别画出训练期梯度传播图与部署期前向依赖图，两者的差异直接解释模型的训练信号来源与推理计算成本。
 
-对每种模型画两张图：训练时梯度能到达哪些参数，部署时动作依赖哪些计算。两张图之间的差别往往解释了模型的运行成本。
+### 4. 接入新机器人本体或新策略模型
 
-### 04　准备接入一台机器人或一个新模型
+[[architecture/operations/extensions|扩展点设计]] → [[architecture/core/features|特征契约]] → [[architecture/core/processors|处理器流水线]] → [[architecture/core/policies|策略工厂]] → [[algorithms/training/adaptation|冻结与适配]] → [[architecture/runtime/remote|远端策略服务]]。
 
-[[architecture/operations/extensions|扩展设计]] → [[architecture/core/features|命名和维度]] → [[architecture/core/processors|变换与保存]] → [[architecture/core/policies|策略工厂]] → [[algorithms/training/adaptation|微调参数]] → [[architecture/runtime/remote|服务协商]]。
+### 5. 设计可复现的消融与统计对照实验
 
-### 05　要把一次改进写成可复核的实验
+[[architecture/data/mixtures|合并、划分与配方]] → [[algorithms/training/sampling|采样概率与梯度]] → [[algorithms/foundations/objectives|训练目标与损失归约]] → [[algorithms/evaluation/research|可控策略比较]] → [[algorithms/evaluation/metrics|评测指标与统计检验]] → [[architecture/training/checkpoints|检查点与恢复]]。
 
-[[architecture/data/mixtures|数据划分]] → [[algorithms/training/sampling|每帧出现的概率]] → [[algorithms/foundations/objectives|损失分母]] → [[algorithms/evaluation/research|设计对照]] → [[algorithms/evaluation/metrics|复算成功率]] → [[architecture/training/checkpoints|恢复实验]]。
+## 使用说明与源码基线
 
-## 使用这组笔记
+用 Obsidian 打开整个 `lerobot-learning/` 目录并从本页开始阅读。每章顶部提供书架、所属分卷与顺读导航，正文内的横向链接用于在同一问题下切换架构或算法视角。按文件名检索时，`algorithms/vla/lingbot_vla2` 与 `algorithms/world/lingbot_va` 分别对应 LingBot-VLA 2.0 与 LingBot-VA。
 
-用 Obsidian 打开 `lerobot-learning/` 整个目录，从本页进入。章节顶部提供书架、所属目录与顺读入口；文中的横向链接连接相同问题的其他解法。按文件名查找时，`algorithms/vla/lingbot_vla2` 与 `algorithms/world/lingbot_va` 分别指 LingBot-VLA 2.0 和 LingBot-VA。
+本笔记库的源码基线为 [LeRobot 0.7.2 · 7b8becc3678ce997f3ed942d2f46db538642b266](https://github.com/huggingface/lerobot/tree/7b8becc3678ce997f3ed942d2f46db538642b266)（核验日期：2026-12-19）。文中引用论文与技术报告以说明研究动机，所有具体接口行为以该版本源码实现为准，构造的数值示例与建议消融实验均与原论文报告结果明确区分。
 
-源码基线为 [LeRobot 0.7.2 · 7b8becc3678ce997f3ed942d2f46db538642b266](https://github.com/huggingface/lerobot/tree/7b8becc3678ce997f3ed942d2f46db538642b266)，阅读日期为 2026-12-19。论文与技术报告用来解释研究动机，当前行为按该版本的实现分支说明。章节中的手算例子和建议实验都与论文报告的结果分开。
-
-普通 Markdown 源码链接按下列同级布局书写。`#L数字` 对应该版本的源码行号。若阅读器限制访问库外文件，可在编辑器里打开同级 `lerobot/`，按链接中的路径和行号定位。单独复制笔记时，两书之间的链接仍在同一个库内。
+文中相对路径源码链接（含 `#L行号`）按以下同级目录结构书写。若所用阅读器限制访问库外路径，可在编辑器中并排打开同级 `lerobot/` 目录按路径与行号跳转；单独迁移 `lerobot-learning/` 时，两册内部的全部 wikilink 仍保持有效。
 
 ```text
 共同父目录/
-├── lerobot/                 源码仓库
-└── lerobot-learning/        在这里打开笔记库
-    ├── index.md             书架
-    ├── overview.md          入门
-    ├── architecture/        架构书
-    └── algorithms/          算法书与七个分卷
+├── lerobot/                 源码仓库（LeRobot 0.7.2）
+└── lerobot-learning/        Obsidian 笔记库根目录
+    ├── index.md             书架与阅读路线
+    ├── overview.md          入门导论
+    ├── architecture/        第一册：架构书（六卷 32 章）
+    └── algorithms/          第二册：算法书（九卷与附录共 56 章）
 ```
