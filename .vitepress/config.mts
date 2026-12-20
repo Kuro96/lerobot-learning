@@ -246,7 +246,7 @@ export default defineConfig({
   base: process.env.VITEPRESS_BASE || '/',
   cleanUrls: true,
   lastUpdated: false,
-  srcExclude: ['.agents/**', 'README.md'],
+  srcExclude: ['.agents/**', 'notes/**', 'README.md'],
 
   markdown: {
     math: true,

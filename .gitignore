@@ -1,4 +1,5 @@
 .agents/
+notes/
 node_modules/
 .vitepress/cache/
 .vitepress/dist/
