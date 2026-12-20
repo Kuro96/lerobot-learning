@@ -1,0 +1,67 @@
+/* Academic typography & layout refinements for Chinese technical reading */
+:root {
+  --vp-font-family-base: "Inter", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+  --vp-layout-max-width: 1520px;
+}
+
+.vp-doc {
+  font-size: 16px;
+  line-height: 1.8;
+}
+
+.vp-doc p {
+  line-height: 1.8;
+}
+
+/* Prevent wide formulas from overflowing on smaller viewports */
+.vp-doc mjx-container[display="true"] {
+  display: block;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.45rem 0;
+  margin: 0.9rem 0;
+}
+
+.vp-doc mjx-container svg {
+  display: inline-block;
+  vertical-align: middle;
+}
+
+/* Clean horizontal scrolling for wide specification tables */
+.vp-doc table {
+  display: block;
+  width: max-content;
+  max-width: 100%;
+  overflow-x: auto;
+  font-size: 14.5px;
+  line-height: 1.6;
+}
+
+/* Mermaid diagram container */
+.vp-mermaid-wrap {
+  margin: 1.25rem 0;
+  padding: 1rem;
+  border-radius: 8px;
+  background: var(--vp-c-bg-soft);
+  overflow-x: auto;
+  text-align: center;
+}
+
+.vp-mermaid-svg svg {
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+}
+
+.vp-mermaid-loading {
+  color: var(--vp-c-text-2);
+  font-size: 14px;
+  padding: 1rem 0;
+}
+
+.vp-mermaid-error {
+  text-align: left;
+  color: var(--vp-c-danger-1);
+  font-size: 13px;
+  white-space: pre-wrap;
+}
