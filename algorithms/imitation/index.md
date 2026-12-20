@@ -22,4 +22,4 @@
 | Multi-Task DiT | 条件重算频次与积分求值次数 | 相同画面切换语言指令后，动作块何时且在哪些维度发生变化 |
 | DAgger | 人工接管起止时刻与录制节拍 | 单条动作块窗口是否同时混入了自主输出与人工接管标签 |
 
-关于动作块在磁盘上的帧偏移映射，可参考 [[architecture/reading|时间窗读取]]；若需结合奖励信号利用人工接管或示范质量，参见 [[algorithms/rl/hil|HIL-SERL]] 与 [[algorithms/reward/weighting|RA-BC]]。
+关于动作块在磁盘上的帧偏移映射，可参考 [[architecture/data/reading|时间窗读取]]；若需结合奖励信号利用人工接管或示范质量，参见 [[algorithms/rl/hil|HIL-SERL]] 与 [[algorithms/reward/weighting|RA-BC]]。

@@ -6,7 +6,7 @@
 
 ## 1. 迁移任务的输入与动作约定
 
-相机改名只需在模型读取观测前用 `rename_map` 替换特征键，关节顺序变化则需要重排向量内部的分量。例如，基座按 `[肩,肘,腕,夹爪]` 解释动作，新数据按 `[夹爪,肩,肘,腕]` 存储。两者都能通过四维向量的形状检查，但直接用新数据训练会让肩关节的输出拟合夹爪命令。迁移前应逐维核对关节、方向、单位及对应的归一化统计量（见 [[architecture/features|特征契约]]、[[algorithms/training/actions|动作表示]] 与 [[algorithms/training/normalization|归一化]]）。
+相机改名只需在模型读取观测前用 `rename_map` 替换特征键，关节顺序变化则需要重排向量内部的分量。例如，基座按 `[肩,肘,腕,夹爪]` 解释动作，新数据按 `[夹爪,肩,肘,腕]` 存储。两者都能通过四维向量的形状检查，但直接用新数据训练会让肩关节的输出拟合夹爪命令。迁移前应逐维核对关节、方向、单位及对应的归一化统计量（见 [[architecture/core/features|特征契约]]、[[algorithms/training/actions|动作表示]] 与 [[algorithms/training/normalization|归一化]]）。
 
 策略工厂将数据集或环境特征转换为策略特征，再按 `rename_map` 重命名。给定数据集元数据时，工厂从动作特征重新确定输出，仅在输入特征为空时从其余特征推导输入。若配置包含 `action_feature_names`，工厂还会从原始动作列提取各维名称，按组存储的名称依次展平。因此，若希望由新数据决定输入键，可显式置空 `policy.input_features`（[factory.py#L330](../../../lerobot/src/lerobot/policies/factory.py#L330)，[SmolVLA 微调示例](../../../lerobot/docs/source/peft_training.mdx#L18)）。
 
@@ -184,7 +184,7 @@ lerobot-train \
 常规加载通过 `PeftModel.from_pretrained(..., is_trainable=True)` 恢复可训练的适配器。DCP 续训则先载入基座，按保存的配置创建可训练的适配器结构，待模型分片后再读入适配器状态。两条路径返回的顶层对象均已是 `PeftModel`，训练器会跳过再次包装。
 
 > [!NOTE] 更改秩与延续训练进度
-> 已有适配器的秩由保存的结构确定。对秩为 16 的适配器追加 `--peft.r=32` 不会将原增量重新分解为秩 32 的因子；改变秩需另行迁移增量。仅将 `policy.path` 指向旧适配器会以旧权重开始新训练，重新建立优化器和学习率进度。若要延续优化器的矩、梯度缩放器、EMA 和采样位置，应使用 [[architecture/checkpoints|整份检查点的恢复入口]]。
+> 已有适配器的秩由保存的结构确定。对秩为 16 的适配器追加 `--peft.r=32` 不会将原增量重新分解为秩 32 的因子；改变秩需另行迁移增量。仅将 `policy.path` 指向旧适配器会以旧权重开始新训练，重新建立优化器和学习率进度。若要延续优化器的矩、梯度缩放器、EMA 和采样位置，应使用 [[architecture/training/checkpoints|整份检查点的恢复入口]]。
 
 ### 4.4 独立评估与权重导出
 

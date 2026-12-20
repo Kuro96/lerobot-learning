@@ -71,7 +71,7 @@ $$
 上例的累计锚点数为 `[2,8]`。当 $u=2$ 时，向右搜索会越过第一个区间的右端点，选中原第 3 个回合的首个可选帧 $i=13$。回合筛选从数据集视图中移除了中间 7 帧，首尾裁剪则仅限制锚点。因此 `absolute_to_relative_idx[13]` 返回视图下标 6，读出的样本仍带有 `index=13`，可据此匹配原始逐帧评分（[sampler.py#L134](../../../lerobot/src/lerobot/datasets/sampler.py#L134)）。
 
 > [!NOTE] 边界数组、随机排列与视图映射的空间开销
-> 设保留的回合数为 $E$，两列边界数组占用 $O(E)$ 空间，单次二分查找耗时 $O(\log E)$。启用打乱后，每轮生成的 `randperm(N)` 还需保存 $N$ 个排列位置。筛选回合时，默认读取器另行维护逐行映射，估算内存时应分别计算这三项（[sampler.py#L149](../../../lerobot/src/lerobot/datasets/sampler.py#L149)，[[architecture/reading|读取器的索引映射]]）。
+> 设保留的回合数为 $E$，两列边界数组占用 $O(E)$ 空间，单次二分查找耗时 $O(\log E)$。启用打乱后，每轮生成的 `randperm(N)` 还需保存 $N$ 个排列位置。筛选回合时，默认读取器另行维护逐行映射，估算内存时应分别计算这三项（[sampler.py#L149](../../../lerobot/src/lerobot/datasets/sampler.py#L149)，[[architecture/data/reading|读取器的索引映射]]）。
 
 ## 3. 时间窗边界与动作覆盖次数
 
@@ -176,7 +176,7 @@ while 池中仍有驻留回合:
 两种策略都保证单个工作进程完整遍历一次分片时，每帧恰好充当一次锚点。每个回合只入池一次，每次抽取都从局部排列中永久移除一帧，直至取完才移出该回合。将待入池的帧数与驻留回合的未用帧数相加，入池操作保持总数不变，每次抽取使总数减一。只要每个非空回合都能单独放入预算，池空时就能继续补入回合，直至总数降为零（[单轮覆盖](../../../lerobot/tests/datasets/test_exact_coverage_pool.py#L43)，[轮转顺序](../../../lerobot/tests/datasets/test_exact_coverage_pool.py#L168)）。
 
 > [!NOTE] 不等长分片的重复采样
-> 设置 `repeat=True` 时，各工作进程独立重复自己的分片。若两个进程各有 100 帧和 60 帧，每批 10 帧，交替取完 20 批后，两者各提供了 100 帧，第二个分片已有 40 个锚点重复出现。长期按相同频率取批，第二个分片中每帧的平均出现频率约为第一个的 $100/60$ 倍。按帧数均衡划分回合可减小这种差异，并发和恢复顺序见 [[architecture/streaming|流式训练]]。
+> 设置 `repeat=True` 时，各工作进程独立重复自己的分片。若两个进程各有 100 帧和 60 帧，每批 10 帧，交替取完 20 批后，两者各提供了 100 帧，第二个分片已有 40 个锚点重复出现。长期按相同频率取批，第二个分片中每帧的平均出现频率约为第一个的 $100/60$ 倍。按帧数均衡划分回合可减小这种差异，并发和恢复顺序见 [[architecture/data/streaming|流式训练]]。
 
 ## 5. 根据训练步数恢复采样位置
 
@@ -195,7 +195,7 @@ $$
 > [!NOTE] 末批补齐与采样器长度
 > 上例每轮共有 $KBP=24$ 个样本位置，却只有 23 个可选锚点，补齐时会重复一项。恢复公式定位的是原始排列中的偏移，若要复现末批重复的具体样本，还需核对分片器从何处选取补齐项。即使从一轮中途恢复，`len(sampler)` 仍返回完整的 $N$。
 
-训练循环每处理一个微批就将 $s$ 加一。设梯度累积步数为 $G$，一次完整的优化器更新名义上使用 $BPG$ 个样本，而每个循环步只消耗 $BP$ 个样本位置，因此从 $s$ 恢复时无需再乘 $G$。两条路径都要求数据版本和候选集合保持一致，批大小与数据并行规模优先采用 [[architecture/checkpoints|检查点]] 中的记录（[lerobot_train.py#L872](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L872)，[lerobot_train.py#L374](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L374)）。
+训练循环每处理一个微批就将 $s$ 加一。设梯度累积步数为 $G$，一次完整的优化器更新名义上使用 $BPG$ 个样本，而每个循环步只消耗 $BP$ 个样本位置，因此从 $s$ 恢复时无需再乘 $G$。两条路径都要求数据版本和候选集合保持一致，批大小与数据并行规模优先采用 [[architecture/training/checkpoints|检查点]] 中的记录（[lerobot_train.py#L872](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L872)，[lerobot_train.py#L374](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L374)）。
 
 | 训练路径 | 恢复位置 | 检查点记录的 $B$ 或 $P$ 与当前设置不同 |
 |---|---|---|
@@ -217,7 +217,7 @@ $$
 $$
 
 > [!NOTE] 渲染后的任务占比
-> 小数据集的标注较稀疏时，按实际全局帧号统计分支频率更准确。若选中的组件无法生成消息，渲染处理器先尝试用任务文本提供低层动作监督；仍无法生成时便过滤该项。若整批都被过滤，处理器会报错。统计实际训练占比时，应按回退后的任务重新计数，以 `keep_indices` 保留的样本数为分母（[render_messages_processor.py#L174](../../../lerobot/src/lerobot/processor/render_messages_processor.py#L174)，[[architecture/mixtures|配方与跨集划分]]）。
+> 小数据集的标注较稀疏时，按实际全局帧号统计分支频率更准确。若选中的组件无法生成消息，渲染处理器先尝试用任务文本提供低层动作监督；仍无法生成时便过滤该项。若整批都被过滤，处理器会报错。统计实际训练占比时，应按回退后的任务重新计数，以 `keep_indices` 保留的样本数为分母（[render_messages_processor.py#L174](../../../lerobot/src/lerobot/processor/render_messages_processor.py#L174)，[[architecture/data/mixtures|配方与跨集划分]]）。
 
 ### 6.2 重采样与重要性加权
 
@@ -274,11 +274,11 @@ $$
 
 ## 8. 离线验证与闭环执行
 
-离线验证先按任务留出完整回合，划分方法见 [[architecture/mixtures|训练与验证划分]]。在 map-style 路径中，验证加载器沿用训练时的首尾裁剪量，按顺序读取可选锚点。若配置 `max_eval_samples` 为正数 $M$ 且可访问底层帧表，则按 `task_index` 分组，设任务数为 $T$，每组从头选取至多 $\max(1,\lfloor M/T\rfloor)$ 行（[lerobot_train.py#L480](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L480)）。
+离线验证先按任务留出完整回合，划分方法见 [[architecture/data/mixtures|训练与验证划分]]。在 map-style 路径中，验证加载器沿用训练时的首尾裁剪量，按顺序读取可选锚点。若配置 `max_eval_samples` 为正数 $M$ 且可访问底层帧表，则按 `task_index` 分组，设任务数为 $T$，每组从头选取至多 $\max(1,\lfloor M/T\rfloor)$ 行（[lerobot_train.py#L480](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L480)）。
 
 > [!NOTE] 验证样本数与尾批权重
 > 当 $M=2,T=3$ 时，三个任务各取一行，共得到 3 个样本；若某个任务帧数不足，其剩余名额也不会重新分配。验证循环调用默认的 `policy(eval_batch)`，先平均本地各批的损失标量，再跨 rank 求均值。因此，含 4 项的整批与仅含 1 项的尾批在本地平均值中权重相同（[lerobot_train.py#L903](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L903)）。
 
-比较训练损失与 `eval_loss` 时，应同时核对留出集的任务构成、尾批大小、策略默认归约方式及训练时采用的样本权重。采样概率、消息路由频率与 RA-BC 权重通过学到的参数影响策略行为，实际执行效果还需结合 [[architecture/evaluation|环境评估]] 中的闭环轨迹判断。
+比较训练损失与 `eval_loss` 时，应同时核对留出集的任务构成、尾批大小、策略默认归约方式及训练时采用的样本权重。采样概率、消息路由频率与 RA-BC 权重通过学到的参数影响策略行为，实际执行效果还需结合 [[architecture/runtime/evaluation|环境评估]] 中的闭环轨迹判断。
 
 部署时，策略根据实时观测和推理配置决定下发命令的节拍。以 ACT 为例，关闭时间集成时，策略将预测块的前 `n_action_steps` 步放入队列，每次调用取出下一条命令；开启时间集成后，每步都重新预测并融合。若实验只改动 `n_action_steps`，应先核对该参数是否也参与策略的窗口或裁剪计算，再决定是否重新统计训练锚点与目标动作的覆盖次数（[modeling_act.py#L113](../../../lerobot/src/lerobot/policies/act/modeling_act.py#L113)）。

@@ -48,4 +48,4 @@
 15. [[algorithms/vla/molmoact2|MolmoAct2]]　逐层 KV 交叉注意力、三模式训练与推理切换、FAST 词表对接与 Think 深度推理分支。
 16. [[algorithms/vla/g05|OpenGalaxea G0.5]]　ActionCodec 动作编解码、多帧历史裁剪与推理文本对自回归/流匹配双动作头的条件约束。
 
-> 对比要点：评测“能生成文字的 VLA”时，应严格区分三类独立能力——仅供展示的文本输出、作为高层规划器的下一子任务指令，以及真正进入当前动作条件计算的中间推理文本（参见 [[architecture/language|消息与模板]]、[[architecture/inference|推理引擎]] 与 [[algorithms/control/planning|分层语言规划]]）。
+> 对比要点：评测“能生成文字的 VLA”时，应严格区分三类独立能力——仅供展示的文本输出、作为高层规划器的下一子任务指令，以及真正进入当前动作条件计算的中间推理文本（参见 [[architecture/data/language|消息与模板]]、[[architecture/runtime/inference|推理引擎]] 与 [[algorithms/control/planning|分层语言规划]]）。

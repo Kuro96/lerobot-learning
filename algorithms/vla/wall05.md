@@ -211,7 +211,7 @@ generate_flow_action(图像, 提示, 自由度掩码):
 
 文本生成时，所有 token 均使用类型 0 的专家，词表输出头与输入嵌入共享权重。生成循环复用图像嵌入，每追加一个 token 就重新解码完整序列。动作采样的前缀 KV 缓存只在 `generate_flow_action` 内构造。公共接口 `generate_text` 默认贪心续写，温度为正时可配合 `top_p` 采样，最多生成 100 个新 token，返回一条字符串（[词表权重共享](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L415)，[文本生成循环](../../../lerobot/src/lerobot/policies/wall_oss_05/modeling_wall_oss_05.py#L598)）。
 
-联合训练时，动作查询可以读取示范中的真实子任务，普通动作请求则只包含当前传入的任务。若部署时也要按子任务分步决策，需先生成或提供子任务，再将其传入下一次动作请求。公共消息渲染器对 `vqa` 保留原问题，对 `next_subtask` 则使用配方中目标消息之前的上下文（参见 [[architecture/language|语言请求与训练标注]]）。
+联合训练时，动作查询可以读取示范中的真实子任务，普通动作请求则只包含当前传入的任务。若部署时也要按子任务分步决策，需先生成或提供子任务，再将其传入下一次动作请求。公共消息渲染器对 `vqa` 保留原问题，对 `next_subtask` 则使用配方中目标消息之前的上下文（参见 [[architecture/data/language|语言请求与训练标注]]）。
 
 ## 5. 实现细节与微调配置
 

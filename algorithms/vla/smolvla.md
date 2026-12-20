@@ -196,7 +196,7 @@ for j = 0, ..., N - 1:
 
 例如，控制频率为 30 Hz、端到端延迟为 0.18 秒时，下一块到达前需预留 $\lceil0.18\times30\rceil=6$ 步，占 50 步动作块的 12%。若触发条件是剩余比例**严格小于**阈值，将阈值设为 12% 会使请求推迟到仅剩 5 步时发出。因此，阈值还应为跨过阈值的一个控制周期及延迟波动留出余量。
 
-LeRobot 通过 `RTCInferenceEngine` 在执行旧动作块时调度新的整块请求，采样入口将上一块的剩余动作、推理延迟和执行窗口传给积分器。启用 RTC 时须使用整块接口。相邻动作块的衔接约束见 [[algorithms/control/rtc|实时动作分块]]，执行队列的管理方式见 [[architecture/inference|推理架构]]（[rtc.py#L108](../../../lerobot/src/lerobot/inference/rtc.py#L108)，[modeling_smolvla.py#L811](../../../lerobot/src/lerobot/policies/smolvla/modeling_smolvla.py#L811)）。
+LeRobot 通过 `RTCInferenceEngine` 在执行旧动作块时调度新的整块请求，采样入口将上一块的剩余动作、推理延迟和执行窗口传给积分器。启用 RTC 时须使用整块接口。相邻动作块的衔接约束见 [[algorithms/control/rtc|实时动作分块]]，执行队列的管理方式见 [[architecture/runtime/inference|推理架构]]（[rtc.py#L108](../../../lerobot/src/lerobot/inference/rtc.py#L108)，[modeling_smolvla.py#L811](../../../lerobot/src/lerobot/policies/smolvla/modeling_smolvla.py#L811)）。
 
 ## 5. 实现细节、局限与实验对照
 

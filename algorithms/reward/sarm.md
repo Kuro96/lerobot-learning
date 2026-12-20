@@ -33,7 +33,7 @@ $$
 两回合的平均时长比例为 $(0.3,0.4,0.3)$，第二阶段对应区间 $[0.3,0.7]$。在该阶段中点，两次示范均有 $k=1$、$\tau=0.5$，因此 $y=1.5$、$\phi=0.3+0.4\times0.5=0.5$。共享断点消除了阶段间耗时比例不同造成的偏差，但阶段内的标签仍随时间线性增长。若机器人先停顿很久再快速折叠，停顿期间的进度标签也会持续增加。
 
 > [!NOTE] 缺席阶段与同名阶段的时长统计
-> 标注工具按名称汇总时长比例，仅对该阶段实际出现的回合求均值，再将各阶段的均值归一化。缺席的阶段不以零计入平均值。同一回合内若有多个同名阶段，后一次时长会覆盖前一次，分母却仍包含各段时长。因此，左、右臂分别执行的“折叠”应在词表中分开命名（[subtask_annotation.py#L118](../../../lerobot/src/lerobot/data_processing/sarm_annotations/subtask_annotation.py#L118)，标注文件的存储方式见 [[architecture/annotations|两条标注路径]]）。
+> 标注工具按名称汇总时长比例，仅对该阶段实际出现的回合求均值，再将各阶段的均值归一化。缺席的阶段不以零计入平均值。同一回合内若有多个同名阶段，后一次时长会覆盖前一次，分母却仍包含各段时长。因此，左、右臂分别执行的“折叠”应在词表中分开命名（[subtask_annotation.py#L118](../../../lerobot/src/lerobot/data_processing/sarm_annotations/subtask_annotation.py#L118)，标注文件的存储方式见 [[architecture/data/annotations|两条标注路径]]）。
 
 ### 1.2 标注模式与阶段词表
 
@@ -192,4 +192,4 @@ $$
 > [!WARNING] 输出头选择与批次评分失败
 > 对单阶段检查点，标准评分器始终选用稀疏头，直接调用 `predict_progress(..., head_mode="dense")` 则会报错。若批次评分出错，评分器会记录异常，未得到预测的查询帧保留缺失值。间隔采样时，进度插值可能跨过整个失败批次（[scoring_sarm.py#L186](../../../lerobot/src/lerobot/rewards/sarm/scoring_sarm.py#L186)）。
 
-在将 `sarm.sparse_progress` 或 `sarm.dense_progress` 用于策略训练前，应将评分失败的批次、阶段切换帧与进度插值区间对应起来。若两次查询之间发生阶段切换，区间内的进度可以随插值逐帧变化，阶段号却会保持到下次查询。检查进度差时，应区分模型直接预测的帧和插值得到的帧（详见 [[architecture/rewards|分数写入与读取]]）。
+在将 `sarm.sparse_progress` 或 `sarm.dense_progress` 用于策略训练前，应将评分失败的批次、阶段切换帧与进度插值区间对应起来。若两次查询之间发生阶段切换，区间内的进度可以随插值逐帧变化，阶段号却会保持到下次查询。检查进度差时，应区分模型直接预测的帧和插值得到的帧（详见 [[architecture/training/rewards|分数写入与读取]]）。

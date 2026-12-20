@@ -14,6 +14,6 @@
 
 ## 部署延迟与执行抖动排查
 
-- **平均推理耗时达标但真机周期性停顿**：沿 [[architecture/inference|推理引擎]] → [[architecture/remote|远端请求]] → [[architecture/telemetry|发送与反馈时间戳]] 拆解采样等待、网络传输与队列耗尽时刻。
+- **平均推理耗时达标但真机周期性停顿**：沿 [[architecture/runtime/inference|推理引擎]] → [[architecture/runtime/remote|远端请求]] → [[architecture/operations/telemetry|发送与反馈时间戳]] 拆解采样等待、网络传输与队列耗尽时刻。
 - **动作块衔接处出现机械臂抖动或突变**：对照 [[algorithms/control/rtc|RTC 前缀构造]] 与 [[algorithms/control/scheduling|重锚与队列混合]]，确认旧块绝对目标是否按新观测状态重新锚定。
 - **末端轨迹平滑但空间位置系统偏离**：先对下发关节角做正解，分离运动学求解偏差（[[algorithms/control/kinematics|第 4 章]]）与底层限幅/增益跟踪误差（[[algorithms/control/control|第 5 章]]）。

@@ -62,7 +62,7 @@ row_index  = [0, 1, 0, 0]
 观测条件 $c$ 的维度为 $O(S+NV+d_{\mathrm h})$。即使共享视觉主干，增加一台相机也会使每层调制输入增加 $OV$ 维。默认 6 层各输出 $6d_{\mathrm h}$ 个调制系数，合计新增 $6\times(2\times768)\times(6\times512)=28\,311\,552$ 个权重。比较共享与独立视觉主干时应固定机位数（[modeling_multi_task_dit.py#L345](../../../lerobot/src/lerobot/policies/multi_task_dit/modeling_multi_task_dit.py#L345)）。
 
 > [!WARNING] 缺少任务描述或机器人状态
-> 调制层的输入维度在构造时已计入文本特征。若绕过处理器且省略文本 token，`encode` 会跳过文本拼接，导致调制层的输入维度不足。即使只训练单一任务，也应为每条样本提供一致的任务描述。状态字段则在 `encode` 入口就由 `batch[OBS_STATE]` 直接读取，缺失时会触发键错误（见 [[architecture/language|语言输入与处理器]]）。
+> 调制层的输入维度在构造时已计入文本特征。若绕过处理器且省略文本 token，`encode` 会跳过文本拼接，导致调制层的输入维度不足。即使只训练单一任务，也应为每条样本提供一致的任务描述。状态字段则在 `encode` 入口就由 `batch[OBS_STATE]` 直接读取，缺失时会触发键错误（见 [[architecture/data/language|语言输入与处理器]]）。
 
 ### 2.2 生成时间与自适应层归一化
 

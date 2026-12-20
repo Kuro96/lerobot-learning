@@ -21,7 +21,7 @@ WALL-X 基于 Qwen2.5-VL 联合学习机器人动作预测、子任务生成与�
 
 预处理先渲染训练或运行时消息，再整理任务文本、补齐批次轴，按均值和标准差（`MEAN_STD`）归一化状态与动作，最后构造提示并分词。训练批次中的 `action` 张量提供示范动作，其中只有提示包含连续动作查询的样本才参与流损失计算（[`make_wall_x_pre_post_processors`](../../../lerobot/src/lerobot/policies/wall_x/processor_wall_x.py#L98)）。
 
-在采用消息配方的训练中，`WallXPromptProcessorStep` 根据 `message_streams` 判定是否追加动作查询，根据 `target_message_indices` 选出需要预测的消息。默认配方中的 “Predict the next action in language” 是发给模型的指令，控制监督分支的是消息的 `stream` 字段（见 [[architecture/language|语言标注与消息渲染]]）。
+在采用消息配方的训练中，`WallXPromptProcessorStep` 根据 `message_streams` 判定是否追加动作查询，根据 `target_message_indices` 选出需要预测的消息。默认配方中的 “Predict the next action in language” 是发给模型的指令，控制监督分支的是消息的 `stream` 字段（见 [[architecture/data/language|语言标注与消息渲染]]）。
 
 | 输入条件 | 提示中的消息与查询 | 连续模式下的训练目标或推理用途 |
 |---|---|---|

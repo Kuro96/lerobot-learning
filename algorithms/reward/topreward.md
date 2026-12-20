@@ -105,6 +105,6 @@ score_episode(回合, M):
 
 **模型适配与权重加载**：论文比较了多种视频模型，LeRobot 0.7.2 仅适配了 Qwen3-VL。保存 TOPReward 检查点时只写入配置文件，重新加载时根据 `vlm_name` 获取实际权重。若更换模型系列，还需适配图文编码与 logits 提取方式（[modeling_topreward.py#L103](../../../lerobot/src/lerobot/rewards/topreward/modeling_topreward.py#L103)，[modeling_topreward.py#L151](../../../lerobot/src/lerobot/rewards/topreward/modeling_topreward.py#L151)）。
 
-**下游训练接口**：作者在[项目页](https://topreward.github.io/webpage/)中介绍了进度估计、成功检测与 TOP-AWR。LeRobot 中的 TOPReward 沿用基类的 `forward`，仅支持推理，未实现 TOP-AWR 训练分支（[pretrained.py#L185](../../../lerobot/src/lerobot/rewards/pretrained.py#L185)）。若要依据进度变化为动作块分配训练权重，应先检查 [[algorithms/reward/weighting|RA-BC 对列名、时间跨度和尺度的要求]]，再对照 [[architecture/rewards|离线打分与存储]] 确认数据集中的分数列。
+**下游训练接口**：作者在[项目页](https://topreward.github.io/webpage/)中介绍了进度估计、成功检测与 TOP-AWR。LeRobot 中的 TOPReward 沿用基类的 `forward`，仅支持推理，未实现 TOP-AWR 训练分支（[pretrained.py#L185](../../../lerobot/src/lerobot/rewards/pretrained.py#L185)）。若要依据进度变化为动作块分配训练权重，应先检查 [[algorithms/reward/weighting|RA-BC 对列名、时间跨度和尺度的要求]]，再对照 [[architecture/training/rewards|离线打分与存储]] 确认数据集中的分数列。
 
 当任务可以用一句话描述且缺少阶段标签时，前缀评分可作为估计任务进度的基线。其适用性还取决于画面能否呈现任务的完成条件。例如，若相机难以区分盖子已扣紧和仅放在容器上的状态，答案概率可能主要反映外观。需要同时评估进度与成功时，可参考 [[algorithms/reward/robometer|RoboMeter]]。

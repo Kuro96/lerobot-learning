@@ -146,7 +146,7 @@ $$
 
 ### 4.1 训练集与留出集的处理顺序
 
-图像增强改变训练样本的外观或几何关系，像素缩放统一数值单位，策略和模型再按各自的输入要求变换图像。在 [[architecture/training|训练循环]] 中，随机增强默认关闭，开启后可选择在读取单个样本时执行，或在拼批后执行。留出集始终跳过随机增强，与训练集共用后续预处理（[transforms.py#L1453](../../../lerobot/src/lerobot/transforms/transforms.py#L1453)，[lerobot_train.py#L903](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L903)）。
+图像增强改变训练样本的外观或几何关系，像素缩放统一数值单位，策略和模型再按各自的输入要求变换图像。在 [[architecture/training/training|训练循环]] 中，随机增强默认关闭，开启后可选择在读取单个样本时执行，或在拼批后执行。留出集始终跳过随机增强，与训练集共用后续预处理（[transforms.py#L1453](../../../lerobot/src/lerobot/transforms/transforms.py#L1453)，[lerobot_train.py#L903](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L903)）。
 
 ```mermaid
 flowchart TD
@@ -230,4 +230,4 @@ flowchart TD
 | ACT 留出集 | 100 | $100/255\approx0.39216$ | 约为 $-0.405$ |
 | π0 训练集 | 120 | $120/255\approx0.47059$ | $2\times0.47059-1=-0.05882$ |
 
-排查训练与部署之间的颜色偏差时，可固定同一帧图像，依次比较增强后的像素值、公共预处理后的浮点值和模型输入值。若差异在除以 255 时出现，应检查上游是否已转换数据类型和数值范围；若前两项一致而模型输入不同，则应按 [[architecture/processors|处理器恢复规则]] 核对实际加载的相机统计量、视觉归一化模式和模型内部的范围变换。
+排查训练与部署之间的颜色偏差时，可固定同一帧图像，依次比较增强后的像素值、公共预处理后的浮点值和模型输入值。若差异在除以 255 时出现，应检查上游是否已转换数据类型和数值范围；若前两项一致而模型输入不同，则应按 [[architecture/core/processors|处理器恢复规则]] 核对实际加载的相机统计量、视觉归一化模式和模型内部的范围变换。

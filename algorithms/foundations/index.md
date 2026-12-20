@@ -13,7 +13,7 @@
 
 ## 核心问题速览
 
-- **损失归约分母**：两样本分别有 8 个与 2 个有效元素、均值误差为 1 与 9 时，全批有效元素平均得 2.6，逐样本平均得 5（详见 [[algorithms/foundations/objectives|第 1 章]] 与 [[architecture/training|训练循环]]）。
+- **损失归约分母**：两样本分别有 8 个与 2 个有效元素、均值误差为 1 与 9 时，全批有效元素平均得 2.6，逐样本平均得 5（详见 [[algorithms/foundations/objectives|第 1 章]] 与 [[architecture/training/training|训练循环]]）。
 - **流时间坐标变换**：当两个模型分别以 $t=1$ 和 $t=0$ 表示纯噪声并共享积分器时，插值权重、目标速度符号、时间条件与步长方向必须同步变换（对比 [[algorithms/vla/pi0|π0]] 与 [[algorithms/vla/evo1|Evo-1]]）。
 - **前向依赖与梯度隔离**：未来分支在训练期接收梯度但在部署期可剪除，与切断动作梯度但前向仍须运行，对应不同的计算图结构（详见 [[algorithms/world/index|世界模型卷]] 的统一推导）。
 

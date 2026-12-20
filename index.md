@@ -9,20 +9,20 @@
 - **[[overview|入门：从机器人数据到真机部署]]**　用八节建立第一张全局图，认识数据、策略、训练与执行。
 - **[[architecture/index|第一册 · LeRobot 架构书]]**　32 章。从系统边界出发，读到扩展、故障定位与源码地图。
 - **[[algorithms/index|第二册 · LeRobot 算法书]]**　九卷与附录共 56 章。从算法底座读到模仿学习、视觉语言动作模型、世界模型、强化学习、奖励建模、训练优化、真机控制与实验评测。
-- **[[architecture/atlas|按名字查实现]]**　29 个一级 Python 子目录、23 个命令入口、31 个策略注册名、4 个奖励模型。
+- **[[architecture/operations/atlas|按名字查实现]]**　29 个一级 Python 子目录、23 个命令入口、31 个策略注册名、4 个奖励模型。
 - **[[algorithms/appendix/timeline|按时间查演进]]**　并排阅读研究问题的演进和 LeRobot 的接入、重构与修正。
 
 ## 选一个问题，沿两本书交叉阅读
 
 ### 01　第一次读机器人学习代码
 
-[[architecture/system|系统边界]] → [[architecture/contracts|一帧的五种表示]] → [[algorithms/imitation/act|ACT 的一百个查询]] → [[architecture/training|一次训练更新]] → [[architecture/rollout|一次部署]]。
+[[architecture/core/system|系统边界]] → [[architecture/core/contracts|一帧的五种表示]] → [[algorithms/imitation/act|ACT 的一百个查询]] → [[architecture/training/training|一次训练更新]] → [[architecture/runtime/rollout|一次部署]]。
 
 读完后尝试画出同一关节在磁盘上、模型里和总线上的数值。再标出相机读取、策略生成和驱动发送分别发生在哪一刻。
 
 ### 02　模型在回放里正常，真机会抓空
 
-[[architecture/journeys|从抓取失败回查]] → [[architecture/recording|标签来源]] → [[algorithms/training/actions|相对动作的锚点]] → [[algorithms/control/scheduling|排队与插值]] → [[architecture/telemetry|新鲜反馈]]。
+[[architecture/operations/journeys|从抓取失败回查]] → [[architecture/hardware/recording|标签来源]] → [[algorithms/training/actions|相对动作的锚点]] → [[algorithms/control/scheduling|排队与插值]] → [[architecture/operations/telemetry|新鲜反馈]]。
 
 先核对发生偏差的第一帧。把请求、接受的目标和实际读数分开，再判断问题属于数据、模型还是控制。
 
@@ -34,11 +34,11 @@
 
 ### 04　准备接入一台机器人或一个新模型
 
-[[architecture/extensions|扩展设计]] → [[architecture/features|命名和维度]] → [[architecture/processors|变换与保存]] → [[architecture/policies|策略工厂]] → [[algorithms/training/adaptation|微调参数]] → [[architecture/remote|服务协商]]。
+[[architecture/operations/extensions|扩展设计]] → [[architecture/core/features|命名和维度]] → [[architecture/core/processors|变换与保存]] → [[architecture/core/policies|策略工厂]] → [[algorithms/training/adaptation|微调参数]] → [[architecture/runtime/remote|服务协商]]。
 
 ### 05　要把一次改进写成可复核的实验
 
-[[architecture/mixtures|数据划分]] → [[algorithms/training/sampling|每帧出现的概率]] → [[algorithms/foundations/objectives|损失分母]] → [[algorithms/evaluation/research|设计对照]] → [[algorithms/evaluation/metrics|复算成功率]] → [[architecture/checkpoints|恢复实验]]。
+[[architecture/data/mixtures|数据划分]] → [[algorithms/training/sampling|每帧出现的概率]] → [[algorithms/foundations/objectives|损失分母]] → [[algorithms/evaluation/research|设计对照]] → [[algorithms/evaluation/metrics|复算成功率]] → [[architecture/training/checkpoints|恢复实验]]。
 
 ## 使用这组笔记
 

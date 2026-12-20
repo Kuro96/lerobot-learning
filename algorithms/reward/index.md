@@ -27,6 +27,6 @@ flowchart LR
     R --> Q[强化学习价值更新]
 ```
 
-**进度、回报与价值的尺度差异**：若任务进度 $\phi$ 先从 0.5 升至 0.6 再回退至 0.5，两步差分之和为 0。按正差分加权（RA-BC）会强调前段有效推进；按整回合成功标签监督则可能将两段同时判为失败；强化学习的折扣累计回报又会按时间步衰减赋予两步不同贡献。在当前实现中，奖励分类器与 SARM 提供本地训练前向，TOPReward 与 RoboMeter 主要用于离线评分推理（详见 [[architecture/rewards|奖励模型与评分表]] 与 [[architecture/annotations|标注与回合身份]]）。
+**进度、回报与价值的尺度差异**：若任务进度 $\phi$ 先从 0.5 升至 0.6 再回退至 0.5，两步差分之和为 0。按正差分加权（RA-BC）会强调前段有效推进；按整回合成功标签监督则可能将两段同时判为失败；强化学习的折扣累计回报又会按时间步衰减赋予两步不同贡献。在当前实现中，奖励分类器与 SARM 提供本地训练前向，TOPReward 与 RoboMeter 主要用于离线评分推理（详见 [[architecture/training/rewards|奖励模型与评分表]] 与 [[architecture/data/annotations|标注与回合身份]]）。
 
-若对照实验中全 1 权重即改变了损失数值，请核对 [[algorithms/foundations/objectives|有效元素平均与逐样本平均]]；若评分曲线与视频帧错位，参见 [[architecture/telemetry|回放时间轴]] 对齐回合编号与局部帧号。
+若对照实验中全 1 权重即改变了损失数值，请核对 [[algorithms/foundations/objectives|有效元素平均与逐样本平均]]；若评分曲线与视频帧错位，参见 [[architecture/operations/telemetry|回放时间轴]] 对齐回合编号与局部帧号。

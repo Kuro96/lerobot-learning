@@ -166,4 +166,4 @@ $$
 RA-BC 在示范样本入批后调整损失，权重为零的样本也会占用一个批次名额。各样本被抽中的频率仍由采样过程决定（详见 [[algorithms/training/sampling|数据采样]]）。由于训练权重来自固定示范的离线评分，部署时可直接根据观测运行训练好的策略，无需为各个候选动作查询奖励模型。
 
 > [!NOTE] 旧版进度文件的迁移
-> 迁移旧训练配置时会移除 `progress_path`、`head_mode` 等字段。历史进度文件需按回合和帧排序，核对全局索引并补齐信号描述，再写入命名评分表（[train.py#L95](../../../lerobot/src/lerobot/configs/train.py#L95)，[convert_rabc_progress_to_scores.py#L122](../../../lerobot/examples/dataset/convert_rabc_progress_to_scores.py#L122)）。评分表的发布、合并及追加回合时的处理规则见 [[architecture/rewards|奖励模型与评分表]]。
+> 迁移旧训练配置时会移除 `progress_path`、`head_mode` 等字段。历史进度文件需按回合和帧排序，核对全局索引并补齐信号描述，再写入命名评分表（[train.py#L95](../../../lerobot/src/lerobot/configs/train.py#L95)，[convert_rabc_progress_to_scores.py#L122](../../../lerobot/examples/dataset/convert_rabc_progress_to_scores.py#L122)）。评分表的发布、合并及追加回合时的处理规则见 [[architecture/training/rewards|奖励模型与评分表]]。

@@ -188,6 +188,6 @@ NAT-VLA 在动作维度不超过 `group_width` 时声明支持 RTC。每个潜�
 > [!NOTE] 策略的 RTC 能力声明
 > 策略基类的 `supports_rtc()` 默认返回 `False`。例如，π0-FAST 的配置中虽有 `rtc_config` 字段，初始化处理器时也会读取该配置，但策略仍沿用基类的能力声明。选择执行模式时应以策略实际声明的能力为准（[pretrained.py#L414](../../../lerobot/src/lerobot/policies/pretrained.py#L414)，[modeling_pi0_fast.py#L977](../../../lerobot/src/lerobot/policies/pi0_fast/modeling_pi0_fast.py#L977)）。
 
-若轨迹在衔接处跳变，先将模型收到的前缀按当前关节状态还原为绝对目标，与旧队列中对应时刻的目标逐步比较，再核对本次预计延迟 $d$ 与实际提交步数。若前缀已发生坐标错位，增大引导权重会使新轨迹进一步靠近错误目标。两套动作坐标的转换过程见 [[architecture/inference|推理引擎与动作块契约]]。
+若轨迹在衔接处跳变，先将模型收到的前缀按当前关节状态还原为绝对目标，与旧队列中对应时刻的目标逐步比较，再核对本次预计延迟 $d$ 与实际提交步数。若前缀已发生坐标错位，增大引导权重会使新轨迹进一步靠近错误目标。两套动作坐标的转换过程见 [[architecture/runtime/inference|推理引擎与动作块契约]]。
 
 确认坐标和时间对齐后，可启用通用 `guided` 的调试跟踪。对同一动作步，先检查 `weights` 是否符合预期的过渡曲线，再观察每次去噪时的加权残差 `err` 和修正方向 `correction`，最后结合 `guidance_weight` 判断速度修正的实际幅度（[modeling_rtc.py#L242](../../../lerobot/src/lerobot/policies/rtc/modeling_rtc.py#L242)）。

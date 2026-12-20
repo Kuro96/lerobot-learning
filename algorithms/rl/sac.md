@@ -165,7 +165,7 @@ update(iterator):
 
 ## 4. 推理与闭环执行
 
-采集端需要根据当前观测立即选择夹爪动作，因此在线离散 Q 与连续策略都由 `GaussianActorPolicy` 持有。算法端维护连续 Q 集合、连续与离散目标网络以及对数温度 `log_alpha`。同步给采集端的参数快照只包含连续策略和启用的在线离散 Q（[sac_algorithm.py#L501](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L501)；同步过程见 [[architecture/reinforcement|采集与学习协议]]）。
+采集端需要根据当前观测立即选择夹爪动作，因此在线离散 Q 与连续策略都由 `GaussianActorPolicy` 持有。算法端维护连续 Q 集合、连续与离散目标网络以及对数温度 `log_alpha`。同步给采集端的参数快照只包含连续策略和启用的在线离散 Q（[sac_algorithm.py#L501](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L501)；同步过程见 [[architecture/training/reinforcement|采集与学习协议]]）。
 
 每个控制周期都由 `select_action` 根据最新观测生成一步动作。即使切换到 `eval()` 模式，连续分支仍从变换后的高斯分布采样，离散分支则选择 Q 值最大的类别。因此，重复输入完全相同的观测时，末端位移仍可能变化。动作块接口 `predict_action_chunk` 会抛出 `NotImplementedError`（[modeling_gaussian_actor.py#L84](../../../lerobot/src/lerobot/policies/gaussian_actor/modeling_gaussian_actor.py#L84)）。
 

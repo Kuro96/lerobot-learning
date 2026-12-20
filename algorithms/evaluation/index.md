@@ -9,4 +9,4 @@
 1. [[algorithms/evaluation/research|可控策略比较与实验设计]]　固定评价对象、确定独立试验单位、单因素因果隔离、可复算轨迹日志与首次偏离定位。
 2. [[algorithms/evaluation/metrics|评测指标与统计检验]]　从 `lerobot-eval` 逐步记录复算回合奖励与成功率、识别结束掩码边界、构造 Wilson 置信区间，以及独立样本的 Fisher 精确检验与配对初态检验。
 
-若对比结果显示胜率提升但实验条件同步发生了变化，应先回到 [[algorithms/evaluation/research|第 1 章]] 核查任务权重、随机种子、回合预算与评估权重（实时权重 vs EMA 权重），再结合 [[architecture/evaluation|仿真评测架构]] 复查录制与进程边界。
+若对比结果显示胜率提升但实验条件同步发生了变化，应先回到 [[algorithms/evaluation/research|第 1 章]] 核查任务权重、随机种子、回合预算与评估权重（实时权重 vs EMA 权重），再结合 [[architecture/runtime/evaluation|仿真评测架构]] 复查录制与进程边界。

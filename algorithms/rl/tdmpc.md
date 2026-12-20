@@ -231,4 +231,4 @@ plan(z₀):
 
 默认 $H=5$ 时，每个环境单次规划的候选评分相当于 $6\times563\times5=16890$ 次单步动力学预测，各条候选并行求值。若要在候选总数相同的条件下考察策略候选的贡献，可设 `n_pi_samples=0`、`n_gaussian_samples=563`。此时末端估值仍会调用策略生成动作。若要直接执行策略，则设 `use_mpc=False`（[modeling_tdmpc.py#L295](../../../lerobot/src/lerobot/policies/tdmpc/modeling_tdmpc.py#L295)）。
 
-采用 TD-MPC 需要带奖励的连续训练窗口，并为多轮候选评估预留足够的控制时间。若主要需求是在线接管、混合动作和低延迟单步采样，可对比阅读 [[algorithms/rl/sac|高斯策略与 SAC]]。若训练中出现回合末尾的有效步数异常，或动作与结果奖励错位，可按 [[architecture/reading|数据读取]] 中的帧索引与跨回合补齐规则检查时间窗口。
+采用 TD-MPC 需要带奖励的连续训练窗口，并为多轮候选评估预留足够的控制时间。若主要需求是在线接管、混合动作和低延迟单步采样，可对比阅读 [[algorithms/rl/sac|高斯策略与 SAC]]。若训练中出现回合末尾的有效步数异常，或动作与结果奖励错位，可按 [[architecture/data/reading|数据读取]] 中的帧索引与跨回合补齐规则检查时间窗口。

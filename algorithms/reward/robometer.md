@@ -142,4 +142,4 @@ $$
 
 用成功概率判定回合是否结束时，应先用成功和失败样本校准阈值，尤其要检查进度较高但尚未满足终止条件的帧。若仅凭当前画面即可判定成功，且能采集正负样本，可在相同的判定条件下比较 RoboMeter 与 [[algorithms/reward/classifier|单帧奖励分类器]] 的在线推理开销。
 
-按进度增量训练策略时，可先根据 [[architecture/rewards|分数存储]] 核对评分表中的信号名，再将 [[algorithms/reward/weighting|RA-BC]] 读取的列设为 `robometer.progress`。若物体短暂滑落后又被抓稳，后续前缀的采样点可能恰好跳过滑落过程。此时可增大 `num_subsampled_frames` 并比较进度曲线；仅增大 `batch_size` 会改变并行处理的前缀数，采样索引保持不变。
+按进度增量训练策略时，可先根据 [[architecture/training/rewards|分数存储]] 核对评分表中的信号名，再将 [[algorithms/reward/weighting|RA-BC]] 读取的列设为 `robometer.progress`。若物体短暂滑落后又被抓稳，后续前缀的采样点可能恰好跳过滑落过程。此时可增大 `num_subsampled_frames` 并比较进度曲线；仅增大 `batch_size` 会改变并行处理的前缀数，采样索引保持不变。

@@ -120,4 +120,4 @@ forward(batch):
 
 当正例仅占全部帧的 1% 时，始终预测失败也能达到 99% 的逐帧准确率。若成功会触发终止，一次过早的阳性判定就可能中断整个回合。选择部署阈值时，宜按完整回合划分训练集与验证集，在相同的验证回合上比较不同阈值下的误终止率和成功漏检率，分别衡量过早结束与遗漏成功事件的代价。
 
-单帧判定适用于当前画面足以辨认成功状态的任务。若需观察一段运动才能判断物体是否从夹爪滑落，可对比阅读 [[algorithms/reward/robometer|RoboMeter 的前缀成功概率]]；若需为长示范的中间阶段估计进度，见 [[algorithms/reward/sarm|SARM]]。成功事件参与策略更新以及人类接管的机制见 [[algorithms/rl/hil|HIL-SERL]]，标准离线评分器的完整清单见 [[architecture/rewards|奖励模型与分数存储]]。
+单帧判定适用于当前画面足以辨认成功状态的任务。若需观察一段运动才能判断物体是否从夹爪滑落，可对比阅读 [[algorithms/reward/robometer|RoboMeter 的前缀成功概率]]；若需为长示范的中间阶段估计进度，见 [[algorithms/reward/sarm|SARM]]。成功事件参与策略更新以及人类接管的机制见 [[algorithms/rl/hil|HIL-SERL]]，标准离线评分器的完整清单见 [[architecture/training/rewards|奖励模型与分数存储]]。

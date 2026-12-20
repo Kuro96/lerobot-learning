@@ -125,7 +125,7 @@ $$
 
 ## 6. 视觉输入的诊断与增强选型
 
-验证几何一致性时，可从同一回合选取包含静止参照物和夹爪运动的连续帧，逐帧比较增强前后的参照物坐标与夹爪运动方向。单帧预览工具只读取首路相机的第一帧，适合检查色彩和遮挡强度；判断增强是否引入额外的帧间位移，需要查看整段变换结果（[lerobot_imgtransform_viz.py#L124](../../../lerobot/src/lerobot/scripts/lerobot_imgtransform_viz.py#L124)，参见 [[architecture/reading|图像与时间窗]]）。
+验证几何一致性时，可从同一回合选取包含静止参照物和夹爪运动的连续帧，逐帧比较增强前后的参照物坐标与夹爪运动方向。单帧预览工具只读取首路相机的第一帧，适合检查色彩和遮挡强度；判断增强是否引入额外的帧间位移，需要查看整段变换结果（[lerobot_imgtransform_viz.py#L124](../../../lerobot/src/lerobot/scripts/lerobot_imgtransform_viz.py#L124)，参见 [[architecture/data/reading|图像与时间窗]]）。
 
 > [!WARNING] 四维输入的批次轴与时间轴
 > 兼容旧名称的单样本包装器将 `[T,C,H,W]` 的首维视为时间轴，其中 $T$ 对应第 3 节的帧数 $N$。它会先补上批次轴，再调用批量变换。若传入的是 `[B,C,H,W]`，原本独立的样本就会共用一组几何参数。处理多条独立样本时，应将批次直接传给 `BatchedImageTransforms`（[deprecated.py#L61](../../../lerobot/src/lerobot/transforms/deprecated.py#L61)）。

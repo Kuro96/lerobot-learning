@@ -14,7 +14,7 @@ $$
 
 以 4 个进程、每进程批大小为 8、$K=3$ 为例，每次同步汇总 96 条样本的梯度。处理完第 12 个微批时，名义样本数为 $12\times4\times8=384$。若仅第 6 个微批发生溢出，4 次同步中有 3 次更新成功。若某个条件专家只在其中两次获得梯度，按参数计步的优化器此时对它做第 2 次偏差修正。
 
-训练器对每个微批都调用优化器的 `step` 和 `zero_grad`，由包装器在同步前保留累积梯度。设置 `step_scheduler_with_optimizer=False` 后，训练器独立推进学习率调度器（[accelerator.py#L413](../../../lerobot/src/lerobot/configs/accelerator.py#L413)）。下列伪代码用 `prepared` 表示经 `accelerator.prepare` 包装的对象，输入的组织与损失计算见 [[architecture/training|训练主循环]]。
+训练器对每个微批都调用优化器的 `step` 和 `zero_grad`，由包装器在同步前保留累积梯度。设置 `step_scheduler_with_optimizer=False` 后，训练器独立推进学习率调度器（[accelerator.py#L413](../../../lerobot/src/lerobot/configs/accelerator.py#L413)）。下列伪代码用 `prepared` 表示经 `accelerator.prepare` 包装的对象，输入的组织与损失计算见 [[architecture/training/training|训练主循环]]。
 
 ```text
 对每个微批：
@@ -351,7 +351,7 @@ $$
 幂函数衰减沿用 [EDM2](https://arxiv.org/abs/2312.02696) 的加权方式。给定 $\sigma$，取系数为 $(1,7,16-\sigma^{-2},12-\sigma^{-2})$ 的三次多项式各根中最大的实部作为 $\gamma$。从第 $j+1$ 次到第 $k$ 次的保留比例连乘时，相邻因子的分子分母依次约去，得到 $(j/k)^{\gamma+1}$。因此，只要 $j/k$ 相同，历史平均值的保留比例就相同，有效平均区间会随训练历史增长。
 
 > [!NOTE] 平均权重的保存范围
-> EMA 在模型经训练引擎准备完毕后建立，仅跟踪此时 `requires_grad=True` 的命名参数。平均值以 FP32 保存，分片布局与对应参数一致。冻结参数、普通缓冲区和随后加入的参数需按模型自身的保存方式恢复。优化器、调度器和 EMA 状态的恢复流程见 [[architecture/checkpoints|检查点与续训]]。
+> EMA 在模型经训练引擎准备完毕后建立，仅跟踪此时 `requires_grad=True` 的命名参数。平均值以 FP32 保存，分片布局与对应参数一致。冻结参数、普通缓冲区和随后加入的参数需按模型自身的保存方式恢复。优化器、调度器和 EMA 状态的恢复流程见 [[architecture/training/checkpoints|检查点与续训]]。
 
 ## 9. 更新诊断与评估对照
 

@@ -29,7 +29,7 @@ SO 系列的正解计算先按电机名读取关节位置，再由模型计算�
 | 转换字段 | 6 个 `.pos` → 7 个 `ee.*` 标量 | 按 `motor_names` 取值并删除对应键，写入 `ee.x/y/z`（米）、`ee.wx/wy/wz`（旋转向量，弧度）和 `ee.gripper_pos`（行程值）（[robot_kinematic_processor.py#L464](../../../lerobot/src/lerobot/robots/so_follower/robot_kinematic_processor.py#L464)） |
 
 > [!NOTE] 关节单位与模型状态
-> `ee.wx/wy/wz` 中的 `w` 表示旋转向量的分量，不表示角速度。SO 的 `use_degrees` 仅改变臂关节的单位，夹爪仍用 0 到 100 的行程值（见 [[architecture/devices|校准与单位]]）。每次正解都会改写模型中的关节状态，多个处理步骤共用同一实例时，调用顺序决定了模型保留的是哪一次输入。
+> `ee.wx/wy/wz` 中的 `w` 表示旋转向量的分量，不表示角速度。SO 的 `use_degrees` 仅改变臂关节的单位，夹爪仍用 0 到 100 的行程值（见 [[architecture/hardware/devices|校准与单位]]）。每次正解都会改写模型中的关节状态，多个处理步骤共用同一实例时，调用顺序决定了模型保留的是哪一次输入。
 
 > [!WARNING] 夹爪与目标坐标系的关系
 > 若 `joint_names` 只列出臂关节，逆解会保留输入中第 $J$ 项之后的值。手机示例传入整条总线的电机名，模型须识别各名称，所有列出的值都会参与角度换算。下发时处理器另用夹爪开度覆盖 `gripper` 的指令；若 URDF 中夹爪关节的转动会改变目标坐标系，求解时采用的夹爪值仍会影响末端位姿（[kinematics.py#L150](../../../lerobot/src/lerobot/model/kinematics.py#L150)，[record.py#L70](../../../lerobot/examples/phone_to_so100/record.py#L70)）。
@@ -179,7 +179,7 @@ SO 的逆解处理器先将目标位置和旋转向量还原为 `4×4` 齐次变
 > [!NOTE] 逆解的复用与旧接口迁移
 > 强化学习路径中的 `AddIKSolutionStep` 将解复制到 `complementary_data["IK_solution"]`。设置 `use_ik_solution=True` 且该字段存在时，参考步骤优先用这组关节角计算正解，否则从观测读取关节位置（[robot_kinematic_processor.py#L386](../../../lerobot/src/lerobot/robots/so_follower/robot_kinematic_processor.py#L386)）。
 >
-> LeRobot 0.7.2 按动作、观测和附加数据拆分处理步骤。旧入口 `ForwardKinematicsJointsToEE` 和 `InverseKinematicsRLStep` 会抛出带迁移提示的异常（[robot_kinematic_processor.py#L552](../../../lerobot/src/lerobot/robots/so_follower/robot_kinematic_processor.py#L552)）。标签选择见 [[architecture/recording|采集与回放]]，训练时的相对动作变换见 [[algorithms/training/index|数据、优化与微调卷]] 的 [[algorithms/training/actions|动作表示]]。
+> LeRobot 0.7.2 按动作、观测和附加数据拆分处理步骤。旧入口 `ForwardKinematicsJointsToEE` 和 `InverseKinematicsRLStep` 会抛出带迁移提示的异常（[robot_kinematic_processor.py#L552](../../../lerobot/src/lerobot/robots/so_follower/robot_kinematic_processor.py#L552)）。标签选择见 [[architecture/hardware/recording|采集与回放]]，训练时的相对动作变换见 [[algorithms/training/index|数据、优化与微调卷]] 的 [[algorithms/training/actions|动作表示]]。
 
 ## 5. G1 外骨骼校准与双臂逆运动学
 

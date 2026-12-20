@@ -108,7 +108,7 @@
 | 12-03、12-18、12-22 | [X-VLA](https://github.com/huggingface/lerobot/commit/43b0f17eb)、[SARM](https://github.com/huggingface/lerobot/commit/f04958527)、[WALL-X](https://github.com/huggingface/lerobot/commit/17c5a0774) | X-VLA 与 WALL-X 扩展了多模态策略的选择，SARM 则为示范轨迹提供按任务阶段估计的进度信号。 |
 
 > [!WARNING] 旧检查点中归一化统计量的迁移
-> 早期策略将归一化统计量保存在模型权重文件中，独立处理器则将处理步骤和相应状态另存为配置与状态文件。若只迁移网络参数，统计量可能仍留在旧权重文件中，导致处理器无法恢复训练时的数值尺度。迁移时应一并提取统计量并恢复处理管线（[迁移脚本](../../../lerobot/src/lerobot/processor/migrate_policy_normalization.py)，[[architecture/processors|处理器恢复]]）。
+> 早期策略将归一化统计量保存在模型权重文件中，独立处理器则将处理步骤和相应状态另存为配置与状态文件。若只迁移网络参数，统计量可能仍留在旧权重文件中，导致处理器无法恢复训练时的数值尺度。迁移时应一并提取统计量并恢复处理管线（[迁移脚本](../../../lerobot/src/lerobot/processor/migrate_policy_normalization.py)，[[architecture/core/processors|处理器恢复]]）。
 
 ### 2.3 2026 年：模型接入、训练目标与推理调度
 
@@ -138,4 +138,4 @@
 
 ### 3.3 执行方式与闭环延迟
 
-固定队列按顺序执行预先生成的动作，时间集成则合并指向同一执行时刻的多次预测。异步推理使新轨迹的生成与旧轨迹的执行重叠，训练期动作条件使策略学会沿已确定的前缀续接轨迹，流式 token 解码则允许控制器在整块生成完毕前取得首段动作。比较这些方法时，应固定观测频率、动作更新频率和最大可接受偏差，分别测量从首次观测到首步动作可用的延迟，以及持续运行时的尾延迟（参见 [[algorithms/control/rtc|实时动作分块]] 与 [[architecture/inference|推理引擎]]）。
+固定队列按顺序执行预先生成的动作，时间集成则合并指向同一执行时刻的多次预测。异步推理使新轨迹的生成与旧轨迹的执行重叠，训练期动作条件使策略学会沿已确定的前缀续接轨迹，流式 token 解码则允许控制器在整块生成完毕前取得首段动作。比较这些方法时，应固定观测频率、动作更新频率和最大可接受偏差，分别测量从首次观测到首步动作可用的延迟，以及持续运行时的尾延迟（参见 [[algorithms/control/rtc|实时动作分块]] 与 [[architecture/runtime/inference|推理引擎]]）。

@@ -113,7 +113,7 @@ $$
 取 $B=128,q=0.5$，两池各收到 64 行的请求。若在线池只有 20 条记录，离线池有充足的示范，混合器将返回 $20+64=84$ 行，实际在线比例为 $20/84\approx23.8\%$。离线池仍按原配额供样，在线池缺少的 44 行不会由离线池补足。此例单独考察混合器的行为，此时在线池尚未达到默认的 100 条更新门槛。
 
 > [!NOTE] 在线请求量的下限与纯在线采样
-> 即使 $q=0$，混合器仍向在线池请求 1 行。无离线池时，直接调用 `sample` 会请求完整的 $B$ 行，而 `get_iterator` 先算出 $b_{\rm on}$，再返回在线迭代器。因此，当 $B=128,q=0.5$ 时，两种入口分别请求 128 行和 64 行。两个命令行入口的纯在线配置还受[[architecture/reinforcement|父类校验限制]]（[data_mixer.py#L58](../../../lerobot/src/lerobot/rl/data_sources/data_mixer.py#L58)）。
+> 即使 $q=0$，混合器仍向在线池请求 1 行。无离线池时，直接调用 `sample` 会请求完整的 $B$ 行，而 `get_iterator` 先算出 $b_{\rm on}$，再返回在线迭代器。因此，当 $B=128,q=0.5$ 时，两种入口分别请求 128 行和 64 行。两个命令行入口的纯在线配置还受[[architecture/training/reinforcement|父类校验限制]]（[data_mixer.py#L58](../../../lerobot/src/lerobot/rl/data_sources/data_mixer.py#L58)）。
 
 ### 3.3 人工干预的期望采样次数
 

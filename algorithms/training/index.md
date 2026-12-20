@@ -15,6 +15,6 @@
 
 ## 常见训练异常的定位入口
 
-- **动作幅度正确但方向或零点偏移**：对照 [[algorithms/training/actions|动作参考系]]、[[architecture/features|关节列顺序]] 与 [[architecture/journeys|仿真夹爪案例]]。
-- **训练吞吐或更新步数与预期不符**：分别核查 [[architecture/streaming|流式数据等待]]、[[architecture/training|微批与梯度累积]] 及 [[architecture/distributed|分布式通信开销]]。
-- **微调后重载检查点表现骤降**：按“处理后输入 → 有效损失 → 梯度流向 → 保存模块完整性 → 重载后动作”顺序对照 [[algorithms/training/adaptation|冻结与适配]] 与 [[architecture/checkpoints|检查点生命周期]]。
+- **动作幅度正确但方向或零点偏移**：对照 [[algorithms/training/actions|动作参考系]]、[[architecture/core/features|关节列顺序]] 与 [[architecture/operations/journeys|仿真夹爪案例]]。
+- **训练吞吐或更新步数与预期不符**：分别核查 [[architecture/data/streaming|流式数据等待]]、[[architecture/training/training|微批与梯度累积]] 及 [[architecture/training/distributed|分布式通信开销]]。
+- **微调后重载检查点表现骤降**：按“处理后输入 → 有效损失 → 梯度流向 → 保存模块完整性 → 重载后动作”顺序对照 [[algorithms/training/adaptation|冻结与适配]] 与 [[architecture/training/checkpoints|检查点生命周期]]。

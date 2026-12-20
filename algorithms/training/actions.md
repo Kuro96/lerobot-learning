@@ -162,7 +162,7 @@ $$
 | 0 | 16 | 下一块首项 | 16 | 从 16 重新计算 | 从 16 重新计算 |
 
 > [!WARNING] 检查点恢复与批量执行
-> 从检查点恢复后，需重新建立两个处理步骤之间的对象引用，使后处理读取当前预处理步骤所缓存的锚点。启用绝对动作还原时，若缺少配对步骤或尚未缓存状态，后处理会抛出 `RuntimeError`（见 [[architecture/processors|处理器流水线]]）。
+> 从检查点恢复后，需重新建立两个处理步骤之间的对象引用，使后处理读取当前预处理步骤所缓存的锚点。启用绝对动作还原时，若缺少配对步骤或尚未缓存状态，后处理会抛出 `RuntimeError`（见 [[architecture/core/processors|处理器流水线]]）。
 >
 > 队列用例验证了空队列建立锚点、队列非空时保持锚点、再次清空后更新锚点的过程。评估循环中，每个环境各有一行参考状态，但整批环境共用一条动作队列，因此各行须在同一控制周期补充新块（[test_relative_actions.py#L419](../../../lerobot/tests/policies/test_relative_actions.py#L419)，[lerobot_eval.py#L287](../../../lerobot/src/lerobot/scripts/lerobot_eval.py#L287)）。
 

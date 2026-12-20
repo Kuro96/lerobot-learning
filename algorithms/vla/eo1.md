@@ -23,7 +23,7 @@ EO-1（[Qu 等，2025](https://arxiv.org/abs/2508.21112)）将图像、指令、
 
 消息配方分别指定文本和动作的监督范围。`target` 指定需要预测正文的消息；只要样本中有一条消息的 `stream` 为 `low_level`，处理器就会追加动作块。默认配方中的系统提示、请求用语言描述下一步动作的用户消息和助手回答均属于 `low_level`。其中只有助手回答是文本目标，且仅在存在 `subtask` 标注时出现（[configuration_eo1.py#L47](../../../lerobot/src/lerobot/policies/eo1/configuration_eo1.py#L47)）。
 
-训练时，渲染器依据时间戳、标注和配方生成消息列表 `messages_rendered`、各消息所属的流 `message_streams` 和目标索引 `target_message_indices`。缺少语言标注时，仍可用任务指令和示范动作进行低层监督。若当前帧的稀疏标注无法渲染，且没有可用的任务指令，则按相同索引剔除该帧的观测和动作（[render_messages_processor.py#L65](../../../lerobot/src/lerobot/processor/render_messages_processor.py#L65)，参见 [[architecture/language|语言标注与消息]]）。
+训练时，渲染器依据时间戳、标注和配方生成消息列表 `messages_rendered`、各消息所属的流 `message_streams` 和目标索引 `target_message_indices`。缺少语言标注时，仍可用任务指令和示范动作进行低层监督。若当前帧的稀疏标注无法渲染，且没有可用的任务指令，则按相同索引剔除该帧的观测和动作（[render_messages_processor.py#L65](../../../lerobot/src/lerobot/processor/render_messages_processor.py#L65)，参见 [[architecture/data/language|语言标注与消息]]）。
 
 各视角图像和状态占位段位于第一条用户消息的开头。若配方中没有用户消息，处理器会插入一轮观测，并相应调整目标消息索引。以“把杯子放进托盘”为例，当夹爪位于杯子左侧、下一子任务标注为“移到杯口上方”时，省略部分模板分隔符后，包含两种监督的序列如下（[processor_eo1.py#L136](../../../lerobot/src/lerobot/policies/eo1/processor_eo1.py#L136)）：
 

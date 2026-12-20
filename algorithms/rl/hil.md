@@ -170,4 +170,4 @@ $$
 教程示例先执行策略动作，再读取接管事件，并将刚才的策略动作写入记录。实机采集路径则在环境步进前完成动作替换。比较两条路径的接管数据时，应将同一步的策略建议、手柄命令和记录动作逐项对齐，确认奖励所对应的动作（[hilserl_example.py#L156](../../../lerobot/examples/tutorial/rl/hilserl_example.py#L156)）。
 
 > [!WARNING] LeRobot 0.7.2 的评估入口
-> 评估入口 `rl.eval_policy.main` 访问了环境配置未声明的 `pretrained_policy_name_or_path`，还将 `make_robot_env` 返回的二元组整体传给了评估循环。复用时需明确策略权重来源，解包后将环境对象传入循环，并沿用采集端的观测处理、动作转换与成功判定规则（[eval_policy.py#L57](../../../lerobot/src/lerobot/rl/eval_policy.py#L57)，[eval_policy.py#L39](../../../lerobot/src/lerobot/rl/eval_policy.py#L39)）。通信协议与权重生效时机见 [[architecture/reinforcement|在线强化学习架构]]。
+> 评估入口 `rl.eval_policy.main` 访问了环境配置未声明的 `pretrained_policy_name_or_path`，还将 `make_robot_env` 返回的二元组整体传给了评估循环。复用时需明确策略权重来源，解包后将环境对象传入循环，并沿用采集端的观测处理、动作转换与成功判定规则（[eval_policy.py#L57](../../../lerobot/src/lerobot/rl/eval_policy.py#L57)，[eval_policy.py#L39](../../../lerobot/src/lerobot/rl/eval_policy.py#L39)）。通信协议与权重生效时机见 [[architecture/training/reinforcement|在线强化学习架构]]。

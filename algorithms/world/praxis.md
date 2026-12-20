@@ -390,4 +390,4 @@ $$
 | 4 | 各积分步的动作速度 | 比较同一流时间的编码器中间特征、块起点状态与引导设置 |
 | 5 | 还原后的物理命令 | 检查动作反归一化、旋转组合顺序、夹爪标定和机体专用的命令转换 |
 
-[[algorithms/training/index|数据、优化与微调卷]] · [[algorithms/training/optimization|低精度更新]] · [[architecture/checkpoints|检查点生命周期]]
+[[algorithms/training/index|数据、优化与微调卷]] · [[algorithms/training/optimization|低精度更新]] · [[architecture/training/checkpoints|检查点生命周期]]

@@ -1,6 +1,6 @@
 # 第二册 · LeRobot 算法书
 
-[[../index|书架]] · [[architecture/index|架构书]] · [[architecture/atlas|按注册名查源码]]
+[[../index|书架]] · [[architecture/index|架构书]] · [[architecture/operations/atlas|按注册名查源码]]
 
 同一批机器人示范既可用于行为克隆、条件生成与离散词元预测，也可结合阶段进度估计做样本加权，或作为经验进入强化学习与潜空间规划。分析这些算法时，可沿四个维度拆分：部署时可用的观测条件、训练时优化的目标与归约方式、推理时必须执行的计算路径，以及触发下一次闭环决策的时机。
 
@@ -19,7 +19,7 @@
 | 第九卷　[[algorithms/evaluation/index\|实验设计与评测]] | 2 | 可控对比实验设计、闭环成功率统计、Wilson 置信区间与配对检验 |
 | 附录　[[algorithms/appendix/index\|演进时间线]] | 1 | 2011—2026 年研究进展与 LeRobot 工程接入双时间线 |
 
-各卷按算法问题组织，例如 TD-MPC 归入强化学习与潜空间规划卷，VLA-JEPA 归入世界模型卷，DAgger 归入模仿学习卷。实际查验策略注册名与实现入口时，可对照 [[architecture/atlas|31 个策略注册名]]（其中两个 Cosmos 3 变体合为一章）。
+各卷按算法问题组织，例如 TD-MPC 归入强化学习与潜空间规划卷，VLA-JEPA 归入世界模型卷，DAgger 归入模仿学习卷。实际查验策略注册名与实现入口时，可对照 [[architecture/operations/atlas|31 个策略注册名]]（其中两个 Cosmos 3 变体合为一章）。
 
 ## 策略范式总览
 
