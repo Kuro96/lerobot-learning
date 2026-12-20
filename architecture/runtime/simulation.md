@@ -2,11 +2,11 @@
 
 [[../../index|书架]] · [[architecture/index|架构目录]] · [[architecture/runtime/index|仿真与部署卷]] · [[architecture/training/reinforcement|上一章：在线强化学习]] · [[architecture/runtime/evaluation|下一章：仿真评测]]
 
-仿真环境接收策略输出的动作，推进物理场景，并按回合返回观测、奖励与结束标志。LeRobot 0.7.2 通过 `envs` 的 `make_env` 和 `make_task_env` 选择任务，由 `sim` 管理仿真器与批量执行，独立部署时由 `env_server` 在服务端持有环境实例。上层的 [[architecture/runtime/evaluation|评测循环]] 负责选择动作、分配回合预算与汇总指标，机器人控制循环则通过 `SimRobot` 读写单行环境。
+仿真环境接收策略输出的动作，推进物理场景，并在每一步返回观测、奖励与回合结束标志。LeRobot 0.7.2 通过 `envs` 的 `make_env` 和 `make_task_env` 选择任务，由 `sim` 管理仿真器与批量执行，独立部署时由 `env_server` 在服务端持有环境实例。上层的 [[architecture/runtime/evaluation|评测循环]] 负责选择动作、分配回合预算与汇总指标，机器人控制循环则通过 `SimRobot` 读写单行环境。
 
 ## 1. 系统边界与任务索引
 
-以 LIBERO 为例，一次 `step` 接收形状为 `[B,7]` 的动作，返回每行的相机图像、状态、奖励与回合标志。动作的 7 列各有确定的物理含义，批内的每一行则对应一个独立计时的回合。仿真器可以在当前进程、工作进程或独立镜像中运行，调用方通过相同的行号关联动作和结果。
+向量环境每次 `step` 接收形状为 `[B,A]` 的动作，`B` 为批大小，`A` 为动作维度。以 LIBERO 为例，`[B,7]` 的 7 列各有确定的物理含义，每一行对应一个独立计时的回合。无论仿真器在当前进程、工作进程还是独立镜像中运行，调用方都按行号将动作与返回的相机图像、状态、奖励和回合标志关联起来。
 
 | 层次 | 输入与输出 | 持有的状态与职责 |
 |---|---|---|
@@ -57,7 +57,7 @@ flowchart TD
 单任务入口 `make_task_env` 直接使用标准工厂，在指定套件中选取给定 ID。省略套件名时取首个套件，省略 ID 时取该套件筛选后列表的首项。按上例配置，两项都省略时选中 `libero_spatial` 的任务 2。批量入口另有一条本地路径，允许 EnvHub 仓库自行组批（[factory.py#L134](../../../lerobot/src/lerobot/envs/factory.py#L134)）。
 
 > [!NOTE] 配置注册与仿真入口的适用范围
-> `make_env` 拒绝直接传入仓库字符串，也拒绝仍覆盖旧接口 `create_envs()` 的配置。已注册的 `gym_manipulator` 包含实体机器人和遥操作器配置，由 [[architecture/training/reinforcement|强化学习的机器人环境]] 创建，其 `sim_settings()` 会拒绝仿真工厂调用（[configs.py#L308](../../../lerobot/src/lerobot/envs/configs.py#L308)）。
+> `make_env` 拒绝直接传入仓库字符串，也拒绝仍覆盖旧接口 `create_envs()` 的配置。已注册的 `gym_manipulator` 包含实体机器人和遥操作器配置，其 `sim_settings()` 会拒绝仿真工厂调用。对应的创建路径见 [[architecture/training/reinforcement|强化学习的机器人环境]]（[configs.py#L308](../../../lerobot/src/lerobot/envs/configs.py#L308)）。
 
 ### 2.2 配置解析与控制语义
 
@@ -81,7 +81,7 @@ flowchart TD
 | 动作 | 一维 `float32` 向量，未命名时依次生成 `command_0` 等分量名 | 生成的 `Box` 上下界为正负无穷；`validate_array` 校验形状、类型和有限性，物理范围由具体控制路径约束 | [local_vector_env.py#L227](../../../lerobot/src/lerobot/sim/local_vector_env.py#L227)、[types.py#L89](../../../lerobot/src/lerobot/sim/types.py#L89) |
 | 控制方式与语义 | `SimConfig` 接受 `position`、`delta`、`eef_pose` | 默认语义名为 `<type>-<控制方式>-v1`，下划线换为连字符；特征同时记录有序分量和语义名 | [config.py#L71](../../../lerobot/src/lerobot/sim/config.py#L71) |
 
-套件间的兼容性检查由 `schema_difference` 按特征名匹配，比较 `control_mode` 和各 `FeatureSpec` 的全部字段。观测字典的键可以重新排列，向量内的分量顺序则属于契约。例如，若左右臂的状态维度相同，交换两臂的列并同步更新分量名后，检查仍能识别出顺序差异（[types.py#L93](../../../lerobot/src/lerobot/sim/types.py#L93)）。
+检查套件间的兼容性时，`schema_difference` 按特征名匹配，比较 `control_mode` 和各 `FeatureSpec` 的全部字段。观测字典的键可以重新排列，向量内的分量顺序则属于契约。例如，若左右臂的状态维度相同，交换两臂的列并同步更新分量名后，检查仍能识别出顺序差异（[types.py#L93](../../../lerobot/src/lerobot/sim/types.py#L93)）。
 
 检查点匹配关注处理后的策略输入与发回仿真的动作。描述符转为策略特征时，RGB 归为 `VISUAL`，`observation.environment_state` 归为 `ENV`，其余数值观测归为 `STATE`，动作归为 `ACTION`。此时图像仍是通道在后的布局；匹配检查点时才改为通道在前，并结合环境处理器和重命名规则核对特征（[factory.py#L257](../../../lerobot/src/lerobot/envs/factory.py#L257)，[utils.py#L169](../../../lerobot/src/lerobot/envs/utils.py#L169)）。
 
@@ -171,7 +171,7 @@ RoboTwin 的 `ee` 模式每臂使用 8 维动作，依次为位置、`xyzw` 四�
 
 ### 4.1 整批重置与初态分配
 
-`LocalVectorEnv.reset` 以整批为单位开始新回合。若传入整数种子 $s$，第 `i` 行收到 $s+i$；若传入列表，其长度须等于批大小；省略时各行为 `None`。向量环境先按需创建实例，再分发重置请求，将返回的观测逐行转换为标准键，为每行新建 `_LastStep`，清零 `elapsed_steps` 并生成首份快照（[local_vector_env.py#L384](../../../lerobot/src/lerobot/sim/local_vector_env.py#L384)，[local_vector_env.py#L543](../../../lerobot/src/lerobot/sim/local_vector_env.py#L543)）。
+`LocalVectorEnv.reset` 以整批为单位开始新回合。若传入整数种子 $s$，行号为 `i` 的环境收到 $s+i$，行号从 0 起算；若传入列表，其长度须等于批大小；省略种子时各行均收到 `None`。向量环境先按需创建实例，再分发重置请求，将返回的观测逐行转换为标准键，为每行新建 `_LastStep`，清零 `elapsed_steps` 并生成首份快照（[local_vector_env.py#L384](../../../lerobot/src/lerobot/sim/local_vector_env.py#L384)，[local_vector_env.py#L543](../../../lerobot/src/lerobot/sim/local_vector_env.py#L543)）。
 
 > [!NOTE] 重置参数与任务文字
 > 非空 `options` 会被拒绝。向量环境提取重置后的观测时，不会完整转发底层 `reset` 返回的 `info`。若任务文字由 `info` 提供，集成需像 RoboMME 一样先将其写入 `task_description`，供快照读取。
@@ -185,9 +185,9 @@ RoboTwin 的 `ee` 模式每臂使用 8 维动作，依次为位置、`xyzw` 四�
 | RoboMME，`task_id=3` | 数据回合 3、4 | 3、4 | 3、4 |
 | RoboLab | 世界种子 1000 | 1002 | 1004 |
 
-LIBERO 的单行工厂传入 `episode_index=i` 和 `n_envs=B`，分别作为初始下标和步长。设可用初态数为 `M`，批次 `b` 从 0 起算。每次重置既给内部环境设置种子，也按 $(i+bB)\bmod M$ 载入初态，再将下标增加 $B$。上例中第 2 批的第 1 行已回到初态 0（[libero.py#L455](../../../lerobot/src/lerobot/sim/integrations/libero.py#L455)，[libero.py#L203](../../../lerobot/src/lerobot/sim/integrations/libero.py#L203)，[libero.py#L375](../../../lerobot/src/lerobot/sim/integrations/libero.py#L375)）。
+LIBERO 的单行工厂传入 `episode_index=i` 和 `n_envs=B`，分别作为初始下标和步长。设可用初态数为 `M`，批次 `b` 从 0 起算。每次重置既给内部环境设置种子，也按 $(i+bB)\bmod M$ 载入初态，再将下标增加 $B$。上例中，批次 2 的行 1 已回到初态 0（[libero.py#L455](../../../lerobot/src/lerobot/sim/integrations/libero.py#L455)，[libero.py#L203](../../../lerobot/src/lerobot/sim/integrations/libero.py#L203)，[libero.py#L375](../../../lerobot/src/lerobot/sim/integrations/libero.py#L375)）。
 
-RoboCasa 的工厂绑定行号，重置时又将行号加到评测器已逐行递增的种子上。若起始种子为 `s₀`，内层种子即为 $s_0+bB+2i$，所以相邻两批会重复使用 1002 和 1004。RoboMME 则在工厂中固定了每行的数据记录编号，后续即使换用不同种子，仍会重建相同编号的回合（[robocasa.py#L337](../../../lerobot/src/lerobot/sim/integrations/robocasa.py#L337)，[robocasa.py#L274](../../../lerobot/src/lerobot/sim/integrations/robocasa.py#L274)，[robomme.py#L223](../../../lerobot/src/lerobot/sim/integrations/robomme.py#L223)）。
+评测器已逐行递增种子，RoboCasa 又在重置时加上工厂绑定的行号，故内层种子为 $s_0+bB+2i$。批次 0 和 1 都用到 1002，批次 1 和 2 都用到 1004。RoboMME 则在工厂中固定了每行的数据记录编号，后续即使换用不同种子，仍会重建相同编号的回合（[robocasa.py#L337](../../../lerobot/src/lerobot/sim/integrations/robocasa.py#L337)，[robocasa.py#L274](../../../lerobot/src/lerobot/sim/integrations/robocasa.py#L274)，[robomme.py#L223](../../../lerobot/src/lerobot/sim/integrations/robomme.py#L223)）。
 
 > [!NOTE] 初态覆盖与重置期间的稳定过程
 > LIBERO 默认再执行 10 步 `[0,0,0,0,0,0,-1]` 让物体稳定。这些步计入重置过程，外层回合从 0 步开始。`hard_reset=False` 要求 `init_states=True`；软重置省去重建，但稳定过程仍可能改变观测（[libero.py#L303](../../../lerobot/src/lerobot/sim/integrations/libero.py#L303)）。
@@ -236,7 +236,7 @@ flowchart TD
 多进程路径通过管道连接父进程和工作进程，优先使用 `forkserver`，不可用时改用 `spawn`。父进程先创建整批工作进程，再等待 `ready` 并读取空间与属性。此后每次重置都会刷新 `task_description`、`task`、`num_envs` 和回合时限（[local_vector_env.py#L110](../../../lerobot/src/lerobot/sim/local_vector_env.py#L110)）。
 
 > [!NOTE] 属性缓存、异常传递与工作进程回收
-> 若工作进程在 `step()` 中途改变 `task_description`，父进程的缓存不会逐步刷新。工作进程发生异常时会回传堆栈，管道断开时则报告进程退出码。关闭环境时，父进程先向所有工作进程发送关闭请求，再逐个释放；对单个进程等待 10 秒后仍在运行的，执行终止操作（[local_vector_env.py#L615](../../../lerobot/src/lerobot/sim/local_vector_env.py#L615)，[local_vector_env.py#L218](../../../lerobot/src/lerobot/sim/local_vector_env.py#L218)）。
+> 若工作进程在 `step()` 中途改变 `task_description`，父进程的缓存不会逐步刷新。工作进程发生异常时会回传堆栈，管道断开时则报告进程退出码。关闭环境时，父进程先向所有工作进程发送关闭请求，再逐个等待退出。若某个进程在等待 10 秒后仍在运行，父进程就终止它（[local_vector_env.py#L615](../../../lerobot/src/lerobot/sim/local_vector_env.py#L615)，[local_vector_env.py#L218](../../../lerobot/src/lerobot/sim/local_vector_env.py#L218)）。
 
 ### 4.4 结果快照与观测读取
 
@@ -290,7 +290,7 @@ Isaac Lab Arena 和 Unitree G1 MuJoCo 的配置均继承 `HubEnvConfig`，默认
 
 服务公共层可以独立于策略训练包运行，各仿真器则随各自的集成引入计算依赖。共享代码的依赖边界由架构测试约束：仿真器特有的分支留在集成层，共享仿真代码不按仿真器名称分派，`sim` 也不依赖部署或传输包（[test_boundaries.py#L27](../../../lerobot/tests/sim/test_boundaries.py#L27)）。
 
-服务端必须配置 `deployment` 与 `sim.type`，默认监听 `tcp/127.0.0.1:7448`，每会话最多 32 行，默认同时开放 1 个会话。客户端以 `cfg.type` 为默认部署名，也可显式指定 `server.deployment`。会话 ID 和世代号用于关联执行状态，身份与访问权限由网络配置管理。启用 TLS 或访问控制时需配置客户端的 `zenoh_config_path` 与传输层（[server.py#L117](../../../lerobot/src/lerobot/env_server/server.py#L117)，[configs.py#L32](../../../lerobot/src/lerobot/envs/configs.py#L32)，[zenoh.py#L75](../../../lerobot/src/lerobot/transport/zenoh.py#L75)）。
+服务端须配置 `deployment` 与 `sim.type`。默认监听 `tcp/127.0.0.1:7448`，最多同时开放 1 个会话，每会话最多 32 行。客户端部署名默认为 `cfg.type`，可用 `server.deployment` 指定。会话 ID 和世代号关联执行状态；身份验证、TLS 与访问控制由客户端 `zenoh_config_path` 和传输配置管理（[server.py#L117](../../../lerobot/src/lerobot/env_server/server.py#L117)，[configs.py#L32](../../../lerobot/src/lerobot/envs/configs.py#L32)，[zenoh.py#L75](../../../lerobot/src/lerobot/transport/zenoh.py#L75)）。
 
 > [!WARNING] EnvHub 的构建授权与运行权限
 > 启动配置须在顶层显式给出 `trust_remote_code`，服务在下载和构建前核对授权。默认镜像可读取环境仓库的系统与 Python 依赖清单，也可先构建仓库提供的 `envhub.Dockerfile`。镜像内的环境目录为 `/envhub`（[lerobot_env_server.py#L80](../../../lerobot/src/lerobot/scripts/lerobot_env_server.py#L80)，[Dockerfile.sim#L127](../../../lerobot/docker/Dockerfile.sim#L127)，[lerobot_env_server.py#L176](../../../lerobot/src/lerobot/scripts/lerobot_env_server.py#L176)）。
@@ -301,7 +301,7 @@ Isaac Lab Arena 和 Unitree G1 MuJoCo 的配置均继承 `HubEnvConfig`，默认
 
 服务先打开通信端点，再构造启动环境，取得首个套件的描述符。集成已声明形状时，启动环境可以暂缓构建实例；否则服务启动时就要从实际空间读取规格。后续描述符按套件缓存。首个会话请求的批大小、套件、任务 ID 和并行方式若都与启动环境一致，服务就复用该对象；否则先关闭它，再按请求创建环境（[server.py#L256](../../../lerobot/src/lerobot/env_server/server.py#L256)，[server.py#L373](../../../lerobot/src/lerobot/env_server/server.py#L373)，[server.py#L444](../../../lerobot/src/lerobot/env_server/server.py#L444)）。
 
-客户端分两次查询部署。任务工厂先用临时客户端读取任务目录，随即关闭探测连接，以便在加载模型前核对特征。此时 `RemoteVectorEnv` 已经建立，尚未占用会话。首次 `reset` 调用 `client.open`，再次查询当前负责该部署的服务实例，再向该实例发送 `OPEN`（[factory.py#L181](../../../lerobot/src/lerobot/envs/factory.py#L181)，[client.py#L355](../../../lerobot/src/lerobot/env_server/client.py#L355)，[client.py#L195](../../../lerobot/src/lerobot/env_server/client.py#L195)）。
+客户端分两次查询部署。任务工厂先用临时客户端读取任务目录，随即关闭探测连接，以便在加载模型前核对特征。此时 `RemoteVectorEnv` 已经建立，尚未占用会话。首次 `reset` 调用 `client.open`，再次查询当前负责该部署的服务实例，再向该实例发送 `OPEN`（[factory.py#L181](../../../lerobot/src/lerobot/envs/factory.py#L181)，[client.py#L355](../../../lerobot/src/lerobot/env_server/client.py#L355)）。
 
 ```mermaid
 sequenceDiagram
@@ -335,12 +335,12 @@ sequenceDiagram
 
 ### 6.3 部署配置、描述符与数据包校验
 
-配置、描述符和运行数据分别在不同阶段接受检查。配置检查确定部署提供的任务与控制参数，描述符检查确定多个套件能否复用同一策略，逐包检查则保证本次动作与返回结果都符合会话约定。三项检查使用的字段和失败处理各有区别。
+同一项配置差异在不同阶段可能产生不同结果。工厂先将客户端配置与部署设置比较，允许部分参数存在差异；打开会话时，客户端还要核对实际环境与服务发现阶段返回的特征规格。会话建立后，服务端按该规格校验输入，客户端则逐包校验环境返回的结果。
 
 | 检查时机与责任方 | 检查对象 | 处理规则 | 源码 |
 |---|---|---|---|
 | 工厂调用 `check_served` | 递归统一元组与列表后，比较客户端明确提供且非 `None` 的顶层设置 | 除 `task` 和 `kwargs` 外，顶层差异报错；套件与 ID 以服务任务表为准。`kwargs` 仅比较客户端提供的键，差异通常只触发警告；跳过由服务端管理的 `hub_path`、`trust_remote_code` | [factory.py#L270](../../../lerobot/src/lerobot/envs/factory.py#L270) |
-| 首次选用新套件、打开会话 | 工厂用 `schema_difference` 对照首套件；`EnvClient.open` 再比较刚查询的描述符与 `ACCEPTED` 中实际环境的描述符 | 打开会话时若描述符不兼容，客户端关闭传输并报 `INCOMPATIBLE` | 见上节 `EnvClient.open` |
+| 首次选用新套件、打开会话 | 工厂用 `schema_difference` 对照首套件；`EnvClient.open` 再比较刚查询的描述符与 `ACCEPTED` 中实际环境的描述符 | 打开会话时若描述符不兼容，客户端关闭传输并报 `INCOMPATIBLE` | [client.py#L195](../../../lerobot/src/lerobot/env_server/client.py#L195) |
 | 服务端接收请求 | 种子及动作数组 | 在调用仿真器前检查，动作须与描述符及批大小一致 | [server.py#L72](../../../lerobot/src/lerobot/env_server/server.py#L72) |
 | 客户端在打开、重置和步进后调用 `validate_result` | 观测、任务文字、奖励、标志、步数和指标 | 观测键集合须完全匹配，逐项核对含批维的形状、类型与浮点有限性。任务文字须有 $B$ 条；奖励、标志、步数须符合规定的一维类型；各指标须为有限的 `[B] float32` 数组 | [protocol.py#L102](../../../lerobot/src/lerobot/env_server/protocol.py#L102) |
 
@@ -395,13 +395,13 @@ $$
 
 `SimRobot` 将单个仿真任务接入机器人控制循环。`SimRobotConfig` 复用环境选择项，排除自身又嵌入 `RobotConfig` 的环境，以免配置展开时递归。初始化时，适配器调用 `make_task_env` 创建批大小为 1 的环境，按描述符声明机器人类型，并将相机映射到 `observation.images.<相机名>`（[config_sim_robot.py#L33](../../../lerobot/src/lerobot/robots/sim_robot/config_sim_robot.py#L33)，[sim_robot.py#L50](../../../lerobot/src/lerobot/robots/sim_robot/sim_robot.py#L50)）。
 
-控制循环使用具名标量读写机器人，向量环境则按列接收动作、返回状态。适配器在两个方向上都以描述符中的分量顺序为准。连接时建立首帧，此后读图、等待和 `hold()` 都不推进仿真时间，活动回合每发送一次合法动作才步进一步。控制节拍与动作插值详见 [[architecture/runtime/rollout|机器人执行循环]]。
+控制循环使用具名标量读写机器人，向量环境则按列接收动作、返回状态。适配器在两个方向上都以描述符中的分量顺序为准。连接时建立首帧，回合进行期间，每条通过校验的动作使仿真推进一步。读图、等待和 `hold()` 都不推进仿真时间。控制节拍与动作插值详见 [[architecture/runtime/rollout|机器人执行循环]]。
 
-| 机器人接口 | 对单行环境的操作 | 结果与状态变化 | 源码 |
-|---|---|---|---|
-| `connect()`、`start_episode()` | 连接时通过 `start_episode()` 重置环境；新回合显式调用同一方法 | 建立新回合的首帧 | — |
-| `get_observation()` | 读取最近结果的第 0 行 | 按 `observation.state` 的分量名拆成浮点读数，并附带相机图像 | [sim_robot.py#L132](../../../lerobot/src/lerobot/robots/sim_robot/sim_robot.py#L132) |
-| `send_action()` | 校验命令键集合完全匹配，按描述符顺序组装为 `[1,A]` | 活动回合调用一次 `step`，更新 `latest` 并返回命令字典 | [sim_robot.py#L143](../../../lerobot/src/lerobot/robots/sim_robot/sim_robot.py#L143) |
+| 机器人接口 | 对单行环境的操作 | 结果与状态变化 |
+|---|---|---|
+| `connect()`、`start_episode()` | 连接时通过 `start_episode()` 重置环境；新回合显式调用同一方法 | 建立新回合的首帧 |
+| `get_observation()` | 读取最近结果的第 0 行 | 按 `observation.state` 的分量名拆成浮点读数，并附带相机图像（[sim_robot.py#L132](../../../lerobot/src/lerobot/robots/sim_robot/sim_robot.py#L132)） |
+| `send_action()` | 校验命令键集合完全匹配，按描述符顺序组装为 `[1,A]` | 活动回合调用一次 `step`，更新 `latest` 并返回命令字典（[sim_robot.py#L143](../../../lerobot/src/lerobot/robots/sim_robot/sim_robot.py#L143)） |
 
 > [!WARNING] 纯图像观测与回合结束后的命令
 > 纯图像环境可以用于输入匹配的视觉策略评测。`SimRobot` 需要带分量名的 `observation.state` 才能生成具名标量读数，缺少该状态时适配器初始化会失败。
