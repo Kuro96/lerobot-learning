@@ -1,10 +1,25 @@
-# 配置怎样变成一次实验：解析、覆盖与恢复
+# 训练配置：参数解析、覆盖顺序与断点恢复
 
-[[../../index|书架]] · [[architecture/index|架构目录]] · [[architecture/core/contracts|下一章：一帧的五种表示]]
+[[../../index|书架]] · [[architecture/index|架构目录]] · [[architecture/core/index|核心契约卷]] · [[architecture/core/packages|上一章：包依赖与装配]] · [[architecture/core/contracts|下一章：一帧的五种表示]]
 
-看到 `policy.path` 时，先问它描述哪个对象。这里至少有三个有关联的配置：训练作业的 `TrainPipelineConfig`，具体策略的 `PreTrainedConfig` 子类，以及随模型保存的处理流水线。三者各自有版本、默认值和恢复入口。
+训练配置将命令行参数、作业配方和模型文件中的设置合并，供数据集、模型与处理器工厂装配训练所需的对象。作业配置决定训练对象与恢复位置，策略配置记录模型结构与预训练来源，处理器流水线则保存转换步骤及其状态。LeRobot 0.7.2 的训练入口 `main` 先注册已安装的第三方插件，再调用由 `parser.wrap` 装饰的 `train`（[lerobot_train.py#L1059](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L1059)）。
 
-## 1. 沿 `main` 追踪一次解析
+## 1. 配置对象与字段职责
+
+训练作业的 `TrainPipelineConfig`、具体策略的 `PreTrainedConfig` 子类以及随模型保存的处理器配置各有自己的版本、默认值和恢复入口。以策略训练为例，`config_path` 指向整个作业的配方，配方中的 `policy.path` 可以另指一个预训练模型。加载模型后，策略配置用 `pretrained_path` 记录这一来源，工厂据此查找权重与处理器状态。
+
+| 字段 | 选择的对象或行为 | 后续读取与使用 |
+|---|---|---|
+| `policy.type` | 注册表中的策略配置类 | 实例化该类，构建策略时从当前数据推导模型所需的特征 |
+| `policy.path` | 模型目录或模型仓库 | 从 `config.json` 读取策略类型，并以该目录或仓库作为权重与处理器的初始来源 |
+| `policy.pretrained_revision` | 预训练模型的版本 | 加载模型配置时指定版本，随后将该版本传给相应工厂 |
+| `config_path` | 整个作业的配方或先前保存的训练配置 | 由 `TrainPipelineConfig.from_pretrained` 加载顶层配置 |
+| `resume` | 是否接续已有训练进度 | 启用后还需定位检查点目录并恢复训练状态 |
+| `reward_model.path` | 奖励模型目录或仓库 | 加载奖励模型配置，由独立的奖励模型工厂构建模型 |
+
+## 2. 从命令行解析到模型装配
+
+顶层解析器根据 `train` 首个参数的类型注解确定作业配置类。普通命令行调用先加载显式指定的插件，处理帮助请求，再读取 `config_path`，提取并过滤子对象的路径参数。若指定了配置路径且顶层类型提供 `from_pretrained`，解析器就调用该方法加载配方；其余情况由通用解析器构造配置（[parser.py#L430](../../../lerobot/src/lerobot/configs/parser.py#L430)）。
 
 ```mermaid
 sequenceDiagram
@@ -26,65 +41,71 @@ sequenceDiagram
   T-->>F: 数据集、模型、处理器各自使用配置
 ```
 
-[入口](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L1059) 在调用装饰后的 `train` 之前发现第三方包。`_remote_target_in_argv` 只处理客户端日志级别；真正的远端分流在 [train 开头](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L540)。把是否将日志静音误读成是否提交作业，会错过来自文件的 `job.target`。
+> [!NOTE] 客户端日志与远端作业提交
+> 图中展示的是本地训练路径。入口处的 `_remote_target_in_argv` 只检查原始命令行，用于调整客户端日志级别。进入 `train` 后，脚本在本地校验之前读取已解析的 `cfg.job.is_remote`，因此即使 `job.target` 仅写在配方文件中，作业仍可提交到远端（[lerobot_train.py#L540](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L540)）。
 
-[parser.wrap](../../../lerobot/src/lerobot/configs/parser.py#L430) 取函数首参数的类型注解。首个位置参数的类型与其完全相同时，包装器直接使用该对象；这一路径越过外层命令行解析。但 `validate()` 内的来源解析仍会读进程参数。将训练函数嵌入长期运行的 Python 服务时，需要同时考虑这两点。
+### 2.1 策略子类的选择与参数提取
 
-普通命令行路径先加载显式插件，然后处理帮助、读取 `config_path`、过滤子对象的特殊路径，最后决定调用顶层类型的 `from_pretrained` 或通用解析器。帮助逻辑 [仅展开已指定的选择分支](../../../lerobot/src/lerobot/configs/parser.py#L243)，因此一份未选模型类型的帮助文本没有列出全部策略专属参数。
+策略专属参数的含义由具体配置类决定。直接指定 `policy.type` 时，解析器可以按类型名查找注册表；指定 `policy.path` 时，解析器要等到读取模型的 `config.json` 后才能确定类型。因此，按路径加载策略时，解析器会从本轮顶层解析的参数中移除所有 `--policy.*` 选项，留待选定子类后再解析。
 
-## 2. `type`、`path`、`config_path` 的职责
+若路径来自配方文件，解析器先暂存 `policy` 段的 `path`，把同段其余字段递归展开为命令行形式的覆盖参数，再从供顶层解析的配方副本中移除整个 `policy` 段。展开字典时跳过 `type`、`path` 和空值，列表则按 JSON 格式编码（[parser.py#L371](../../../lerobot/src/lerobot/configs/parser.py#L371)，[parser.py#L77](../../../lerobot/src/lerobot/configs/parser.py#L77)）。
 
-| 字段 | 它选择什么 | 后续读取 |
+> [!WARNING] 类型选择与命令行帮助
+> 命令行帮助只展开已选定的类型分支，查阅某个策略的专属参数时需指定 `--policy.type`（[parser.py#L243](../../../lerobot/src/lerobot/configs/parser.py#L243)）。实际加载模型时，若配方或命令行已给出 `policy.path`，又在命令行指定 `--policy.type`，路径过滤器会抛出 `ArgumentError`（[parser.py#L341](../../../lerobot/src/lerobot/configs/parser.py#L341)）。
+
+### 2.2 版本选择与参数覆盖顺序
+
+从仓库加载模型时，版本决定了读取哪一份 `config.json`。解析器先查命令行中的 `pretrained_revision`，未指定时再查配方中的覆盖项（[parser.py#L231](../../../lerobot/src/lerobot/configs/parser.py#L231)）。加载器从文件中取出 `type`，查注册表得到具体配置类，按该类解析覆盖参数，最后将来源和版本写回 `pretrained_path` 与 `pretrained_revision`（[policies.py#L224](../../../lerobot/src/lerobot/configs/policies.py#L224)）。
+
+对于同一个策略字段，模型文件给出初始值，训练配置先应用配方中的覆盖项，再应用显式命令行参数。例如，ACT 的模型文件指定 `n_action_steps=100`，作业配方在 `policy` 段同时给出 `path` 和 `n_action_steps=20`，本次命令行又指定 `--policy.n_action_steps=5`，则最终配置取 5（[train.py#L247](../../../lerobot/src/lerobot/configs/train.py#L247)）。
+
+> [!NOTE] ACT 的预测长度与执行步数
+> 在普通动作队列模式下，`chunk_size=100` 表示模型每次仍预测 100 步。`n_action_steps=5` 通过校验后，队列只接收每次预测的前 5 步，执行完毕再请求下一次预测。若将 `n_action_steps` 改为 101，执行步数超过预测长度，配置校验就会拒绝该值（[configuration_act.py#L144](../../../lerobot/src/lerobot/policies/act/configuration_act.py#L144)）。
+
+## 3. 训练对象的选择与组合校验
+
+顶层解析完成后，`TrainPipelineConfig.validate()` 会就地更新作业配置。它先解析预训练来源或恢复目录，再依据当前训练对象补全作业名与输出路径，并按需写入优化器和学习率调度器预设。因此，即使配方中显式填写了优化器，工厂收到的也可能是策略提供的预设（[train.py#L306](../../../lerobot/src/lerobot/configs/train.py#L306)）。
+
+来源解析与训练对象选择分别发生在两个阶段。来源解析按 `reward_model.path`、`policy.path`、`resume` 的顺序检查条件，只执行首个匹配的分支。随后，`trainable_config` 根据已经构造的配置对象作出选择：只要 `reward_model` 非空，就返回奖励模型配置，否则返回 `policy`（[train.py#L235](../../../lerobot/src/lerobot/configs/train.py#L235)，[train.py#L223](../../../lerobot/src/lerobot/configs/train.py#L223)）。
+
+| 配置条件 | 校验或更新行为 | 对训练的影响 |
 |---|---|---|
-| `policy.type` | 已注册的配置类 | 构造该类，以当前数据推导模型所需特征 |
-| `policy.path` | 模型目录或模型仓库 | 模型 `config.json` 指定类型，并决定权重与处理器的初始来源 |
-| `policy.pretrained_revision` | 预训练来源的版本 | 解析路径时传给配置加载，随后传给相应工厂 |
-| `config_path` | 整个作业的配方，或某次训练保存的配置 | 顶层 `TrainPipelineConfig.from_pretrained` |
-| `resume` | 是否接续已有训练进度 | 还需解析实际检查点目录与训练状态 |
-| `reward_model.path` | 奖励模型的来源 | 进入奖励模型配置与独立工厂 |
+| 策略与奖励模型配置均为空 | 抛出 `ValueError` | 缺少确定特征与优化器所需的训练对象 |
+| 策略与奖励模型配置均存在 | `trainable_config` 优先返回奖励模型配置 | 训练脚本进入奖励模型分支 |
+| 新建训练并启用预设 | 调用当前训练对象的优化器与调度器预设 | 预设会覆盖顶层手动填写的配置 |
+| 关闭预设 | 要求同时提供优化器和调度器 | 启用预设时，某些策略的调度器预设可返回 `None` |
+| 新建训练时指定已有输出目录 | 抛出 `FileExistsError` | 防止覆盖原实验 |
+| 从头训练时设置 `rename_map` | 拒绝重命名 | 特征名直接从当前数据集推导 |
+| `eval_steps > 0` 且 `eval_split=0` | 拒绝启用验证损失计算 | 验证需要独立的留出回合 |
+| 流式数据集设置非零 `eval_split` | 数据集配置拒绝该组合（[default.py#L114](../../../lerobot/src/lerobot/configs/default.py#L114)） | 当前留出集划分要求数据集可按索引访问 |
+| 启用周期性检查点上传 | 要求训练策略且指定 `policy.repo_id`（[train.py#L394](../../../lerobot/src/lerobot/configs/train.py#L394)） | 奖励模型训练不支持这条发布路径 |
 
-`path` 是解析器识别的入口。保存到策略配置对象中的来源是 `pretrained_path`。两者的拼写差异有操作含义：[路径过滤器](../../../lerobot/src/lerobot/configs/parser.py#L341) 发现 `policy.path` 时，会将 `--policy.*` 从本轮顶层解析移开；若同时发现 CLI 的 `policy.type`，它直接报错。随后 [策略配置加载器](../../../lerobot/src/lerobot/configs/policies.py#L224) 从文件取出 `type`，查注册表，针对选中的子类解析覆盖，回填路径和版本。这样可以在知道实际模型类型之后才解释子类参数。
+> [!WARNING] 同时提供两类模型配置
+> 训练脚本的注释将预期条件概括为“恰好一个”，但本版本的 `validate()` 在检查训练对象是否存在时，只拒绝两者均为空的情况。两个字段同时有值不会触发联合训练。每次作业宜只提供一个训练对象；排查混合配置时，应核查来源解析后 `trainable_config` 实际返回的对象。
 
-### 一次覆盖如何落地
+## 4. 检查点恢复与代码执行授权
 
-假设模型文件写了 `n_action_steps=100`，用户配方中 `policy` 段包含 `path` 和 `n_action_steps=20`，本次调用显式选择 `n_action_steps=5`：
+### 4.1 基座来源与恢复目录
 
-1. [文件提取器](../../../lerobot/src/lerobot/configs/parser.py#L371) 暂存 `path`，把同段剩余字段展开成覆盖参数，从供顶层解析的副本中移除这段。
-2. [训练配置](../../../lerobot/src/lerobot/configs/train.py#L247) 先拼入文件覆盖，再拼入 CLI 覆盖。模型文件给出初始值，显式参数最后指定执行 5 步。
-3. 对 `chunk_size=100` 的 ACT，合法性检查允许 5。预测的序列仍长 100，普通队列只接收前 5 步。若改成 101，[ACT 配置检查](../../../lerobot/src/lerobot/policies/act/configuration_act.py#L144) 会拒绝。
+从基座模型 `A` 微调得到检查点 `B` 后，续训仍需保留 `A` 作为模型来源。策略配置的 `pretrained_path` 继续指向 `A`，作业配置的 `checkpoint_path` 则指向 `B` 所在的训练步目录。恢复时，模型工厂和处理器工厂从 `B` 的 `pretrained_model` 子目录读取权重与处理器状态，训练循环从同一步的训练状态恢复优化器矩、随机状态和训练步数（详见 [[architecture/training/checkpoints|检查点]]）。
 
-这个过程有三个细节。第一，[字典展开](../../../lerobot/src/lerobot/configs/parser.py#L77) 会跳过 `type`、`path` 和空值；列表按 JSON 表示。第二，[版本查询](../../../lerobot/src/lerobot/configs/parser.py#L231) 先查显式参数，再查文件覆盖。第三，文件提取使用[模块级字典](../../../lerobot/src/lerobot/configs/parser.py#L48)。若在同一解释器中模拟多轮命令行解析，应检查先前的路径是否仍在字典里。
+本地续训时，`config_path` 可以指向 `B` 的 `pretrained_model/train_config.json` 文件，也可以直接指向 `pretrained_model` 目录。恢复逻辑先定位模型目录，再将其父目录写入 `checkpoint_path`。若仅将 `B` 的模型目录指定为新的 `policy.path`，解析器会走预训练模型初始化分支，原作业的训练进度不会随权重一起恢复（[train.py#L266](../../../lerobot/src/lerobot/configs/train.py#L266)）。
 
-## 3. 训练配置既校验也改写状态
+> [!NOTE] 从模型仓库恢复中断的作业
+> 当 `config_path` 指向仓库时，顶层加载器先尝试读取仓库根目录的 `train_config.json`。若作业中断前只上传了周期性检查点，根目录缺少该文件，加载器会改从最新检查点的 `pretrained_model` 目录读取配置。远端作业可将检查点下载推迟到作业端执行（[train.py#L509](../../../lerobot/src/lerobot/configs/train.py#L509)，详见 [[architecture/operations/operations|远端作业]]）。
 
-[TrainPipelineConfig.validate](../../../lerobot/src/lerobot/configs/train.py#L306) 会解析权重来源、补全作业名与输出路径、选择优化器预设，还会拒绝一些组合。阅读时分清“输入参数”“验证后对象”“运行期对象”。
+### 4.2 配置加载时的信任边界
 
-| 条件 | 实际分支 | 为什么有这个边界 |
-|---|---|---|
-| 没有策略也没有奖励模型 | 直接报错 | 后续需要活动配置来确定特征和优化器 |
-| 同时给两个配置 | `trainable_config` 优先取奖励模型 | 两个字段不会自动形成联合训练；建议每次只提供一个 |
-| 新建训练、沿用预设 | 调用活动配置的优化器与调度器预设 | 顶层手填的对象可能被覆盖 |
-| 关闭预设 | 要求同时提供优化器和调度器 | 与某个策略的预设可返回 `None` 是不同分支 |
-| 普通新训练使用已有输出目录 | 抛 `FileExistsError` | 防止覆盖原实验 |
-| 从头训练又设置 `rename_map` | 拒绝 | 此时直接从当前数据派生特征名 |
-| 启用验证损失且 `eval_split=0` | 拒绝 | 需要独立的留出回合 |
-| 流式数据又要求留出集 | [数据配置拒绝](../../../lerobot/src/lerobot/configs/default.py#L114) | 当前留出实现要求可索引数据 |
-| 上传周期性检查点 | 必须是有目的仓库的策略训练 | [奖励模型不进入此发布路径](../../../lerobot/src/lerobot/configs/train.py#L394) |
+模型文件描述网络结构，执行外部代码的权限由本次调用者授予。保存策略配置时，序列化过程保留用于选择子类的 `type`，移除 `trust_remote_code`；重新加载时，加载器先写入调用者给出的授权值，再解析具体子类。训练检查点还会递归清理嵌套字典与列表中的授权字段，保存时移除，读取时重置为 `False`（[policies.py#L175](../../../lerobot/src/lerobot/configs/policies.py#L175)，[hub.py#L30](../../../lerobot/src/lerobot/utils/hub.py#L30)）。
 
-特别注意 [来源解析的 `if/elif`](../../../lerobot/src/lerobot/configs/train.py#L235)：奖励模型路径优先，其次策略路径，最后才是恢复检查点。它与 [活动对象的属性](../../../lerobot/src/lerobot/configs/train.py#L223) 是两处代码。训练脚本附近的注释用“恰好一个”概括预期；本版本 `validate()` 明确检查的是“两个都缺失”。评审混合配置时以实际分支为准。
+训练配置加载器允许显式指定的手写配方携带本次授权。若来源是目录、仓库或文件名为 `train_config.json` 的本地文件，则按检查点处理，要求调用者重新授权。评估入口 `EvalPipelineConfig` 还将授权分为环境与策略两项，分别由 `env.trust_remote_code` 和 `policy.trust_remote_code` 控制（[train.py#L488](../../../lerobot/src/lerobot/configs/train.py#L488)，[eval.py#L47](../../../lerobot/src/lerobot/configs/eval.py#L47)）。
 
-### 恢复为何要保留两个路径
+> [!WARNING] 授权清理须先于路径提取
+> 某些配置在构造时就会初始化 tokenizer。若先提取 `path` 并展开同段字段，旧检查点中的许可可能被编码成本次调用的覆盖参数，临时文件名也会丢失原有的检查点标识。因此，解析器在提取路径前就按原文件名识别并清理检查点，相关用例同时覆盖策略和奖励模型（[parser.py#L395](../../../lerobot/src/lerobot/configs/parser.py#L395)，[test_pretrained_path_backfill.py#L283](../../../lerobot/tests/configs/test_pretrained_path_backfill.py#L283)）。
 
-设从基座 `A` 微调产生了检查点 `B`，继续实验时需要把 `A` 留作来源记录，同时从 `B` 恢复实际参数和处理器。[恢复解析](../../../lerobot/src/lerobot/configs/train.py#L266) 将 `B` 的步目录放在 `checkpoint_path`。本地既可通过训练配置文件定位，也可通过其 `pretrained_model` 目录定位。以仓库为来源时，顶层配置读取还会尝试[最新周期性检查点](../../../lerobot/src/lerobot/configs/train.py#L509)。远端作业可将下载延迟至作业端。
+## 5. 配置差异的排查顺序
 
-仅将 `B` 填为新的 `policy.path` 会走初始化模型的路径；已有优化器矩、随机状态和训练步数的恢复由另一条链路负责。参见 [[architecture/training/checkpoints|检查点]] 与 [[architecture/operations/operations|远端作业]]。
+复原一次实验时，先对照原始命令行与配方，确认实际读取的模型 `type` 和版本，再检查 `validate()` 返回后选中的训练对象及其字段。随后核对工厂补全的输入输出特征与处理器状态，最后查看训练引擎选定的设备与并行拓扑。若相邻阶段的值不同，优先检查两者之间的覆盖或派生逻辑。特征装配见 [[architecture/core/policies|策略工厂]]，并行配置中各保留字段的实现范围见 [[architecture/training/distributed|分布式训练]]。
 
-## 4. 配置文件也是信任边界
-
-模型可以声明需要什么网络，却不能替调用者授予执行外部代码的许可。[保存策略](../../../lerobot/src/lerobot/configs/policies.py#L175) 时移除 `trust_remote_code`；读取时先写入调用者给出的值。训练检查点通过 [递归清理](../../../lerobot/src/lerobot/utils/hub.py#L30) 覆盖嵌套对象。手写配方、规范文件名 `train_config.json` 和仓库加载的判定见 [训练配置加载器](../../../lerobot/src/lerobot/configs/train.py#L488)。
-
-顺序很关键：构造某些配置时已经可能初始化 tokenizer。因此 [提取路径之前](../../../lerobot/src/lerobot/configs/parser.py#L395) 就要识别检查点，避免将旧许可重新编码为本次覆盖项。仓库有[针对该路径的用例](../../../lerobot/tests/configs/test_pretrained_path_backfill.py#L283)。评估单独区分环境和策略的授权，见 [EvalPipelineConfig](../../../lerobot/src/lerobot/configs/eval.py#L47)。
-
-## 5. 怎样复原一次实验的决策
-
-按这条顺序对照：原始参数与配方 → 读取的模型 `type` 和版本 → `validate` 后的活动对象 → 工厂填入的输入输出与处理器状态 → 训练引擎选出的设备与并行拓扑。若参数值在两处不同，优先找这两处之间的改写。[[architecture/core/policies|策略工厂]] 解释后半段，[[architecture/training/distributed|分布式训练]] 讨论哪些配置字段只是保留位。
+> [!NOTE] 同一解释器内的多次调用
+> 将训练函数嵌入长期运行的 Python 服务时，若首个位置参数的类型与注解完全相同，`parser.wrap` 会直接使用该对象，跳过外层命令行解析。后续 `validate()` 仍会读取进程参数。若同一解释器还模拟了多轮命令行调用，应同时核查模块级字典 `_config_path_args` 和 `_config_yaml_overrides` 中是否留有上次提取的路径与覆盖项（[parser.py#L48](../../../lerobot/src/lerobot/configs/parser.py#L48)）。
