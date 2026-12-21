@@ -1,4 +1,5 @@
 .agents/
+.obsidian/
 notes/
 node_modules/
 .vitepress/cache/
