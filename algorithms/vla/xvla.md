@@ -39,6 +39,9 @@ X-VLA（[原论文](https://arxiv.org/abs/2510.10274)）通过可学习的连续
 
 设一次仿射投影的输入和输出维度分别为 $I,O$。按域投影层 `DomainAwareLinear` 将每个域的权重矩阵展平后存入嵌入表，按样本查表并恢复为 `[B,I,O]`。输入 `[B,T,I]` 与各自的权重矩阵相乘，再沿时间轴广播偏置，得到 `[B,T,O]`。同一批次内的样本由此可以使用不同的投影（[soft_transformer.py#L215](../../../lerobot/src/lerobot/policies/xvla/soft_transformer.py#L215)）。
 
+> [!NOTE] 按域查表的向量化动机与参数量级
+> `DomainAwareLinear` 将各域权重展平存入嵌入表再做批量矩阵乘，使混域批次无需按 `domain_id` 拆分即可一次前向完成，代价是每步需实例化 `[B,I,O]` 权重。单域的动作编解码与软提示合计仅 $140\,308$ 参数（30 域共约 $421$ 万），而 `vlm_proj` 与 `aux_visual_proj` 输入维 $F$ 远大于 84 与 20，故默认域间共享。
+
 例如，固定图像、指令“夹起杯子”、关节状态和初始噪声，仅将 `domain_id` 从 0 改为 1。即使设置 `len_soft_prompts=0`，两次预测仍可能因动作投影不同而产生差异。若只微调软提示，模型通过注意力调整动作对观测的响应；同时微调两端投影，还能改变本体状态与动作在共享隐藏空间中的表示及其解码方式。
 
 ### 2.2 主视角与辅助视角的图文融合
@@ -46,6 +49,9 @@ X-VLA（[原论文](https://arxiv.org/abs/2510.10274)）通过可学习的连续
 图像预处理函数 `_prepare_images` 按配置顺序选取批次中实际存在的相机。若图像带有时间轴，则只取最后一帧；若启用等比缩放与填边，则先统一图像尺寸，再沿视角轴堆叠。缺少的视角统一在末尾补零，并将对应的掩码置为 `False`（[modeling_xvla.py#L355](../../../lerobot/src/lerobot/policies/xvla/modeling_xvla.py#L355)）。
 
 设视觉塔为每幅图像生成 $P$ 个视觉 token，每个 token 的特征维度为 $F$。X-VLA 在初始化时移除 Florence-2 的语言解码器，保留视觉塔与语言编码器。在 `forward_vlm` 中，第 0 路图像经语言编码器与指令融合，其余视角保留独立的视觉特征，直到进入策略 Transformer 才与指令交互（[modeling_xvla.py#L91](../../../lerobot/src/lerobot/policies/xvla/modeling_xvla.py#L91)，[modeling_xvla.py#L160](../../../lerobot/src/lerobot/policies/xvla/modeling_xvla.py#L160)）。
+
+> [!NOTE] 为何仅第 0 路视角进入语言编码器
+> Florence-2 预训练于单图配文本，仅将第 0 路送入语言编码器可维持单图分布，并将编码器序列长度控制在 $P+L$ 而非 $VP+L$。以第 2.3 节 $P=100,L=64,V=3$ 为例，长度由 $364$ 降至 $164$，二次注意力计算量缩小约 $4.9$ 倍；其余视角跳过语言编码器、改由策略 Transformer 融合，因此主视角须排在第 0 路。
 
 | 阶段 | 输出形状 | 计算过程 |
 |---|---|---|
@@ -58,7 +64,7 @@ X-VLA（[原论文](https://arxiv.org/abs/2510.10274)）通过可学习的连续
 
 ### 2.3 双向注意力与序列长度
 
-策略 Transformer 按动作、主视角与指令、辅助视角的顺序拼接投影结果，叠加绝对位置嵌入后，才在序列末尾追加 $S$ 个软提示。各提示向量取自同一行嵌入的不同切片，不再叠加这组位置嵌入。由于自注意力双向可见，动作 token 从第一层起就能读取末尾的软提示（[soft_transformer.py#L375](../../../lerobot/src/lerobot/policies/xvla/soft_transformer.py#L375)，[soft_transformer.py#L126](../../../lerobot/src/lerobot/policies/xvla/soft_transformer.py#L126)）。
+策略 Transformer 按动作、主视角与指令、辅助视角的顺序拼接投影结果，叠加绝对位置嵌入后，才在序列末尾追加 $S$ 个软提示。各提示向量取自同一行嵌入的不同切片，不再叠加这组位置嵌入（各槽位本身已是独立可学习参数，且不绑定位序可避免提示表示随前缀长度 $T+VP+L$ 变化而漂移）。由于自注意力双向可见，动作 token 从第一层起就能读取末尾的软提示（[soft_transformer.py#L375](../../../lerobot/src/lerobot/policies/xvla/soft_transformer.py#L375)，[soft_transformer.py#L126](../../../lerobot/src/lerobot/policies/xvla/soft_transformer.py#L126)）。
 
 ```text
 [ T 个动作 token | P+L 个图文 token | (V−1)P 个辅助视觉 token ] + 绝对位置嵌入
@@ -85,6 +91,9 @@ $$
 
 例如，取 $B=4,u=0.1$，四个样本的时间依次约为 0.10、0.35、0.60、0.85，因而同一批次能覆盖不同的噪声强度。X-VLA 在 $t=1$ 时以纯噪声为输入，训练目标为 $t=0$ 处的干净动作。作为对照，[[algorithms/vla/groot|GR00T 的速度目标]]采用相反的时间方向，纯噪声位于 $t=0$，网络预测从噪声指向动作的速度。
 
+> [!NOTE] 分层时间采样与直接预测干净动作的动机
+> 分层采样 $t_b=(u+b/B)\bmod(1-10^{-5})$ 在保持单样本边缘分布均匀的同时，使每批均匀覆盖各噪声强度并避开 $t=1$，降低小批次梯度方差。直接预测干净动作 $\widehat A$ 而非速度 $\epsilon-A$，令输出留在物理动作空间，才允许第 3.2 节在同一向量上并行施加位姿 MSE 与夹爪二元交叉熵（若改测速度，二值夹爪混入高斯噪声后变为无界实数）。
+
 动作空间的预处理函数 `action_space.preprocess` 分别处理本体状态和 $X_t$，策略 Transformer 据此输出干净动作估计 $\widehat A$。损失函数 `compute_loss(pred_action, action)` 将预测与原目标 $A$ 比较，按动作空间规定的通道分组计算各项误差。策略层直接将返回的所有损失项相加，得到用于反向传播的标量。
 
 > [!WARNING] 时间补齐也参与损失归约
@@ -94,13 +103,16 @@ $$
 
 默认动作空间 `ee6d` 为每条机械臂分配 10 维，依次表示 3 维位置、6 维旋转和 1 维夹爪命令。从 0 开始编号，两个夹爪对应索引 9 和 19。输入预处理将本体状态和带噪动作中的这两个通道清零，同时保留监督标签。训练时直接用夹爪 logits 计算二元交叉熵，推理结束后再用 sigmoid 转为概率（[action_hub.py#L113](../../../lerobot/src/lerobot/policies/xvla/action_hub.py#L113)）。
 
+> [!NOTE] 为何 `ee6d` 在输入端清零夹爪通道
+> 在 `ee6d`（及 `joint`）中，网络输出受二元交叉熵监督的无界夹爪 logits，`sigmoid` 仅在全部去噪结束后执行。若输入端不清零，训练时 $X_t$ 混合的是 $[0,1]$ 标签，推理重插值混入的却是无界 logits，造成分布失配；清零状态与带噪动作中的夹爪通道可消除该失配（`agibot_ee6d` 对连续夹爪做 MSE 且无 `sigmoid`，故保留输入）。
+
 对第 $j$ 条机械臂，记位置和旋转的均方误差（MSE）分别为 $E^p_j,E^r_j$，夹爪的二元交叉熵为 $C_j$。每组误差先在批次、时间及组内分量上取均值。位置与旋转损失分别将两臂的均方误差相加后乘以各自的权重，夹爪损失则取两臂交叉熵的平均值：
 
 $$
 \mathcal L=500(E^p_1+E^p_2)+10(E^r_1+E^r_2)+\tfrac12(C_1+C_2).
 $$
 
-例如，两臂各位置分量的误差均为 0.01，各旋转分量的误差均为 0.1，则位置项为 $500\times2\times0.01^2=0.1$，旋转项为 $10\times2\times0.1^2=0.2$。若两个夹爪的 logits 均为 0，对应的预测概率均为 0.5，夹爪项为 $\ln 2$，总损失为 $0.1+0.2+\ln 2\approx0.9931$。
+例如，两臂各位置分量的误差均为 0.01，各旋转分量的误差均为 0.1，则位置项为 $500\times2\times0.01^2=0.1$，旋转项为 $10\times2\times0.1^2=0.2$。若两个夹爪的 logits 均为 0，对应的预测概率均为 0.5，夹爪项为 $\ln 2$，总损失为 $0.1+0.2+\ln 2\approx0.9931$；可见 $500$、$10$ 与 $\tfrac12$ 的权重比正是用于抵消米制位置平方误差（$10^{-4}$ 量级）、旋转平方误差（$10^{-2}$ 量级）与交叉熵（$O(1)$ 量级）之间的尺度差距。
 
 > [!NOTE] 单位与标签范围
 > 位置单位由米改为毫米时，同一物理偏差的数值放大 1000 倍。若保持损失权重不变，位置平方误差项将放大一百万倍。夹爪采用二元交叉熵时，还应核对归一化后的标签是否落在 $[0,1]$ 内。不同控制器的旋转表示与夹爪约定见 [[algorithms/training/actions|动作表示]]。
@@ -117,7 +129,7 @@ $$
 | `auto` | `max_action_dim` → 实际动作维度 | 从动作特征读取实际维度，仅对相应前缀计算 MSE；`max_action_dim` 默认 20，须能容纳全部真实通道（[action_hub.py#L345](../../../lerobot/src/lerobot/policies/xvla/action_hub.py#L345)） |
 | `so101_bimanual` | 20 → 12 | 对全部 12 维、左臂 6 维、右臂 6 维和两个夹爪分别计算 MSE；夹爪输入置零，输出经 sigmoid 变换（[action_hub.py#L488](../../../lerobot/src/lerobot/policies/xvla/action_hub.py#L488)） |
 
-以 `so101_bimanual` 的单样本、单时间步为例。若仅一个普通关节的误差为 1，其余误差为 0，则全体关节项和对应的单臂项合计为 $1/12+1/6=0.25$。若将单位误差移至夹爪，还需加上夹爪项 $1/2$，总损失为 0.75。两个单臂损失 `left_arm_loss` 和 `right_arm_loss` 均参与反向传播。
+以 `so101_bimanual` 的单样本、单时间步为例。若仅一个普通关节的误差为 1，其余误差为 0，则全体关节项和对应的单臂项合计为 $1/12+1/6=0.25$。若将单位误差移至夹爪，还需加上夹爪项 $1/2$，总损失为 0.75，相当于单个夹爪的单位误差权重是普通关节的 3 倍。两个单臂损失 `left_arm_loss` 和 `right_arm_loss` 均参与反向传播。
 
 > [!WARNING] 状态维度与动作空间的匹配
 > `so101_bimanual` 只接受 12 维或 20 维状态，统一输出 20 维。策略层先按 `max_state_dim` 整理状态，动作编码器也按该值确定输入维度，因此应设 `max_state_dim=20`，保留默认值 32 会在动作空间预处理时报错。`ee6d` 清零夹爪输入时需要访问状态索引 19，关闭本体状态会导致索引越界（[action_hub.py#L468](../../../lerobot/src/lerobot/policies/xvla/action_hub.py#L468)）。
@@ -142,6 +154,9 @@ generate_actions(图像, 指令, 状态, 域编号, N):
 
 取 $N=2$，设某个连续动作分量的初始噪声为 0.8。第一轮 $t=1$，输入为 0.8；若模型预测为 0.2，则第二轮输入为 $0.5\times0.8+0.5\times0.2=0.5$。这个值是第二轮的带噪输入，最终动作取自第二轮的预测。若直接累加每轮的网络输出，就会把预测的目标位置误作速度。
 
+> [!NOTE] 零初值估计与重插值迭代的含义
+> 首轮 $i=N$ 时 $t=1$、$1-t=0$，全零初值不参与首轮前向，仅用于统一循环写法。此后每轮用固定噪声 $\epsilon$ 与最新估计 $\widehat A_i$ 按训练公式重插值，完全替换前轮估计；若改用隐含速度 $(X_{t_i}-\widehat A_i)/t_i$ 做 Euler 积分，下一步会保留前后两轮估计的加权混合，两者在 $N=2$ 时重合，在 $N\ge 3$ 且估计变化时分歧。
+
 整块接口 `predict_action_chunk` 一次返回全部 $T$ 步动作。单步接口 `select_action` 仅在队列为空时重新预测，将前 `n_action_steps` 步入队，每个控制周期取出一步。默认执行完 32 步才依据新观测重规划；缩短入队长度可提高反馈频率，每次仍预测完整动作块。新回合开始前应调用 `reset()` 清空队列（[modeling_xvla.py#L445](../../../lerobot/src/lerobot/policies/xvla/modeling_xvla.py#L445)）。
 
 ## 5. 实现细节、局限与配置对照
@@ -163,11 +178,11 @@ generate_actions(图像, 指令, 状态, 域编号, N):
 
 视觉塔、语言编码器、策略层和软提示默认均可训练。`freeze_vision_encoder` 控制视觉塔，`freeze_language_encoder` 同时控制语言编码器与共享词嵌入。关闭 `train_policy_transformer` 会冻结软提示以外的策略参数，提示由 `train_soft_prompts` 控制。若只微调提示，还需核对视觉语言投影是否已冻结（[modeling_xvla.py#L127](../../../lerobot/src/lerobot/policies/xvla/modeling_xvla.py#L127)）。
 
-专用 AdamW 优化器按可训练参数的名称分组。基础学习率为 $10^{-4}$ 时，名称含 `vlm` 的参数以 $10^{-5}$ 初始化，因此策略层中的 `transformer.vlm_proj` 也使用较低的学习率。名称含 `soft_prompt` 的参数按提示学习率倍率设置，其余参数使用基础学习率。不同微调范围的取舍见 [[algorithms/training/adaptation|参数适配]]（[optimizers.py#L188](../../../lerobot/src/lerobot/optim/optimizers.py#L188)）。
+专用 AdamW 优化器按可训练参数的名称分组。基础学习率为 $10^{-4}$ 时，名称含 `vlm` 的参数以 $10^{-5}$ 初始化，因此策略层中的 `transformer.vlm_proj` 也使用较低的学习率，而名称不含 `vlm` 的 `transformer.aux_visual_proj` 仍归入基础学习率组。名称含 `soft_prompt` 的参数按提示学习率倍率设置，其余参数使用基础学习率。不同微调范围的取舍见 [[algorithms/training/adaptation|参数适配]]（[optimizers.py#L188](../../../lerobot/src/lerobot/optim/optimizers.py#L188)）。
 
 ### 5.3 LIBERO 的坐标转换与控制接口
 
-在 LIBERO 中，环境工厂为 X-VLA 选择专用适配步骤。标准 8 维观测包含 3 维末端位置、3 维轴角与 2 维夹爪关节读数。预处理保留末端位置，将轴角转换为控制器坐标系下的 6 维旋转表示，组成 $3+6$ 维本体状态；除主相机外，其余图像沿高、宽两个空间轴翻转（[factory.py#L66](../../../lerobot/src/lerobot/envs/factory.py#L66)，[processor_xvla.py#L104](../../../lerobot/src/lerobot/policies/xvla/processor_xvla.py#L104)）。
+在 LIBERO 中，环境工厂为 X-VLA 选择专用适配步骤。标准 8 维观测包含 3 维末端位置、3 维轴角与 2 维夹爪关节读数。预处理保留末端位置，将轴角转换为控制器坐标系下的 6 维旋转表示，组成 $3+6$ 维本体状态（省略的 2 维夹爪读数与第 3.2 节 `ee6d` 清零状态夹爪通道的设定一致）；除主相机外，其余图像沿高、宽两个空间轴翻转（[factory.py#L66](../../../lerobot/src/lerobot/envs/factory.py#L66)，[processor_xvla.py#L104](../../../lerobot/src/lerobot/policies/xvla/processor_xvla.py#L104)）。
 
 单步动作转换只读取 `ee6d` 中第一臂的前 10 项，保留 3 维位置，将 6 维旋转转回 3 维轴角，并将夹爪输出按阈值离散化：大于 0.5 时取 $+1$，否则取 $-1$。三者合成的 7 维命令控制末端位姿和夹爪（[processor_xvla.py#L422](../../../lerobot/src/lerobot/policies/xvla/processor_xvla.py#L422)）。
 

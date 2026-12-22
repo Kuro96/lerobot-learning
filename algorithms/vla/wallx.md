@@ -56,6 +56,9 @@ WALL-X 基于 Qwen2.5-VL 联合学习机器人动作预测、子任务生成与�
 
 视觉 token 在序列中逐个排列，RoPE 则按合并后的网格为其分配三维坐标。上例中，`get_rope_index` 将每幅图像的 81 个 token 排列在 `1×9×9` 的时间、高度和宽度网格上。文本的三行坐标同步递增，图后文本从前一段的最大坐标加一开始。因此，每幅图像占用 81 个 token，RoPE 编号却只跨越 9 个坐标值（[modeling_wall_x.py#L683](../../../lerobot/src/lerobot/policies/wall_x/modeling_wall_x.py#L683)）。
 
+> [!NOTE] 三维位置编号为何不碰撞且缩短跨距
+> Qwen2.5-VL 的 M-RoPE 将时间、高度与宽度三行坐标分别作用于每个注意力头中互不重叠的频率子空间，因此 `1×9×9` 网格上的 81 个视觉 token 仍具有两两不同的三维坐标，并保留二维空间邻接关系。图后文本从前段最大坐标加一起步，使单幅图像在文本位置轴上仅占 9 步而非 81 步，避免多相机视觉序列过度拉长前后文本与动作查询的相对旋转距离。
+
 文本监督依据渲染后字符串中的字符区间对齐。目标消息的正文与结束标记共同构成监督区间，角色头和换行只提供上下文。分词前，处理器先换算 `<point>` 中的像素坐标，再逐段累加字符数以确定区间边界。每展开一个图像占位符，后续区间都要按新增字符数平移；若占位符与目标区间相交，处理器会报错（[目标区间](../../../lerobot/src/lerobot/policies/wall_x/processor_wall_x.py#L413)，[占位符展开](../../../lerobot/src/lerobot/policies/wall_x/utils.py#L136)）。
 
 分词后，每个 token 都对应原字符串中的一段字符。只有当 token 有效且其字符区间与目标区间有交集时，处理器才将其编号复制到 `labels`。连续动作查询、状态占位符和补齐 token 的标签均置为 `-100`，若整批均无有效文本标签，则传入 `labels=None`（[utils.py#L226](../../../lerobot/src/lerobot/policies/wall_x/utils.py#L226)）。
@@ -82,7 +85,7 @@ WALL-X 基于 Qwen2.5-VL 联合学习机器人动作预测、子任务生成与�
 
 ### 2.2 共享自注意力与动作块可见性
 
-记补齐后的序列长度为 $L$。处理器通过 `moe_token_types = input_ids == action_token_id` 构造形状为 $[B,L]$ 的类型表。只有连续动作查询属于类型 1，图像、文本、状态占位符和 FAST 离散动作 token 均属于类型 0。解码器据此确定注意力的可见范围和前馈专家的分配方式（[processor_wall_x.py#L524](../../../lerobot/src/lerobot/policies/wall_x/processor_wall_x.py#L524)）。
+记补齐后的序列长度为 $L$。处理器通过 `moe_token_types = input_ids == action_token_id` 构造形状为 $[B,L]$ 的类型表。只有连续动作查询属于类型 1，图像、文本、状态占位符和 FAST 离散动作 token 均属于类型 0（FAST 码仍按自回归因果方式预测，状态占位符属于观测前缀，归入类型 0 可防止其读取后续带噪动作查询）。解码器据此确定注意力的可见范围和前馈专家的分配方式（[processor_wall_x.py#L524](../../../lerobot/src/lerobot/policies/wall_x/processor_wall_x.py#L524)）。
 
 设 $a_i$ 表示第 $i$ 个 token 是连续动作查询。忽略补齐与滑动窗口时，默认全注意力层允许查询 $i$ 读取自身及此前的键 $j$；若两者均为连续动作查询，还允许读取后续的键。实现中通过 `or_mask_function` 将这项条件并入因果掩码（[qwen2_5_vl_moe.py#L304](../../../lerobot/src/lerobot/policies/wall_x/qwen_model/qwen2_5_vl_moe.py#L304)）：
 
@@ -116,13 +119,16 @@ $$
 | 类型 0 的前馈专家 | 2048 | 中间维度 11008 |
 | 类型 1 的前馈专家 | 2048 | 中间维度 2048 |
 
+> [!NOTE] 共享自注意力与非对称前馈专家的权衡
+> 按 token 类型确定性路由无需负载均衡损失，可使图文与 FAST 词元专享预训练的类型 0 前馈层，避免连续流梯度干扰语言能力。自注意力投影共享使动作查询与图文键直接对齐在 2048 维空间；单层类型 1 前馈参数约 $12.6\text{M}$，仅为类型 0（$67.6\text{M}$）的 $18.6\%$，以较小增量专攻速度场（与 [[algorithms/vla/wall05|WALL-OSS 0.5]] 拆分注意力投影相对照）。
+
 ## 3. 训练目标与损失细节
 
 ### 3.1 流时间与动作嵌入
 
-连续分支以噪声为流时间起点，以归一化示范动作块 $A$ 为终点。每条动作样本独立抽取 $u\sim\mathrm{Beta}(1.5,1)$，令 $t=0.999(1-u)$，块内全部控制步共享同一个 $t$。给定与 $A$ 同形的标准高斯噪声 $\epsilon$，线性插值得到 $X_t=(1-t)\epsilon+tA$，对 $t$ 求导即得目标速度 $A-\epsilon$。
+连续分支以噪声为流时间起点，以归一化示范动作块 $A$ 为终点（与 [[algorithms/vla/pi0|π0]] 方向相反，高噪偏置采样动机见 [[algorithms/foundations/flow|流匹配]]）。每条动作样本独立抽取 $u\sim\mathrm{Beta}(1.5,1)$，令 $t=0.999(1-u)$，块内全部控制步共享同一个 $t$。给定与 $A$ 同形的标准高斯噪声 $\epsilon$，线性插值得到 $X_t=(1-t)\epsilon+tA$，对 $t$ 求导即得目标速度 $A-\epsilon$。
 
-记 $M$ 为自由度掩码，$E(t)$ 为正弦流时间编码，$W_1,W_2,W_3$ 为线性投影矩阵，方括号中的分号表示沿特征轴拼接。动作头先将带噪动作与掩码共同投影，再把同一份时间编码拼接到每个控制步的特征上。经线性变换和 SiLU 激活后，得到写入动作查询的嵌入 $h_t$（[modeling_wall_x.py#L134](../../../lerobot/src/lerobot/policies/wall_x/modeling_wall_x.py#L134)）：
+记 $M$ 为自由度掩码，$E(t)$ 为正弦流时间编码，$W_1,W_2,W_3$ 为线性投影矩阵，方括号中的分号表示沿特征轴拼接。动作头先将带噪动作与掩码共同投影（因补零通道在加噪后同样含非零高斯噪声，显式拼接掩码使网络能区分真实自由度与补齐槽位），再把同一份时间编码拼接到每个控制步的特征上。经线性变换和 SiLU 激活后，得到写入动作查询的嵌入 $h_t$（[modeling_wall_x.py#L134](../../../lerobot/src/lerobot/policies/wall_x/modeling_wall_x.py#L134)）：
 
 $$
 h_t=W_3\,\mathrm{SiLU}\!\left(W_2[W_1[X_t;M];E(t)]\right).
@@ -140,9 +146,12 @@ $$
 
 **数值示例**：设批次含一条纯语言样本和一条动作样本，动作样本每步有 7 个有效分量，平方误差均为 1。此时 $B_a=1$，分子为 $32\times7=224$，分母为 $1\times32\times20=640$，流损失为 $224/640=0.35$。纯语言样本已排除，每步的 13 个补齐分量仍计入分母。对同一批数据采用 [[algorithms/vla/groot|GR00T 的有效项归约]]，结果则接近 1。
 
+> [!NOTE] 固定分母对优化尺度与共享层梯度的影响
+> 分母取 $B_a T D_m$ 等价于将每维真实动作的均方误差乘以有效占比 $D/D_m$（7 维机械臂时为 $0.35$）。在仅受流损失更新的动作头与类型 1 前馈层中，AdamW 的二阶矩归一化会基本抵消这一常数倍缩放；但跨不同自由度本体对比流损失时需除以 $D/D_m$ 折算，且在两分支共享的自注意力层中，该占比会直接改变流梯度与文本梯度的相对比重（见第 3.3 节）。
+
 ### 3.3 文本交叉熵与联合损失
 
-文本分支将第 $i$ 个 token 的 logits 与第 $i+1$ 个标签配对，仅对标签不为 `-100` 的预测项求平均交叉熵。批次含 `messages_rendered` 时，策略按配置对可用的损失项加权求和。两项均存在时，默认流损失权重为 1，文本损失权重为 0.01（[移位交叉熵](../../../lerobot/src/lerobot/policies/wall_x/modeling_wall_x.py#L980)，[策略层归约](../../../lerobot/src/lerobot/policies/wall_x/modeling_wall_x.py#L1906)）：
+文本分支将第 $i$ 个 token 的 logits 与第 $i+1$ 个标签配对，仅对标签不为 `-100` 的预测项求平均交叉熵。批次含 `messages_rendered` 时，策略按配置对可用的损失项加权求和。两项均存在时，默认流损失权重为 1，文本损失权重为 0.01（用于抵消词表交叉熵相对归一化动作速度均方误差的量级差，防止语言监督在共享层压过动作梯度，见 [移位交叉熵](../../../lerobot/src/lerobot/policies/wall_x/modeling_wall_x.py#L980)，[策略层归约](../../../lerobot/src/lerobot/policies/wall_x/modeling_wall_x.py#L1906)）：
 
 $$
 \mathcal L=\mathcal L_{\rm flow}+0.01\mathcal L_{\rm text}.
@@ -177,13 +186,16 @@ predict(图像, 指令, 状态, 自由度掩码 M):
 
 ### 4.2 动作队列与重规划
 
-`WallXPolicy` 的整块接口 `predict_action_chunk` 将输出裁至机器人的实际动作维度 $D$。单步接口 `select_action` 在队列为空时预测新动作块，将前 $R$ 步入队，每次调用返回一步 $[B,D]$，后处理再按数据集统计量还原实际量纲。默认 $R=T=32$，策略执行完 32 步后才根据新观测重规划；缩短 $R$ 可提前更新轨迹，每次规划仍需完成 $N$ 步积分。
+`WallXPolicy` 的整块接口 `predict_action_chunk` 将输出裁至机器人的实际动作维度 $D$。单步接口 `select_action` 在队列为空时预测新动作块，将前 $R$ 步入队，每次调用返回一步 $[B,D]$，后处理再按数据集统计量还原实际量纲。默认 $R=T=32$，策略执行完 32 步后才根据新观测重规划；缩短 $R$ 可提前更新轨迹，但每次规划仍需完成 $N$ 步整序列前向（尽管第 2.2 节掩码已保证图文前缀隐藏状态不随去噪步变化，当前实现未复用前缀 KV 缓存，该优化在 [[algorithms/vla/wall05|WALL-OSS 0.5]] 中引入）。
 
 ### 4.3 FAST 离散动作与文本生成
 
 FAST 分支要求检查点已用对应的动作词表训练。训练时，`replace_action_token` 按首步的有效通道选取动作分量，将前 32 步编码为 `<|action_token_j|>` 序列。即使增大 `chunk_size`，此处参与编码的仍只有前 32 步。离散化方法见 [[algorithms/vla/fast|FAST 动作编码]]。
 
 推理时，FAST 分支要求批大小为 1。解码器保留截至首个助手起始标记的前缀，自回归生成最多 100 个新 token。随后筛选编号不小于动作词表起始索引的 token，从各编号中减去该索引得到动作码，再将动作码解码为连续轨迹（[前缀切分](../../../lerobot/src/lerobot/policies/wall_x/modeling_wall_x.py#L1268)，[离散解码](../../../lerobot/src/lerobot/policies/wall_x/modeling_wall_x.py#L1350)）。
+
+> [!NOTE] 连续流与 FAST 分支的推理计算形态对照
+> 连续分支每次规划固定执行 $N=10$ 次整序列前向，并行更新全部 $T$ 个动作查询，支持任意批大小且时延确定。FAST 分支仅走类型 0 专家自回归逐 token 生成，经 DCT 与 BPE 压缩后的长度随动作平滑度变化（上限 100 步），批内样本的前缀切分与解码长度不齐，故当前实现限制批大小为 1。
 
 语言生成使用独立的 `generate_text` 接口。视觉问答请求 `vqa` 保留用户问题，`next_subtask` 则按检查点保存的配方渲染子任务目标之前的消息。模型从图文提示末尾续写，去除原提示后返回单条字符串。默认温度为 0，只有温度为正时才启用采样和 `top_p`（[运行时渲染](../../../lerobot/src/lerobot/processor/render_messages_processor.py#L231)，[文本生成](../../../lerobot/src/lerobot/policies/wall_x/modeling_wall_x.py#L1952)）。
 
@@ -201,7 +213,7 @@ FAST 分支要求检查点已用对应的动作词表训练。训练时，`repla
 >
 > 序列长度校验只要求 `tokenizer_max_length` 至少为 `chunk_size+1`，实际还需容纳图像、角色、指令和回答。若默认的 768 个 token 不足以容纳完整提示，截断可能删去末尾的动作查询，导致预测时无法写入全部 32 个动作嵌入。可逐条统计 `moe_token_types` 中的真值数，检查每条连续动作样本是否保留了 $T$ 个查询。
 
-微调时，策略在初始化阶段将模型主体转为 BF16，动作头和指定的归一化层保留 FP32。动作插值及逐元素损失也采用 FP32 计算。默认优化器为 AdamW，学习率预热后按余弦调度衰减（[策略初始化](../../../lerobot/src/lerobot/policies/wall_x/modeling_wall_x.py#L1826)，[精度转换](../../../lerobot/src/lerobot/policies/wall_x/modeling_wall_x.py#L476)，[优化配置](../../../lerobot/src/lerobot/policies/wall_x/configuration_wall_x.py#L107)）。
+微调时，策略在初始化阶段将模型主体转为 BF16，动作头和指定的归一化层保留 FP32。动作插值及逐元素损失也采用 FP32 计算（BF16 仅 7 位尾数，相对分辨率约 $0.78\%$，在连续轨迹插值、小步长积分与归一化方差累计处易引入舍入漂移）。默认优化器为 AdamW，学习率预热后按余弦调度衰减（[策略初始化](../../../lerobot/src/lerobot/policies/wall_x/modeling_wall_x.py#L1826)，[精度转换](../../../lerobot/src/lerobot/policies/wall_x/modeling_wall_x.py#L476)，[优化配置](../../../lerobot/src/lerobot/policies/wall_x/configuration_wall_x.py#L107)）。
 
 | 优化参数 | 默认值 |
 |---|---|
@@ -222,7 +234,7 @@ FAST 分支要求检查点已用对应的动作词表训练。训练时，`repla
 
 LeRobot 的 `wallx` 依赖组包含 Transformers、PEFT、SciPy 和 `qwen-vl-utils`。公开 flow 配置记录的 Transformers 版本为 4.41.2，LeRobot 0.7.2 要求 `>=5.22.0,<5.23.0`。为读取旧版配置，兼容层将原先的扁平字段映射到 `text_config`（[依赖组](../../../lerobot/pyproject.toml#L226)，[版本范围](../../../lerobot/pyproject.toml#L165)，[配置映射](../../../lerobot/src/lerobot/policies/wall_x/qwen_model/configuration_qwen2_5_vl.py#L91)）。
 
-文本端要求 `attn_implementation="eager"`，以显式保留动作查询之间的双向可见关系。视觉端独立选择注意力实现：默认 `auto` 在运行环境支持时采用 `varlen`，否则回退到 SDPA；若强制指定 `varlen` 而运行条件不满足，则报错并给出原因（[配置校验](../../../lerobot/src/lerobot/policies/wall_x/configuration_wall_x.py#L132)，[视觉注意力选择](../../../lerobot/src/lerobot/policies/wall_x/qwen_model/vision_attention.py#L120)）。
+文本端要求 `attn_implementation="eager"`，以显式构造第 2.2 节“因果前缀加双向动作块”的混合掩码，避免走入仅支持标准下三角因果核的融合路径。视觉端独立选择注意力实现：默认 `auto` 在运行环境支持时采用 `varlen`，否则回退到 SDPA；若强制指定 `varlen` 而运行条件不满足，则报错并给出原因（[配置校验](../../../lerobot/src/lerobot/policies/wall_x/configuration_wall_x.py#L132)，[视觉注意力选择](../../../lerobot/src/lerobot/policies/wall_x/qwen_model/vision_attention.py#L120)）。
 
 > [!NOTE] 动作分词器的加载条件
 > 说明页将两种模式都描述为加载动作分词器。LeRobot 0.7.2 的 `diffusion` 分支会清空动作分词器路径，只有 FAST 分支需要额外加载对应分词器。若分词器包含自定义代码，应先审查代码并固定修订版本，再决定是否授权加载（[说明页](../../../lerobot/docs/source/walloss.mdx#L43)，[模式配置](../../../lerobot/src/lerobot/policies/wall_x/configuration_wall_x.py#L154)）。
