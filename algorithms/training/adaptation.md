@@ -10,6 +10,9 @@
 
 策略工厂将数据集或环境特征转换为策略特征，再按 `rename_map` 重命名。给定数据集元数据时，工厂从动作特征重新确定输出，仅在输入特征为空时从其余特征推导输入。若配置包含 `action_feature_names`，工厂还会从原始动作列提取各维名称，按组存储的名称依次展平。因此，若希望由新数据决定输入键，可显式置空 `policy.input_features`（[factory.py#L330](../../../lerobot/src/lerobot/policies/factory.py#L330)，[SmolVLA 微调示例](../../../lerobot/docs/source/peft_training.mdx#L18)）。
 
+> [!NOTE] `rename_map` 与置空 `policy.input_features` 的适用边界
+> 二者应对不同层面的键名差异。若新数据只是相机或状态键名不同、语义与预训练策略一致，应优先用 `rename_map` 映射到基座预期名称以复用编码器与特征契约；仅需工厂按新数据重算输入特征集合（如增减视角或更换特征键组合）时，才置空 `policy.input_features`。
+
 动作维度从 7 增至 14 时，能否复用原投影取决于模型内部的动作空间。若模型已为不同机器人预留足够的维度，可按模型约定补齐输入、屏蔽无效分量，并将输出裁回 14 维。若最后一层的权重固定为 $W\in\mathbb R^{7\times1024}$，任何能与它相加的增量都只有 7 行，此时需要重建输出头，并在加载时明确允许缺失的权重。
 
 > [!WARNING] FLUX 3 的权重形状检查
@@ -56,6 +59,9 @@ $$
 > VLM 的 `lm_head`、文本末端归一化权重和最后一个文本层仍保持冻结。若 VLM 与专家的层数不同，且 VLM 层数是专家层数的整数倍，还会冻结倒数第二个文本层。每个指定的名称模式都必须匹配到 VLM 参数，否则初始化报错。动作专家内部的 `lm_head` 也保持冻结（[smolvlm_with_expert.py#L156](../../../lerobot/src/lerobot/policies/smolvla/smolvlm_with_expert.py#L156)）。
 
 两种策略的 `get_optim_params()` 都直接返回参数迭代器，因此优化器参数组中可以包含本次反向传播没有梯度的参数。启用 PEFT 后，适配器注入过程还会重新冻结已有参数，实际训练范围应以注入后的参数属性、梯度和更新量为准（[modeling_pi0.py#L970](../../../lerobot/src/lerobot/policies/pi0/modeling_pi0.py#L970)，[modeling_smolvla.py#L194](../../../lerobot/src/lerobot/policies/smolvla/modeling_smolvla.py#L194)）。
+
+> [!NOTE] 四类冻结入口的生效顺序与优先级冲突
+> 策略冻结开关在初始化时设 `requires_grad` 并覆写 `train()`；若启用外层 PEFT，随后的 `wrap_with_peft` 会统一冻结基座再仅解冻低秩因子与 `full_training_modules`，覆盖此前策略级局部解冻。优化器分组与零学习率仅作用于更新阶段；前向 `detach()` 或 `no_grad` 直接截断梯度，优先级高于 `requires_grad=True`。
 
 ### 2.2 GR00T 与 XVLA 的分层微调
 
@@ -108,6 +114,9 @@ $$
 
 若随机初始化 $A$ 并令 $B=0$，初始增量为零，输出与基座一致。第一次反向传播时，$A$ 的任务梯度为零，$B$ 的梯度由上游梯度与 $Ax$ 的外积乘以缩放系数得到，因而可以非零。若将两个因子都初始化为零，前两式的右端便同时为零，任务损失无法驱动任一因子更新。
 
+> [!NOTE] 零初始化 $B$ 的前两步梯度流与 $\alpha/r$ 缩放机制
+> 令 $B_0=0$ 且 $A_0$ 非零时，第 0 步满足 $\Delta W_0=0$ 而保持基座输出；第 1 步仅 $B$ 得非零梯度而 $\partial L/\partial A=0$，第 2 步起 $A$ 才更新。按输入维初始化 $A$ 时 $z=Ax$ 的 $r$ 个分量均为 $O(1)$；Adam 逐元素归一化步长下，$B_1 z$ 对 $r$ 项求和而正比于 $r$，乘以 $\alpha/r$ 恰好抵消该因子以稳定初期输出位移。
+
 输入梯度中的 $W_0^Tg$ 说明，只要更早的层还有待训练的适配器，梯度就需经过冻结的原投影传回。LoRA 主要减少可训练权重及其优化器状态占用的显存，反向传播所需的激活仍受序列长度、图像分辨率和适配器所在层的影响。
 
 保持 $\alpha=16$，将秩从 16 提高到 64，低秩分支的参数量增至原来的四倍，标准缩放系数则从 1 降至 0.25。若要单独考察秩的影响，可将 $\alpha$ 与秩同比放大，并记录初始化方式与 dropout。这样能固定缩放系数，两个因子的矩阵形状和优化轨迹仍会随秩改变。
@@ -138,9 +147,15 @@ $$
     读取延迟加载的模型分片，恢复训练状态
 ```
 
+> [!NOTE] 外层 PEFT 与策略内置适配器的重载边界
+> 两类路径以目录是否含 `adapter_config.json` 分流。外层 PEFT 写出该配置与增量，重载时按 `base_model_name_or_path` 与 `revision` 载入基座再挂载 `PeftModel`；策略内置适配器（如第 6.1 节 MolmoAct2）外层仍是普通策略类，不含该文件，由策略自身加载路径按配置重建。
+
 ### 4.1 新建适配器的参数与模块选择
 
 从普通基座开始微调时，策略工厂通过 `from_pretrained` 载入预训练权重。训练器将顶层配置转换为字典，传给 `wrap_with_peft`。配置合并以策略的 `_get_default_peft_targets()` 为起点，逐项用顶层的非 `None` 值覆盖预设。各字段的默认值和转换规则如下（[factory.py#L403](../../../lerobot/src/lerobot/policies/factory.py#L403)，[default.py#L246](../../../lerobot/src/lerobot/configs/default.py#L246)，[pretrained.py#L683](../../../lerobot/src/lerobot/policies/pretrained.py#L683)）：
+
+> [!NOTE] 顶层默认 `r=16` 对有效缩放比 $\alpha/r$ 的静默影响
+> 配置合并仅用非 `None` 的顶层字段覆盖预设。下表中 `lora_alpha` 默认为 `None` 而 `r` 默认为 `16`：若策略预设了较大秩与缩放（如 $r=\alpha=64$），仅启用 `--policy.use_peft=true` 而不指定 `--peft.r` 时，秩会被静默覆写为 16 而 `lora_alpha` 沿用预设，使 $\alpha/r$ 放大为 4 倍。使用默认开关时需核对合并后的 $r$ 与 $\alpha$。
 
 | 顶层字段 | 默认值 | 合并与校验规则 |
 |---|---|---|
@@ -196,6 +211,9 @@ lerobot-train \
 ## 5. 低秩适配与整层微调的组合
 
 仅保存低秩因子时，重建微调后的权重还需要基座提供原始矩阵。若新增投影在基座中没有对应参数，重载时就可能将同一增量加到不同的随机初值上。对这类投影，常见做法是整层训练并保存权重与偏置，同时在已有的主干投影上使用 LoRA。
+
+> [!NOTE] 新建投影为何须整层保存而非施加 LoRA
+> 除第 3.1 节低输出维的参数开销外，更关键在于重载契约：LoRA 仅保存 $(A,B)$，依赖基座提供冻结矩阵 $W_0$。若新建投影在基座中无对应权重，将其设为 LoRA 目标会在重载时随机重初始化 $W_0'$，使 $W_0'+\frac{\alpha}{r}BA$ 偏离训练结果；列入 `full_training_modules` 则将整层权重与偏置一并存入适配器目录。
 
 ### 5.1 π0 与 π0.5 的状态投影
 

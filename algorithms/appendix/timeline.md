@@ -42,6 +42,9 @@
 | 2024-10 | [π0](https://arxiv.org/abs/2410.24164) | 将预训练视觉语言主干与连续动作专家结合，分别编码去噪过程的流时间和动作块内部的控制时间。 |
 | 2024-10 | [HIL-SERL](https://arxiv.org/abs/2410.21845) | 成功分类器提供奖励，完整示范提供任务轨迹，在线人工接管则补充策略实际遇到的困难状态及纠正动作。 |
 
+> [!NOTE] 动作块成为 2023 年演进分水岭的原因
+> 单步行为克隆在长时序控制中易受误差逐帧累积与示范停顿的影响，同一观测下存在多条可行轨迹时，直接回归单步均值还会导致动作折中失效。2023 年起将预测单元扩展为整段动作块后，有效决策步数按块长成倍缩短，块内轨迹天然保持短期连贯；建模难点随之从单步回归转向高维动作序列的条件分布表达（条件潜变量、扩散、流匹配与离散量化）。
+
 ### 1.3 2025 年：动作编码、语言条件、执行延迟与数据质量
 
 动作块的生成耗时与控制器等待新动作的时间可以分别优化。以 2025 年 6 月公开的两项工作为例，SmolVLA 通过缩小模型降低单次前向计算成本，RTC 则让推理与执行在时间上重叠。只要新轨迹在旧动作队列耗尽前准备就绪，控制器就能连续下发动作。这两种方法可以结合使用。
@@ -62,6 +65,9 @@
 ### 1.4 2026 年：未来观测、历史记忆与进度监督
 
 视频在策略学习中承担了多种作用。过去的画面可以帮助策略辨别物体的运动方向，未来画面可以为当前表征提供训练目标，整段视频还可用于估计任务进度。未来观测在训练与推理中的作用尤其值得区分：有些模型只在训练时用未来帧提供监督，有些模型在推理时还要先预测未来场景，再据此生成动作。
+
+> [!NOTE] 未来视频监督：离线蒸馏与推理期显式生成
+> 仅在训练期引入未来帧或潜在特征监督（如 VLA-JEPA、Fast-WAM、LingBot-VLA 2.0）将计算留在离线阶段，推理时仍由动作专家直出轨迹，延迟较低。推理期显式生成视频再出动作（如 LingBot-VA、Cosmos 3）能提供视觉子目标，却需承担视频去噪耗时与画面漂移；因此 2026 年多篇工作着力跳过推理期像素解码。
 
 | 月份 | 研究工作 | 主要机制及其应用 |
 |---|---|---|
@@ -97,6 +103,9 @@
 | 05-01、05-08、05-17 | [TD-MPC 重构](https://github.com/huggingface/lerobot/commit/d1855a202)、[DDIM](https://github.com/huggingface/lerobot/commit/460df2cce)、[ACT 时间集成](https://github.com/huggingface/lerobot/commit/625f0557e) | TD-MPC 在规划时评估候选序列，DDIM 在采样时更新带噪轨迹，ACT 的时间集成在执行时平滑重叠预测。 |
 | 06-26、07-16 | [VQ-BeT](https://github.com/huggingface/lerobot/commit/7d1542cae)、[时间集成修正](https://github.com/huggingface/lerobot/commit/c0101f094) | VQ-BeT 用连续残差修正所选模式内的动作；ACT 对不同预测时刻生成、指向同一执行时刻的动作加权平均。 |
 
+> [!NOTE] 从归一化内嵌到三层接口解耦
+> 2024 年 4 月将归一化迁入策略类，是因早期策略以数值观测为主，统计量随权重捆绑可防尺度失配。2025 年多模态 VLA、语言分词、相对动作与异步执行进入后，策略类难以承载多变约定，架构转向三层解耦：处理器负责有状态变换，`predict_action_chunk` 专注前向推理，调度层负责队列与拼块。
+
 ### 2.2 2025 年：多模态策略与独立的数据处理接口
 
 | 日期（月-日） | 相关提交 | 工程变化 |
@@ -125,6 +134,9 @@
 | 10-13 至 10-29 | [远端推理](https://github.com/huggingface/lerobot/commit/ae2b57f12)、[WALL-OSS 0.5](https://github.com/huggingface/lerobot/commit/65258ac2c)、[LingBot-VLA 2.0](https://github.com/huggingface/lerobot/commit/8cd02c155)、[Long-WAM](https://github.com/huggingface/lerobot/commit/c386ba8bf)、[分片下的 PEFT](https://github.com/huggingface/lerobot/commit/89cc0a809) | 远端部署引入通信开销，较长的观测历史增加上下文计算量，分片训练中可训练参数的数量影响梯度与优化器状态所占的显存。 |
 | 11-03 至 11-21 | [G0.5](https://github.com/huggingface/lerobot/commit/154fdfb59)、[Cosmos 3](https://github.com/huggingface/lerobot/commit/02655292c)、[仿真核心](https://github.com/huggingface/lerobot/commit/d100b030d)、[Praxis-1](https://github.com/huggingface/lerobot/commit/4864a7ec6)、[NAT-VLA](https://github.com/huggingface/lerobot/commit/e5be0c16b) | 语言、视频和动作的生成粒度各异。推理文本可作为整段动作的条件，视频特征可逐步参与去噪，动作码则可分段解码执行。 |
 | 12-01 至 12-09 | [评分入口](https://github.com/huggingface/lerobot/commit/995507c92)、[π0 填充掩码](https://github.com/huggingface/lerobot/commit/0e2e6e824)、[跨 rank 归一化](https://github.com/huggingface/lerobot/commit/3c3b04281)、[改用数据集尺度](https://github.com/huggingface/lerobot/commit/ee71fefc1) | 即使策略结构相同，采样分布、填充掩码与归一化范围也会改变各样本对梯度的相对贡献。比较实验时需同时记录采样和损失归约规则。 |
+
+> [!NOTE] 研究发表与工程稳定化之间的时滞逻辑
+> 对照两张时间线可见，论文公开与工程接入之间存在双向时滞：新模型接入多集中在发布后的数月内，而填充损失分母修正、流方向统一、跨 rank 归一化等底层变更常滞后至多模型并存阶段。论文原型通常只需在单一基准上验证核心机制，框架工程化却必须暴露并统一批内补齐、分布式归约、检查点迁移与推理延迟等跨策略不变量，这正是 2026 年基础设施提交密集出现的原因。
 
 ## 3. 动作表示、学习信号与执行方式的比较
 

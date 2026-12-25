@@ -37,6 +37,9 @@ $$
 
 若第 1 步的输入观测为 $s_1$，纠正后的观测为 $s_2$，则这一步的状态转移为 $(s_1,(-0.3,0,0,1),0,s_2)$。若保留策略建议 `(0.4,0,0,0)`，价值网络就会把向左移动并保持夹爪位置的结果归给向右移动并闭合夹爪的动作。
 
+> [!NOTE] 接管动作覆写与离策略信用分配
+> 在离策略强化学习中，价值网络 $Q(s,a)$ 拟合的是实际驱动状态转移（$s_t\to s_{t+1}$）的执行动作，不要求该动作由当前策略 $\pi$ 采样。接管时必须用 $a_t^h$ 覆写回放动作，以保持状态转移与动作在物理因果上一致。覆写并不为策略损失引入行为克隆项，策略仍经由价值网络对比 $a_t^h$ 与策略采样动作的估值间接受益（见第 4 节）。
+
 ## 2. 实机与仿真的单步执行
 
 环境配置 `HILSerlRobotEnvConfig` 的注册类型为 `gym_manipulator`，其中 `name` 决定执行分支。实机需要同时配置机器人与遥操作器，仿真分支 `name="gym_hil"` 则要求二者均为空。环境工厂 `make_robot_env` 统一返回 `(env, teleop_device)`，仿真时第二项为 `None`（[configs.py#L308](../../../lerobot/src/lerobot/envs/configs.py#L308)，[gym_manipulator.py#L307](../../../lerobot/src/lerobot/rl/gym_manipulator.py#L307)）。
@@ -73,7 +76,7 @@ $$
 | 计算夹爪目标 | 记类别为 $k$、位置上限为 $P_{\max}$。`GripperVelocityToJoint` 将 $-(k-1)P_{\max}$ 乘以速度因子 1，加到末关节当前位置，再裁剪到允许范围（[robot_kinematic_processor.py#L439](../../../lerobot/src/lerobot/robots/so_follower/robot_kinematic_processor.py#L439)） |
 | 求解关节目标 | 逆运动学首次以关节反馈为初值，随后沿用上一次的解。各关节目标与夹爪目标按电机顺序排列（[robot_kinematic_processor.py#L330](../../../lerobot/src/lerobot/robots/so_follower/robot_kinematic_processor.py#L330)） |
 
-例如，夹爪当前位置为 25、上限为 100 时，闭合、保持和张开对应的目标位置依次为 100、25、0。回放仍保存平移分量与夹爪类别。若末端已抵达工作空间边界，继续向外移动的命令可能被裁剪，实际位移需由步进前后的观测确定（详见 [[algorithms/control/kinematics|末端与关节之间的变换]]）。
+例如，夹爪当前位置为 25、上限为 100 时，闭合、保持和张开对应的目标位置依次为 100、25、0。回放仍保存平移分量与夹爪类别。若末端已抵达工作空间边界，继续向外移动的命令可能被裁剪，不同幅度的越界命令会对应相同的零位移结果，实际位移需由步进前后的观测确定（详见 [[algorithms/control/kinematics|末端与关节之间的变换]]）。
 
 > [!WARNING] 实机动作维度与夹爪字段
 > 未配置逆运动学时，`RobotEnv.step` 仍按电机顺序读取动作，直接传入末端四元组通常会造成维度或单位不匹配。若已配置逆运动学但设置 `use_gripper=False`，拆分步骤会省略 `gripper`，下一步调用 `pop("gripper")` 时会触发缺键错误（[delta_action_processor.py#L102](../../../lerobot/src/lerobot/processor/delta_action_processor.py#L102)）。
@@ -110,6 +113,9 @@ $$
 
 二分类模型仅在成功概率**严格大于阈值**时返回 1，多分类模型则返回概率最大的类别编号。外层处理器将接近 1 的返回值视为成功，此时用 `success_reward` **覆盖**已合并的奖励，并在 `terminate_on_success=True` 时置 `done=True`。若未判为成功，奖励和终止标志均保持原值（[modeling_classifier.py#L290](../../../lerobot/src/lerobot/rewards/classifier/modeling_classifier.py#L290)，[hil_processor.py#L644](../../../lerobot/src/lerobot/processor/hil_processor.py#L644)）。
 
+> [!NOTE] `terminate_on_success` 对回报与价值尺度的影响
+> 开启 `terminate_on_success` 时，判定成功同步置 `done=True`，该步目标仅为单次 `success_reward`；关闭后 `done` 仍为 `False`，价值网络继续自举。若此后连续 10 步均触发 `success_reward=1`（$\gamma=0.99$），单次成功的折扣累计回报将达 $\sum_{k=0}^{9}0.99^k\approx 9.56$，显著放大 Q 值尺度。
+
 例如，设分类阈值为 0.8，`success_reward=2`，环境奖励为 0，操作员已标记成功。分类概率恰为 0.8 时，人工标记产生的奖励 1 得以保留；概率为 0.81 时，最终奖励为 2。若关闭 `terminate_on_success`，连续多帧判为成功可重复获得奖励，此时累计回报与单次成败的含义不同。
 
 > [!NOTE] 分类器输入的设备
@@ -134,6 +140,9 @@ $$
 | 经验回放 | `discrete_penalty` 作为附加字段单独保存，回合累计奖励只汇总 `reward` |
 | SAC 更新 | 仅额外的价值网络更新会将附加字段传给离散分支。默认 `utd_ratio=1` 时，唯一的更新批次省略该字段（[sac_algorithm.py#L220](../../../lerobot/src/lerobot/rl/algorithms/sac/sac_algorithm.py#L220)） |
 
+> [!NOTE] 夹爪惩罚的触发意图与作用边界
+> 由于 `GripperVelocityToJoint` 将闭合与张开映射到位置上下限两端，一侧小于 0.1、另一侧大于 0.9 的条件实质上只惩罚开合切换指令，而放行保持原状或重复同向指令。此外，`discrete_penalty` 仅在配置非零且 `utd_ratio>1` 时进入离散 Q 目标，既不计入回合累计奖励，也不影响连续平移分支的价值估计。
+
 ## 4. 示范录制与在线学习
 
 示范录制与在线采集都将步进前的观测、选定的高层动作及步进后的奖励配成一条记录。两条路径在初始动作、回合边界和重录处理上有所区别。其中，终止与截断的存储方式直接决定了 SAC 在计算目标值时是否保留后继状态的价值估计。
@@ -147,6 +156,9 @@ $$
 
 以第 3 节的超时步为例，若 `done=False` 且 `truncated=True`，在线 SAC 仍从后继状态自举，即在即时奖励之外保留折扣后的后继价值。录制器则会把同一步写成 `next.done=True`，训练时按终止步处理，目标值中只保留即时奖励。
 
+> [!NOTE] `terminated` 与 `truncated` 的自举语义差异
+> MDP 中，`terminated=True` 表示任务到达无后续收益的吸收终态，须由 $1-d=0$ 截断后继价值；`truncated=True` 仅因时限切分回合，状态仍有后续价值，故在线 SAC 保留 $d=0$ 自举。示范录制将其合并为 `next.done=True` 后，超时步若 $r=0,\gamma=0.99,V_{\rm soft}(s')=0.8$，目标值会由 $0.792$ 降至 $0$，形成人为价值断崖。
+
 训练端将全部有效转移写入在线池。若已配置示范数据集，还会将接管步另写入示范池。因此，第 1 节的三步回合为在线池增加 3 条记录，为已有示范池增加 1 条记录。人工接管既改变了策略随后访问的状态，也使纠正动作有机会从两个回放池中被抽取，增加其参与价值回归的频率（[learner.py#L983](../../../lerobot/src/lerobot/rl/learner.py#L983)）。
 
 > [!NOTE] 纠正动作在 SAC 中的作用
@@ -157,6 +169,9 @@ $$
 采集端分别统计一个回合内是否发生过接管，以及接管步数占总步数的比例。第 1 节的三步回合中，只有第 1 步由操作员接管，因此 `Episode intervention=1`、`Intervention rate=1/3`。虽然累计奖励为 1，且最后一步由策略独立完成，这次成功仍包含人工纠正的贡献（[actor.py#L341](../../../lerobot/src/lerobot/rl/actor.py#L341)）。
 
 干预率也无法反映接管动作对任务成败的重要程度。例如，在一个 100 步的回合中，若操作员只在第 99 步夹紧物体，干预率仅为 1%，但抓取能否成功可能就取决于这一步。比较自主能力时，应在相同评估条件下单列全程无干预的成功回合，并同时记录接管步数、回合长度和结束原因。
+
+> [!NOTE] 异步采集与参数同步带来的生效延迟
+> 采集端在单个回合内固定使用本地权重，回合结束时先检查参数队列并装载最新快照，随后才序列化上传本回合经验（详见 [[architecture/training/reinforcement|在线强化学习架构]]）。因此第 $k$ 回合的人工纠正无法影响第 $k+1$ 回合，即便学习端及时更新并下发，新权重最早也在第 $k+2$ 回合生效；在线日志曲线始终滞后于学习端最新参数，评估自主能力须单独固定权重测试。
 
 ### 5.1 图像裁剪与回合对齐
 

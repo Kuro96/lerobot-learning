@@ -16,6 +16,9 @@ $$
 j(i)=\min(i+H,e_i),\qquad r_i=\phi_{j(i)}-\phi_i.
 $$
 
+> [!NOTE] 终点为何取 $i+H$ 而非 $i+H-1$，以及回合末尾的截断效应
+> 动作块含偏移 $0,\ldots,H-1$ 的 $H$ 步动作，末步在第 $i+H-1$ 帧发出、结果在第 $i+H$ 帧观测显现，取 $i+H-1$ 会漏计末步效果。$i+H>e_i$ 时截断至 $e_i$ 可避免跨回合比较，但末尾 $H$ 帧窗口逐帧缩短、末帧恒得 $r_i=0$，仍与满窗共用 $\mu,\sigma,\kappa$。
+
 端点查找只需读取 `index`、`episode_index` 和所选信号列。回合索引表 `episode_lookup` 包含评分表中的所有帧，每个回合的左闭右开区间以最小帧号为起点、最大帧号加一为终点。进度表 `progress_lookup` 仅保存非 NaN 的评分，因此落在回合边界内的帧也可能缺少分数（[rabc.py#L107](../../../lerobot/src/lerobot/rewards/sarm/rabc.py#L107)，[rabc.py#L244](../../../lerobot/src/lerobot/rewards/sarm/rabc.py#L244)）。
 
 | 回合内的评分记录（$H=3$） | 起点 $i$ | 终点 $j(i)$ | 增量与权重规则 |
@@ -61,6 +64,9 @@ f & \text{缺少差值},\\
 \end{cases}
 $$
 
+> [!NOTE] 负差分置零与零差分处的不连续性
+> 行为克隆若对负增量取负权重，会转为对示范动作做梯度上升而易发散，故分段函数将 $r_i<0$ 硬置零。在 $r_i=0$ 处，只要 $\mu<2\sigma$，权重便从 $0$ 跳变至正值（如 $\mu=\sigma$ 时约 $0.25$），以保留停顿与截断末帧；而 $\mu=\max(0,\operatorname{mean} D)$ 使整体回退的数据集零增量权重也不超过 $0.5$。
+
 将 $r_i=0$ 代入软权重公式，截断前的结果为 $(2\sigma-\mu)/(4\sigma+\epsilon)$。当 $\sigma$ 远大于 $\epsilon$ 时，零增量样本的权重主要取决于比值 $\mu/\sigma$：若 $\mu=0$，权重约为 0.5；若 $\mu\ge 2\sigma$，权重为 0。对于负增量样本，权重置零意味着该样本的梯度贡献为零，不会沿模仿梯度的反方向更新策略。
 
 > [!WARNING] 阈值处的跳变与负阈值
@@ -84,6 +90,9 @@ $$
 \nabla_\theta\mathcal L_{\mathcal B}
 =\frac{1}{|\mathcal B|}\sum_{i\in\mathcal B}a_i\nabla_\theta\ell_i(\theta).
 $$
+
+> [!NOTE] 全局缩放 $\bar w$ 与按批大小 $1/\lvert\mathcal B\rvert$ 归约的耦合
+> 若省略 $\bar w$，大量样本置零时（如 75% 为 0、其余为 1，$\bar w=0.25$）期望梯度会缩至 $1/4$，改变与学习率及权重衰减的配合。除以固定 $\bar w$ 在全数据集上恢复 $\mathbb E[a_i]=1$，同时保留批次间质量差异；代价是 $\bar w$ 很小时高权样本被放大至 $1/\bar w$（上例为 $4$），推高单批方差。
 
 同一样本分到另一个等大小的微批时，其梯度系数 $a_i/B$ 保持不变。给定各样本的梯度，只要每个微批或数据并行进程处理的样本数相同，对各自的加权梯度取平均就等价于合并样本后统一归约。若某个微批的权重全为零，该微批的加权损失和梯度贡献均为零，其他微批累积的梯度、优化器状态和权重衰减仍可能使参数发生变化。
 
@@ -158,6 +167,9 @@ $$
 | 当前批次 | `compute_batch_weights` 返回 `mean_weight`、`num_zero_weight`、`num_full_weight` | 全局缩放前的权重均值、零权重数和权重为 1 的样本数（[rabc.py#L227](../../../lerobot/src/lerobot/rewards/sarm/rabc.py#L227)） |
 | 数据集视图 | `get_stats()` 返回 `delta_mean`、`delta_std`、`dataset_mean_weight` | 分别对应 $\mu$、$\sigma$ 与 $\bar w$；训练器记录时添加 `sample_weighting/` 前缀，如 `sample_weighting/delta_mean`（[lerobot_train.py#L893](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L893)） |
 | 留出集 | `eval_loss` | 直接调用普通前向 `policy(eval_batch)`，按批次汇总，归约方式与加权训练目标不同（[lerobot_train.py#L904](../../../lerobot/src/lerobot/scripts/lerobot_train.py#L904)） |
+
+> [!NOTE] 训练与验证损失不可直接对比，以及权重计数的口径差异
+> 训练 `loss` 同时引入样本权重 $a_i$ 与逐样本归约，而 `eval_loss` 调用未加权的默认前向（对 π₀ 为有效元素平均），两者分母口径不同，不可直接比较绝对值。此外，`num_full_weight` 统计缩放前 $w_i=1$ 的样本，会混入缺失增量（默认 $f=1$），排查保留率应结合 `dataset_mean_weight` 与 `num_zero_weight`。
 
 进度增量的时间跨度由预测长度 `chunk_size` 和数据帧率共同决定。以每秒 25 帧、$H=50$ 为例，一个完整窗口反映约 2 秒内的净变化。部署参数 `n_action_steps` 只决定每次预测后执行多少步。更换数据帧率时，即使沿用相同的 $H$，窗口覆盖的实际时长也会改变。
 
