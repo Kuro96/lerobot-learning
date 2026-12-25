@@ -10,6 +10,14 @@
 - **[[architecture/operations/atlas|按源码与注册名查实现]]**　全仓库 29 个一级 Python 子目录、23 个命令入口、31 个策略注册名与 4 个奖励模型的权威索引。
 - **[[algorithms/appendix/timeline|按时间线查范式演进]]**　并排对照 2011—2026 年研究进展与 LeRobot 仓库的接入、重构与修正历史。
 
+## 扩展笔记（独立于正式书册）
+
+以下内容收录在 `notes/` 目录，属于独立成篇的专题导读与论文精读笔记，与上述两册系统专著分列管理：
+
+- **[[notes/index|学习笔记与专题导读（总目录）]]**　按具体认知视角与阶段性问题自由增补的延伸阅读入口。
+- **[[notes/cv-to-embodied|CV 工程师的具身智能算法入门路径]]**　从视觉与序列建模直觉切入具身智能的两阶段范式与四站精读路径。
+- **[[notes/from-diffusion-policy-to-conrft|从动作块到 VLA 强化微调：沿四篇论文读 LeRobot]]**　沿 Diffusion Policy、ACT、HIL-SERL 与 ConRFT 四篇论文追踪闭环控制时序与离策略梯度流向。
+
 ## 跨书专题阅读路线
 
 ### 1. 初次阅读机器人学习框架代码
@@ -53,5 +61,6 @@
     ├── index.md             书架与阅读路线
     ├── overview.md          入门导论
     ├── architecture/        第一册：架构书（六卷 32 章）
-    └── algorithms/          第二册：算法书（九卷与附录共 56 章）
+    ├── algorithms/          第二册：算法书（九卷与附录共 56 章）
+    └── notes/               扩展笔记（独立于两册专著的专题与论文精读）
 ```

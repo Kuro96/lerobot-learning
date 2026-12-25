@@ -220,6 +220,27 @@ const algorithmsSidebar = [
   },
 ]
 
+const notesSidebar = [
+  {
+    text: '扩展笔记 · Notes',
+    collapsed: false,
+    items: [
+      { text: '笔记索引与说明', link: '/notes/' },
+      { text: 'CV 工程师的具身智能算法入门路径', link: '/notes/cv-to-embodied' },
+      { text: '从动作块到 VLA 强化微调：沿四篇论文读 LeRobot', link: '/notes/from-diffusion-policy-to-conrft' },
+    ],
+  },
+  {
+    text: '返回正式书册',
+    collapsed: false,
+    items: [
+      { text: '学习书架', link: '/' },
+      { text: '第一册 · LeRobot 架构书', link: '/architecture/' },
+      { text: '第二册 · LeRobot 算法书', link: '/algorithms/' },
+    ],
+  },
+]
+
 const rootSidebar = [
   {
     text: '开始阅读',
@@ -237,6 +258,14 @@ const rootSidebar = [
       { text: '研究与工程演进双时间线', link: '/algorithms/appendix/timeline' },
     ],
   },
+  {
+    text: '扩展笔记（独立于正式书册）',
+    items: [
+      { text: '笔记索引与说明', link: '/notes/' },
+      { text: 'CV 工程师的具身智能算法入门路径', link: '/notes/cv-to-embodied' },
+      { text: '从动作块到 VLA 强化微调：沿四篇论文读 LeRobot', link: '/notes/from-diffusion-policy-to-conrft' },
+    ],
+  },
 ]
 
 export default defineConfig({
@@ -246,7 +275,7 @@ export default defineConfig({
   base: process.env.VITEPRESS_BASE || '/',
   cleanUrls: true,
   lastUpdated: false,
-  srcExclude: ['.agents/**', 'notes/**', 'README.md'],
+  srcExclude: ['.agents/**', 'README.md'],
 
   markdown: {
     math: true,
@@ -278,10 +307,12 @@ export default defineConfig({
       { text: '算法书', link: '/algorithms/', activeMatch: '^/algorithms/' },
       { text: '源码地图', link: '/architecture/operations/atlas' },
       { text: '时间线', link: '/algorithms/appendix/timeline' },
+      { text: '扩展笔记', link: '/notes/', activeMatch: '^/notes/' },
     ],
     sidebar: {
       '/architecture/': architectureSidebar,
       '/algorithms/': algorithmsSidebar,
+      '/notes/': notesSidebar,
       '/': rootSidebar,
     },
     outline: {

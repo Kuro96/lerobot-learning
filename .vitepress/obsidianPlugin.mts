@@ -12,18 +12,43 @@ const CALLOUT_MAP: Record<string, { type: string; defaultTitle: string }> = {
   CAUTION: { type: 'danger', defaultTitle: '警告' },
 }
 
+const rControl = /[\u0000-\u001f]/g
+const rSpecial = /[\s~`!@#$%^&*()\-_+=[\]{}|\\;:"'“”‘’<>,.?/]+/g
+const rCombining = /[\u0300-\u036F]/g
+
+function slugifyHeading(str: string): string {
+  return str
+    .normalize('NFKD')
+    .replace(rCombining, '')
+    .replace(rControl, '')
+    .replace(rSpecial, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .replace(/^(\d)/, '_$1')
+    .toLowerCase()
+}
+
 function resolveWikiTarget(rawTarget: string, fileDirRel: string): string {
   const clean = rawTarget.replace(/\\+$/, '').trim()
+  const hashIdx = clean.indexOf('#')
+  const pagePart = hashIdx >= 0 ? clean.slice(0, hashIdx).trim() : clean
+  const headingPart = hashIdx >= 0 ? clean.slice(hashIdx + 1).trim() : ''
+  const anchor = headingPart ? `#${slugifyHeading(headingPart)}` : ''
+
+  if (!pagePart) {
+    return anchor || '/'
+  }
+
   let rel: string
-  if (clean.startsWith('./') || clean.startsWith('../')) {
-    rel = path.posix.normalize(path.posix.join(fileDirRel, clean))
+  if (pagePart.startsWith('./') || pagePart.startsWith('../')) {
+    rel = path.posix.normalize(path.posix.join(fileDirRel, pagePart))
   } else {
-    rel = path.posix.normalize(clean)
+    rel = path.posix.normalize(pagePart)
   }
   rel = rel.replace(/^\/+/, '').replace(/\.md$/, '')
-  if (rel === 'index' || rel === '') return '/'
-  if (rel.endsWith('/index')) return `/${rel.slice(0, -'index'.length)}`
-  return `/${rel}`
+  if (rel === 'index' || rel === '') return `/${anchor}`
+  if (rel.endsWith('/index')) return `/${rel.slice(0, -'index'.length)}${anchor}`
+  return `/${rel}${anchor}`
 }
 
 function transformInline(line: string, fileDirRel: string): string {
