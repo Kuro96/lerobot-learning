@@ -1,12 +1,35 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onMounted, onUnmounted, watch } from 'vue'
 import DefaultTheme from 'vitepress/theme'
 import { useRoute } from 'vitepress'
+import ImageLightbox from './ImageLightbox.vue'
+import { useLightbox } from './useLightbox'
 
 const { Layout } = DefaultTheme
 const route = useRoute()
+const { openImage, close } = useLightbox()
 
 const isNotesPage = computed(() => /(^|\/)notes(\/|$)/.test(route.path))
+
+function handleDocumentClick(event: MouseEvent) {
+  const target = event.target
+  if (!(target instanceof HTMLImageElement)) return
+  if (!target.closest('.vp-doc')) return
+  if (target.closest('a, [data-no-zoom]') || target.classList.contains('no-zoom')) return
+  const src = target.currentSrc || target.src
+  if (!src) return
+  openImage(src, target.alt || undefined)
+}
+
+watch(() => route.path, close)
+
+onMounted(() => {
+  document.addEventListener('click', handleDocumentClick)
+})
+
+onUnmounted(() => {
+  document.removeEventListener('click', handleDocumentClick)
+})
 </script>
 
 <template>
@@ -24,5 +47,8 @@ const isNotesPage = computed(() => /(^|\/)notes(\/|$)/.test(route.path))
         </div>
       </template>
     </Layout>
+    <ClientOnly>
+      <ImageLightbox />
+    </ClientOnly>
   </div>
 </template>

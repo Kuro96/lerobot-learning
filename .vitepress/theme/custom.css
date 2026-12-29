@@ -39,18 +39,69 @@
 
 /* Mermaid diagram container */
 .vp-mermaid-wrap {
+  position: relative;
   margin: 1.25rem 0;
   padding: 1rem;
+  border: 1px solid transparent;
   border-radius: 8px;
   background: var(--vp-c-bg-soft);
   overflow-x: auto;
   text-align: center;
+  transition: border-color 150ms ease;
+}
+
+.vp-mermaid-wrap.is-zoomable:hover {
+  border-color: var(--vp-c-divider);
+}
+
+.vp-mermaid-wrap.is-zoomable .vp-mermaid-svg {
+  cursor: zoom-in;
+}
+
+.vp-mermaid-zoom-btn {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 6px;
+  background: var(--vp-c-bg-elv);
+  color: var(--vp-c-text-2);
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+  opacity: 0.45;
+  transition: opacity 150ms ease, color 150ms ease, border-color 150ms ease;
+}
+
+.vp-mermaid-wrap:hover .vp-mermaid-zoom-btn,
+.vp-mermaid-zoom-btn:focus-visible {
+  opacity: 1;
+  color: var(--vp-c-text-1);
+}
+
+.vp-mermaid-zoom-btn:hover {
+  border-color: var(--vp-c-brand-1);
+  color: var(--vp-c-brand-1);
 }
 
 .vp-mermaid-svg svg {
   max-width: 100%;
   height: auto;
   margin: 0 auto;
+}
+
+.vp-doc img:not(.no-zoom) {
+  cursor: zoom-in;
+}
+
+.vp-doc a img,
+.vp-doc [data-no-zoom] img {
+  cursor: inherit;
 }
 
 .vp-mermaid-loading {
